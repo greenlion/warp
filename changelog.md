@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 10 commits on `trunk`,
-through `9cdb4f64cdd` (2026-12-05), and a merge of MySQL 26.10.0.1
+Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 11 commits on `trunk`,
+through `cf01372dd1c` (2026-12-05), and a merge of MySQL 26.10.0.1
 (`bb6368a4055`; MySQL 9.7.4.1 on the `9.7` branch). Every change is also on
 the `9.7` branch.
 
@@ -98,6 +98,13 @@ the `9.7` branch.
   batch set it to 65000 for themselves: their delta tables have more
   partitions, which the engine reads with a thread each.
 
+- **`warp_dedicated_server`** (`cf01372dd1c`). A global variable that can only
+  be set when the server starts (`--warp-dedicated-server=ON`). When it is ON,
+  `warp_cache_size` is 80 percent of the memory of the machine, or of the
+  memory limit of the container that the server runs in, and the error log
+  says which size was chosen. A `warp_cache_size` that is set is kept, with a
+  warning. The `--server-memory` option of the server is not used.
+
 ### Performance
 
 - **A new partition is written without the lock of the structure of the
@@ -156,6 +163,8 @@ the `9.7` branch.
 - `warp.alter_columns_crash`: the server is killed while the files of the
   new columns are written, and in the commit of the ALTER.
 - `warp.mview_sync_parallel`: changes applied by several sessions.
+- `warp.dedicated_server`: the size of the cache with the variable, with a
+  `warp_cache_size` that is set, and without it.
 - `rapid.parallel_load`: InnoDB and WARP tables loaded by several sessions,
   compared with the table of the primary engine.
 - `rapid.binlog_types`: rows of many types inserted, updated and deleted,
@@ -171,6 +180,7 @@ the `9.7` branch.
 | `warp_alter_pause` | variable, for tests | 0 |
 | `rapid_load_threads` | session variable | 0 (one per CPU, at most 32) |
 | `warp_partition_max_rows` | now a session variable | 1000000 |
+| `warp_dedicated_server` | variable, set at startup | OFF |
 | `Rapid_parallel_loads`, `Rapid_load_sessions`, `Rapid_parallel_load_failures` | status | |
 | `Warp_mview_parallel_applies` | status | |
 | `warp_mview_full_refresh_threshold` | removed | |
