@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 4 commits on `trunk`,
-through `9cffde47570` (2026-12-05), and a merge of MySQL 26.10.0.1
+Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 6 commits on `trunk`,
+through `8321ec8df00` (2026-12-05), and a merge of MySQL 26.10.0.1
 (`bb6368a4055`; MySQL 9.7.4.1 on the `9.7` branch). Every change is also on
 the `9.7` branch.
 
@@ -14,6 +14,10 @@ the `9.7` branch.
   table is read and written.
 - **Materialized views are always maintained incrementally**, by several
   sessions for large changes.
+- **RAPID loads a table with several sessions**: 10 million rows of an InnoDB
+  table in 6.7 s instead of 47.0 s, of a WARP table in 1.0 s instead of 7.8 s.
+- **RAPID: fixes for tables that could not be loaded** (BINARY, VARBINARY and
+  UNSIGNED columns) **and for changes that were lost or applied twice**.
 - **Fix for wrong values of ENUM columns** after OPTIMIZE TABLE or a purge.
 
 ### Upgrade notes
@@ -65,6 +69,21 @@ the `9.7` branch.
   `lineorder` (scale factor 10) with a view of query 4.1: 97 s until the view
   is current (33 s without a view).
 
+- **RAPID: a table is loaded by several sessions** (`3392b55e64f`).
+  `ALTER TABLE ... SECONDARY_LOAD` divides the rows of the table into ranges
+  of an integer column: the first column of an index (the PRIMARY KEY first),
+  or any integer column of a WARP table, the one with the most values between
+  its smallest and its largest. `rapid_load_threads` sessions (0, the default:
+  one per CPU, at most 32) read ranges and append the rows to the DuckDB table
+  through an appender of their own. The table is loaded by the session of the
+  statement, as before, when it has no such column, when it has fewer than
+  about 100,000 rows, under LOCK TABLES, with `rapid_load_threads = 1`, and
+  when the sessions fail (a warning says why; a WARP table needs enough
+  `warp_cache_size` for the scans of the sessions). 10 million rows, one
+  session and eight: InnoDB 47.0 s and 6.7 s, WARP 7.8 s and 1.0 s. Status:
+  `Rapid_parallel_loads`, `Rapid_load_sessions`,
+  `Rapid_parallel_load_failures`.
+
 ### Performance
 
 - **A new partition is written without the lock of the structure of the
@@ -81,6 +100,29 @@ the `9.7` branch.
   purge, the rows of a partition in which every row has the same ENUM value
   were returned with another value (`'y'` as `'x'`). Wrong results.
 
+- **RAPID: changes of rows of many types, BINARY and UNSIGNED columns**
+  (`8321ec8df00`).
+  - The UPDATEs and DELETEs that came through the binary log found no row in
+    a table with a FLOAT, a DOUBLE, an ENUM or a SET column: the row was
+    looked for by all its columns, with values that the table of DuckDB did
+    not have. A row is found by its PRIMARY KEY, or without one by the
+    columns that are compared exactly, and the values are written with all
+    their digits, with the names of an ENUM and a SET, and unsigned integers
+    as such. The changes were lost without an error.
+  - A table with a BINARY or VARBINARY column could not be loaded: they are
+    BLOBs in DuckDB now, hexadecimal literals are translated and a BLOB of a
+    result is its bytes.
+  - A table with an UNSIGNED integer column could not be loaded: UTINYINT,
+    USMALLINT, UINTEGER and UBIGINT are used.
+  - The changes of a table from before its load were applied again when the
+    reader of the binary log was behind: a table without a PRIMARY KEY had
+    its rows twice.
+  - A backslash in a string that came through the binary log was stored
+    twice; BLOB and TEXT values are written as bytes.
+  - Not changed: a JSON value that comes through the binary log is stored in
+    its binary form, a BIT column is stored differently by the load and by
+    the binary log, and a SET column is sorted as text.
+
 ### Tests
 
 - `warp.alter_columns_inplace`: every column type, compared with the same
@@ -90,6 +132,10 @@ the `9.7` branch.
 - `warp.alter_columns_crash`: the server is killed while the files of the
   new columns are written, and in the commit of the ALTER.
 - `warp.mview_sync_parallel`: changes applied by several sessions.
+- `rapid.parallel_load`: InnoDB and WARP tables loaded by several sessions,
+  compared with the table of the primary engine.
+- `rapid.binlog_types`: rows of many types inserted, updated and deleted,
+  with and without a PRIMARY KEY, compared with InnoDB.
 
 ### New variables and status counters
 
@@ -97,6 +143,8 @@ the `9.7` branch.
 |---|---|---|
 | `warp_mview_apply_threads` | variable | 8 |
 | `warp_alter_pause` | variable, for tests | 0 |
+| `rapid_load_threads` | session variable | 0 (one per CPU, at most 32) |
+| `Rapid_parallel_loads`, `Rapid_load_sessions`, `Rapid_parallel_load_failures` | status | |
 | `Warp_mview_parallel_applies` | status | |
 | `warp_mview_full_refresh_threshold` | removed | |
 
