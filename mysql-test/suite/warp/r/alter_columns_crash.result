@@ -1,0 +1,138 @@
+#
+# A server that stops while a WARP table is altered in place: the ALTER
+# has a transaction log, and when the server starts the ALTER that did
+# not end is undone.  The table is as it was, with the rows that were
+# written while the ALTER ran.
+#
+call mtr.add_suppression("MY-015655");
+SET SESSION cte_max_recursion_depth = 300000;
+SET GLOBAL warp_partition_max_rows = 64000;
+CREATE TABLE t1 (id INT NOT NULL, v INT, s VARCHAR(20), KEY k_id (id))
+ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO t1 WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 200000)
+SELECT x, x % 10, CONCAT('s', x) FROM n;
+SELECT COUNT(*), SUM(v), MAX(s) FROM t1;
+COUNT(*)	SUM(v)	MAX(s)
+200000	900000	s99999
+# columns are added, dropped and moved, the ALTER waits before its commit
+SET GLOBAL warp_alter_pause = 1;
+ALTER TABLE t1 ADD COLUMN a INT NOT NULL DEFAULT 1 FIRST, DROP COLUMN v, ADD COLUMN b VARCHAR(10) DEFAULT 'b', ALGORITHM=INPLACE, LOCK=NONE;
+INSERT INTO t1 VALUES (200001, 1, 'during'), (200002, 2, 'during');
+DELETE FROM t1 WHERE id = 5;
+# the files of the new columns and the transaction log of the ALTER
+~alter~~c0 in 4 partitions
+~alter~~c3 in 4 partitions
+~alter~~c3.sp in 4 partitions
+~alter~~n3 in 4 partitions
+transaction logs of ALTER TABLE: 1
+# the server is killed
+# Kill and restart
+# the ALTER was undone
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int NOT NULL,
+  `v` int DEFAULT NULL,
+  `s` varchar(20) COLLATE utf8mb4_bin DEFAULT NULL,
+  KEY `k_id` (`id`)
+) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+SELECT COUNT(*), SUM(v), MAX(s) FROM t1;
+COUNT(*)	SUM(v)	MAX(s)
+200001	899998	s99999
+SELECT * FROM t1 WHERE id IN (4, 5, 6, 200001, 200002) ORDER BY id;
+id	v	s
+4	4	s4
+6	6	s6
+200001	1	during
+200002	2	during
+SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
+COUNT(*)
+100
+files of the ALTER TABLE that are left: 0, transaction logs: 0
+Pattern "WARP: the ALTER TABLE of ./test/t1.data that did not end was undone" found
+# and it is done again
+SET GLOBAL warp_partition_max_rows = 64000;
+ALTER TABLE t1 ADD COLUMN a INT NOT NULL DEFAULT 1 FIRST, DROP COLUMN v, ADD COLUMN b VARCHAR(10) DEFAULT 'b', ALGORITHM=INPLACE, LOCK=NONE;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int NOT NULL DEFAULT '1',
+  `id` int NOT NULL,
+  `s` varchar(20) COLLATE utf8mb4_bin DEFAULT NULL,
+  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT 'b',
+  KEY `k_id` (`id`)
+) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+SELECT COUNT(*), SUM(a), MAX(s), MIN(b), MAX(b) FROM t1;
+COUNT(*)	SUM(a)	MAX(s)	MIN(b)	MAX(b)
+200001	200001	s99999	b	b
+SELECT * FROM t1 WHERE id IN (4, 5, 6, 200001, 200002) ORDER BY id;
+a	id	s	b
+1	4	s4	b
+1	6	s6	b
+1	200001	during	b
+1	200002	during	b
+files of the ALTER TABLE that are left: 0, transaction logs: 0
+# restart
+SELECT COUNT(*), SUM(a), MAX(s), MIN(b), MAX(b) FROM t1;
+COUNT(*)	SUM(a)	MAX(s)	MIN(b)	MAX(b)
+200001	200001	s99999	b	b
+#
+# The server stops in the commit of the ALTER, when the files have their
+# new names and the commit record is not written: the files get their
+# old names back.
+#
+SET GLOBAL warp_partition_max_rows = 64000;
+INSERT INTO t1 (id, s) VALUES (200003, 'more');
+SET GLOBAL warp_alter_pause = 2;
+ALTER TABLE t1 DROP COLUMN a, ADD COLUMN c DATE NOT NULL DEFAULT '2024-02-29' AFTER id, ADD COLUMN d INT, DROP COLUMN b, ALGORITHM=INPLACE, LOCK=NONE;
+~alter~-part.txt~ in 4 partitions
+~alter~c0~ in 4 partitions
+~alter~c3.sp~ in 4 partitions
+~alter~c3~ in 4 partitions
+~alter~n3~ in 4 partitions
+transaction logs of ALTER TABLE: 1
+# Kill and restart
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int NOT NULL DEFAULT '1',
+  `id` int NOT NULL,
+  `s` varchar(20) COLLATE utf8mb4_bin DEFAULT NULL,
+  `b` varchar(10) COLLATE utf8mb4_bin DEFAULT 'b',
+  KEY `k_id` (`id`)
+) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+SELECT COUNT(*), SUM(a), MAX(s), MIN(b), MAX(b) FROM t1;
+COUNT(*)	SUM(a)	MAX(s)	MIN(b)	MAX(b)
+200002	200002	s99999	b	b
+SELECT * FROM t1 WHERE id IN (4, 5, 6, 200001, 200003) ORDER BY id;
+a	id	s	b
+1	4	s4	b
+1	6	s6	b
+1	200001	during	b
+1	200003	more	b
+SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
+COUNT(*)
+100
+files of the ALTER TABLE that are left: 0, transaction logs: 0
+# and it is done again
+ALTER TABLE t1 DROP COLUMN a, ADD COLUMN c DATE NOT NULL DEFAULT '2024-02-29' AFTER id, ADD COLUMN d INT, DROP COLUMN b, ALGORITHM=INPLACE, LOCK=NONE;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int NOT NULL,
+  `c` date NOT NULL DEFAULT '2024-02-29',
+  `s` varchar(20) COLLATE utf8mb4_bin DEFAULT NULL,
+  `d` int DEFAULT NULL,
+  KEY `k_id` (`id`)
+) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+SELECT COUNT(*), MAX(s), MIN(c), MAX(c), COUNT(d) FROM t1;
+COUNT(*)	MAX(s)	MIN(c)	MAX(c)	COUNT(d)
+200002	s99999	2024-02-29	2024-02-29	0
+SELECT * FROM t1 WHERE id IN (4, 5, 6, 200001, 200003) ORDER BY id;
+id	c	s	d
+4	2024-02-29	s4	NULL
+6	2024-02-29	s6	NULL
+200001	2024-02-29	during	NULL
+200003	2024-02-29	more	NULL
+files of the ALTER TABLE that are left: 0, transaction logs: 0
+DROP TABLE t1;

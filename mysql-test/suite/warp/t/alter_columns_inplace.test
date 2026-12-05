@@ -1,0 +1,259 @@
+--echo #
+--echo # ALTER TABLE ... ALGORITHM=INPLACE adds, drops and moves the columns of a
+--echo # WARP table without copying it: the files of a new column are written with
+--echo # its default value (or NULL), the files of a dropped column are removed
+--echo # and the files of the columns that have another position are renamed.
+--echo # t1 is changed in place, t2 by copying the table: they must be the same.
+--echo #
+
+call mtr.add_suppression("MY-015655");
+SET GLOBAL warp_partition_max_rows = 64000;
+SET SESSION cte_max_recursion_depth = 300000;
+
+CREATE TABLE t1 (id INT NOT NULL, v INT, s VARCHAR(20), d DATE, KEY k_id (id), KEY k_v (v))
+  ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO t1 WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 200000)
+  SELECT x, IF(x % 11 = 0, NULL, x % 10), CONCAT('s', x), DATE_ADD('2020-01-01', INTERVAL x % 1000 DAY) FROM n;
+UPDATE t1 SET v = 99 WHERE id % 1000 = 7;
+DELETE FROM t1 WHERE id % 1000 = 8;
+--echo # the rows of a transaction that was rolled back stay in the files
+BEGIN;
+INSERT INTO t1 VALUES (900001, 1, 'rolled back', '2021-01-01');
+ROLLBACK;
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t2 SELECT * FROM t1;
+--source suite/warp/include/list_partitions_t1.inc
+
+--echo #
+--echo # a column is added at the end: NOT NULL with a default
+--echo #
+--exec find $MYSQLTEST_VARDIR/mysqld.1/data/test/t1.data -type f \( -name 'c[0-3]' -o -name r -o -name t \) -printf '%P %i %s\n' | sort > $MYSQL_TMP_DIR/before.txt
+ALTER TABLE t1 ADD COLUMN n1 INT NOT NULL DEFAULT 7, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE t2 ADD COLUMN n1 INT NOT NULL DEFAULT 7, ALGORITHM=COPY;
+--echo # the files of the columns that were there are the same files
+--exec find $MYSQLTEST_VARDIR/mysqld.1/data/test/t1.data -type f \( -name 'c[0-3]' -o -name r -o -name t \) -printf '%P %i %s\n' | sort > $MYSQL_TMP_DIR/after.txt
+--diff_files $MYSQL_TMP_DIR/before.txt $MYSQL_TMP_DIR/after.txt
+--remove_file $MYSQL_TMP_DIR/before.txt
+--remove_file $MYSQL_TMP_DIR/after.txt
+--source suite/warp/include/alter_columns_compare.inc
+--source suite/warp/include/alter_columns_leftovers.inc
+SELECT COUNT(*), SUM(n1) FROM t1 WHERE n1 = 7;
+SELECT COUNT(*) FROM t1 WHERE n1 <> 7;
+SELECT * FROM t1 WHERE id IN (6, 7, 8, 9, 200000) ORDER BY id;
+
+--echo #
+--echo # a column that can be NULL and has no default: NULL in every row
+--echo #
+ALTER TABLE t1 ADD COLUMN n2 VARCHAR(10), ALGORITHM=INPLACE;
+ALTER TABLE t2 ADD COLUMN n2 VARCHAR(10), ALGORITHM=COPY;
+--source suite/warp/include/alter_columns_compare.inc
+SELECT COUNT(*) FROM t1 WHERE n2 IS NULL;
+SELECT COUNT(*) FROM t1 WHERE n2 IS NOT NULL;
+
+--echo #
+--echo # the rows that are written after the change have their own values
+--echo #
+INSERT INTO t1 VALUES (300001, 1, 'new', '2022-02-02', 8, 'eight'), (300002, 2, 'new', NULL, 9, NULL);
+INSERT INTO t2 VALUES (300001, 1, 'new', '2022-02-02', 8, 'eight'), (300002, 2, 'new', NULL, 9, NULL);
+UPDATE t1 SET n1 = n1 + 100, n2 = 'updated' WHERE id % 50000 = 1;
+UPDATE t2 SET n1 = n1 + 100, n2 = 'updated' WHERE id % 50000 = 1;
+DELETE FROM t1 WHERE id % 50000 = 2;
+DELETE FROM t2 WHERE id % 50000 = 2;
+--source suite/warp/include/alter_columns_compare.inc
+SELECT n1, n2, COUNT(*) FROM t1 GROUP BY n1, n2 ORDER BY n1, n2;
+
+--echo #
+--echo # columns of every type, first, in the middle and at the end, in one
+--echo # statement
+--echo #
+let $columns =
+  ADD COLUMN a_tiny TINYINT NOT NULL DEFAULT -5 FIRST,
+  ADD COLUMN a_small SMALLINT UNSIGNED DEFAULT 65000 AFTER id,
+  ADD COLUMN a_medium MEDIUMINT NOT NULL AFTER a_small,
+  ADD COLUMN a_big BIGINT DEFAULT -9000000000 AFTER v,
+  ADD COLUMN a_ubig BIGINT UNSIGNED NOT NULL DEFAULT 18446744073709551615 AFTER a_big,
+  ADD COLUMN a_float FLOAT DEFAULT 1.5,
+  ADD COLUMN a_double DOUBLE NOT NULL DEFAULT -2.25,
+  ADD COLUMN a_dec DECIMAL(12,3) DEFAULT 12345.678,
+  ADD COLUMN a_dec0 DECIMAL(5,0) NOT NULL,
+  ADD COLUMN a_char CHAR(5) NOT NULL DEFAULT 'ab',
+  ADD COLUMN a_varchar VARCHAR(50) DEFAULT 'it''s "quoted", with a comma and a \\\\',
+  ADD COLUMN a_empty VARCHAR(5) NOT NULL DEFAULT '',
+  ADD COLUMN a_implicit VARCHAR(5) NOT NULL,
+  ADD COLUMN a_binary VARBINARY(8) DEFAULT 0x00FF0041,
+  ADD COLUMN a_date DATE DEFAULT '2024-02-29',
+  ADD COLUMN a_datetime DATETIME(6) NOT NULL DEFAULT '2024-02-29 12:34:56.123456',
+  ADD COLUMN a_time TIME DEFAULT '-12:00:01',
+  ADD COLUMN a_timestamp TIMESTAMP NULL DEFAULT '2024-02-29 01:02:03',
+  ADD COLUMN a_year YEAR DEFAULT 2024,
+  ADD COLUMN a_enum ENUM('x','y','z') NOT NULL DEFAULT 'y',
+  ADD COLUMN a_enum_null ENUM('x','y','z'),
+  ADD COLUMN a_set SET('p','q','r') DEFAULT 'p,r',
+  ADD COLUMN a_bit BIT(10) NOT NULL DEFAULT b'1000000101',
+  ADD COLUMN a_text TEXT,
+  ADD COLUMN a_blob BLOB,
+  ADD COLUMN a_json JSON;
+eval ALTER TABLE t1 $columns, ALGORITHM=INPLACE, LOCK=NONE;
+eval ALTER TABLE t2 $columns, ALGORITHM=COPY;
+--source suite/warp/include/alter_columns_compare.inc
+--source suite/warp/include/alter_columns_leftovers.inc
+--query_vertical SELECT a_tiny, id, a_small, a_medium, v, a_big, a_ubig, s, d, n1, n2, a_float, a_double, a_dec, a_dec0, a_char, a_varchar, a_empty, a_implicit, HEX(a_binary) AS hex_binary, a_date, a_datetime, a_time, a_timestamp, a_year, a_enum, a_enum_null, a_set, a_bit + 0 AS bit_value, a_text, a_blob, a_json FROM t1 WHERE id IN (6, 300001) ORDER BY id
+--echo # conditions on the new columns and on the columns that moved
+SELECT COUNT(*) FROM t1 WHERE a_tiny = -5 AND a_small = 65000 AND a_medium = 0 AND a_big = -9000000000
+  AND a_ubig = 18446744073709551615 AND a_double = -2.25 AND a_dec = 12345.678 AND a_dec0 = 0
+  AND a_char = 'ab' AND a_empty = '' AND a_implicit = '' AND a_date = '2024-02-29'
+  AND a_datetime = '2024-02-29 12:34:56.123456' AND a_time = '-12:00:01'
+  AND a_timestamp = '2024-02-29 01:02:03' AND a_year = 2024 AND a_enum = 'y' AND a_enum_null IS NULL
+  AND a_set = 'p,r' AND a_bit = b'1000000101' AND a_text IS NULL AND a_blob IS NULL AND a_json IS NULL
+  AND a_binary = 0x00FF0041;
+SELECT COUNT(*), SUM(v), MIN(d), MAX(d), MAX(s) FROM t1 WHERE n1 = 7;
+SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
+SELECT COUNT(*) FROM t1 FORCE INDEX (k_v) WHERE v = 3;
+SELECT a_enum, a_set, COUNT(*) FROM t1 GROUP BY a_enum, a_set;
+
+--echo #
+--echo # columns are dropped: the first, one in the middle, one with an index,
+--echo # and the columns after them have other positions
+--echo #
+ALTER TABLE t1 DROP COLUMN a_tiny, DROP COLUMN a_big, DROP COLUMN v, DROP COLUMN a_text, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE t2 DROP COLUMN a_tiny, DROP COLUMN a_big, DROP COLUMN v, DROP COLUMN a_text, ALGORITHM=COPY;
+--source suite/warp/include/alter_columns_compare.inc
+--source suite/warp/include/alter_columns_leftovers.inc
+SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
+SELECT COUNT(*), MIN(d), MAX(d), MAX(s) FROM t1 WHERE n1 = 7 AND a_enum = 'y' AND a_dec = 12345.678;
+
+--echo #
+--echo # columns are added, dropped and moved by one statement
+--echo #
+let $columns =
+  DROP COLUMN a_small, ADD COLUMN b1 INT NOT NULL DEFAULT 11 AFTER id, DROP COLUMN n2,
+  ADD COLUMN b2 VARCHAR(8) DEFAULT 'b2' FIRST, MODIFY COLUMN d DATE AFTER a_json,
+  DROP COLUMN a_float;
+eval ALTER TABLE t1 $columns, ALGORITHM=INPLACE;
+eval ALTER TABLE t2 $columns, ALGORITHM=COPY;
+--source suite/warp/include/alter_columns_compare.inc
+--echo # columns are only moved
+ALTER TABLE t1 MODIFY COLUMN id INT NOT NULL AFTER s, MODIFY COLUMN n1 INT NOT NULL DEFAULT 7 FIRST, ALGORITHM=INPLACE;
+ALTER TABLE t2 MODIFY COLUMN id INT NOT NULL AFTER s, MODIFY COLUMN n1 INT NOT NULL DEFAULT 7 FIRST, ALGORITHM=COPY;
+--source suite/warp/include/alter_columns_compare.inc
+--source suite/warp/include/alter_columns_leftovers.inc
+SHOW CREATE TABLE t1;
+
+--echo #
+--echo # the table is written and read as before
+--echo #
+INSERT INTO t1 (id, s, d, a_medium, a_dec0, a_implicit) VALUES (300010, 'after', '2023-03-03', 1, 2, 'i');
+INSERT INTO t2 (id, s, d, a_medium, a_dec0, a_implicit) VALUES (300010, 'after', '2023-03-03', 1, 2, 'i');
+UPDATE t1 SET b1 = 12, a_enum = 'z' WHERE id % 60000 = 5;
+UPDATE t2 SET b1 = 12, a_enum = 'z' WHERE id % 60000 = 5;
+DELETE FROM t1 WHERE id % 60000 = 6;
+DELETE FROM t2 WHERE id % 60000 = 6;
+--source suite/warp/include/alter_columns_compare.inc
+SELECT b1, b2, a_enum, COUNT(*) FROM t1 GROUP BY b1, b2, a_enum ORDER BY b1, a_enum;
+OPTIMIZE TABLE t1;
+--source suite/warp/include/alter_columns_compare.inc
+
+--echo #
+--echo # the same after a restart
+--echo #
+--source include/restart_mysqld.inc
+SET GLOBAL warp_partition_max_rows = 64000;
+--source suite/warp/include/alter_columns_compare.inc
+SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
+ALTER TABLE t1 ADD COLUMN after_restart INT DEFAULT 3, ALGORITHM=INPLACE;
+ALTER TABLE t2 ADD COLUMN after_restart INT DEFAULT 3, ALGORITHM=COPY;
+--source suite/warp/include/alter_columns_compare.inc
+--source suite/warp/include/alter_columns_leftovers.inc
+DROP TABLE t1, t2;
+
+--echo #
+--echo # UNIQUE and PRIMARY KEY columns that move are still checked, and a table
+--echo # without rows is changed too
+--echo #
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, u INT, UNIQUE KEY (u)) ENGINE=WARP;
+ALTER TABLE t1 ADD COLUMN e INT NOT NULL DEFAULT 1 FIRST, ALGORITHM=INPLACE;
+INSERT INTO t1 (id, u) VALUES (1, 10), (2, 20), (3, NULL);
+ALTER TABLE t1 ADD COLUMN f VARCHAR(4) COLLATE utf8mb4_bin DEFAULT 'f' AFTER e, ALGORITHM=INPLACE;
+--error ER_DUP_ENTRY
+INSERT INTO t1 (id, u) VALUES (2, 30);
+--error ER_DUP_ENTRY
+INSERT INTO t1 (id, u) VALUES (4, 20);
+INSERT INTO t1 (id, u) VALUES (4, 40);
+ALTER TABLE t1 DROP COLUMN e, ALGORITHM=INPLACE;
+--error ER_DUP_ENTRY
+INSERT INTO t1 (id, u) VALUES (4, 50);
+--error ER_DUP_ENTRY
+INSERT INTO t1 (id, u) VALUES (5, 40);
+SELECT * FROM t1 ORDER BY id;
+SELECT * FROM t1 WHERE id = 4;
+SELECT * FROM t1 WHERE u = 20;
+DROP TABLE t1;
+
+--echo #
+--echo # An ENUM column with the same value in every row, which is what a new
+--echo # ENUM column is, was read with another value after its partition was
+--echo # written again (OPTIMIZE TABLE, the purge)
+--echo #
+CREATE TABLE t1 (id INT NOT NULL, e ENUM('x','y') NOT NULL DEFAULT 'y') ENGINE=WARP;
+INSERT INTO t1 VALUES (1, 'y'), (2, 'y'), (3, 'y');
+ALTER TABLE t1 ADD COLUMN f ENUM('p','q','r') NOT NULL DEFAULT 'r', ALGORITHM=INPLACE;
+DELETE FROM t1 WHERE id = 1;
+OPTIMIZE TABLE t1;
+SELECT * FROM t1 ORDER BY id;
+SELECT COUNT(*) FROM t1 WHERE e = 'y' AND f = 'r';
+INSERT INTO t1 VALUES (4, 'x', 'p');
+OPTIMIZE TABLE t1;
+SELECT * FROM t1 ORDER BY id;
+DROP TABLE t1;
+
+--echo #
+--echo # what is not the same value for every row, or changes the rows that
+--echo # exist, is not done in place: the table is copied unless
+--echo # ALGORITHM=INPLACE is asked for
+--echo #
+CREATE TABLE t1 (id INT NOT NULL, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD COLUMN x INT, ALGORITHM=INSTANT;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD COLUMN x INT NOT NULL AUTO_INCREMENT PRIMARY KEY, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD COLUMN x INT NOT NULL UNIQUE, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD COLUMN x INT GENERATED ALWAYS AS (v + 1) STORED, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD COLUMN x INT GENERATED ALWAYS AS (v + 1) VIRTUAL, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD COLUMN x TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD COLUMN x DATE NOT NULL, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD COLUMN x INT, MODIFY COLUMN v BIGINT, ALGORITHM=INPLACE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 MODIFY COLUMN v INT NOT NULL, ALGORITHM=INPLACE;
+--error 1031
+ALTER TABLE t1 ADD COLUMN x VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, ALGORITHM=INPLACE;
+--source suite/warp/include/alter_columns_leftovers.inc
+SELECT * FROM t1 ORDER BY id;
+--echo # the copy does them
+ALTER TABLE t1 ADD COLUMN x INT GENERATED ALWAYS AS (v + 1) STORED, ADD COLUMN y INT DEFAULT 2;
+SELECT * FROM t1 ORDER BY id;
+--echo # a column is added to, and dropped from, a table with a generated column
+ALTER TABLE t1 ADD COLUMN z INT NOT NULL DEFAULT 5 AFTER id, DROP COLUMN y, ALGORITHM=INPLACE;
+INSERT INTO t1 (id, v) VALUES (4, 40);
+SELECT * FROM t1 ORDER BY id;
+DROP TABLE t1;
+
+--echo #
+--echo # a partitioned table is copied
+--echo #
+CREATE TABLE t1 (id INT NOT NULL, v INT) ENGINE=WARP PARTITION BY HASH (id) PARTITIONS 2;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE t1 ADD COLUMN x INT DEFAULT 1, ALGORITHM=INPLACE;
+ALTER TABLE t1 ADD COLUMN x INT DEFAULT 1;
+SELECT * FROM t1 ORDER BY id;
+DROP TABLE t1;
+
+SET GLOBAL warp_partition_max_rows = DEFAULT;
+SET SESSION cte_max_recursion_depth = DEFAULT;

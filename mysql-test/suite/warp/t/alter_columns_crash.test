@@ -1,0 +1,80 @@
+--echo #
+--echo # A server that stops while a WARP table is altered in place: the ALTER
+--echo # has a transaction log, and when the server starts the ALTER that did
+--echo # not end is undone.  The table is as it was, with the rows that were
+--echo # written while the ALTER ran.
+--echo #
+--source include/not_valgrind.inc
+
+call mtr.add_suppression("MY-015655");
+SET SESSION cte_max_recursion_depth = 300000;
+SET GLOBAL warp_partition_max_rows = 64000;
+
+CREATE TABLE t1 (id INT NOT NULL, v INT, s VARCHAR(20), KEY k_id (id))
+  ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO t1 WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 200000)
+  SELECT x, x % 10, CONCAT('s', x) FROM n;
+SELECT COUNT(*), SUM(v), MAX(s) FROM t1;
+
+--echo # columns are added, dropped and moved, the ALTER waits before its commit
+SET GLOBAL warp_alter_pause = 1;
+connect (alt, localhost, root,,);
+send ALTER TABLE t1 ADD COLUMN a INT NOT NULL DEFAULT 1 FIRST, DROP COLUMN v, ADD COLUMN b VARCHAR(10) DEFAULT 'b', ALGORITHM=INPLACE, LOCK=NONE;
+connection default;
+--source suite/warp/include/alter_columns_wait_paused.inc
+INSERT INTO t1 VALUES (200001, 1, 'during'), (200002, 2, 'during');
+DELETE FROM t1 WHERE id = 5;
+--echo # the files of the new columns and the transaction log of the ALTER
+--source suite/warp/include/alter_columns_files.inc
+
+--echo # the server is killed
+--source include/kill_and_restart_mysqld.inc
+disconnect alt;
+
+--echo # the ALTER was undone
+SHOW CREATE TABLE t1;
+SELECT COUNT(*), SUM(v), MAX(s) FROM t1;
+SELECT * FROM t1 WHERE id IN (4, 5, 6, 200001, 200002) ORDER BY id;
+SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
+--source suite/warp/include/alter_columns_leftovers.inc
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN = WARP: the ALTER TABLE of ./test/t1.data that did not end was undone
+--source include/search_pattern.inc
+
+--echo # and it is done again
+SET GLOBAL warp_partition_max_rows = 64000;
+ALTER TABLE t1 ADD COLUMN a INT NOT NULL DEFAULT 1 FIRST, DROP COLUMN v, ADD COLUMN b VARCHAR(10) DEFAULT 'b', ALGORITHM=INPLACE, LOCK=NONE;
+SHOW CREATE TABLE t1;
+SELECT COUNT(*), SUM(a), MAX(s), MIN(b), MAX(b) FROM t1;
+SELECT * FROM t1 WHERE id IN (4, 5, 6, 200001, 200002) ORDER BY id;
+--source suite/warp/include/alter_columns_leftovers.inc
+--source include/restart_mysqld.inc
+SELECT COUNT(*), SUM(a), MAX(s), MIN(b), MAX(b) FROM t1;
+
+--echo #
+--echo # The server stops in the commit of the ALTER, when the files have their
+--echo # new names and the commit record is not written: the files get their
+--echo # old names back.
+--echo #
+SET GLOBAL warp_partition_max_rows = 64000;
+INSERT INTO t1 (id, s) VALUES (200003, 'more');
+SET GLOBAL warp_alter_pause = 2;
+connect (alt, localhost, root,,);
+send ALTER TABLE t1 DROP COLUMN a, ADD COLUMN c DATE NOT NULL DEFAULT '2024-02-29' AFTER id, ADD COLUMN d INT, DROP COLUMN b, ALGORITHM=INPLACE, LOCK=NONE;
+connection default;
+--source suite/warp/include/alter_columns_wait_paused.inc
+--source suite/warp/include/alter_columns_files.inc
+--source include/kill_and_restart_mysqld.inc
+disconnect alt;
+SHOW CREATE TABLE t1;
+SELECT COUNT(*), SUM(a), MAX(s), MIN(b), MAX(b) FROM t1;
+SELECT * FROM t1 WHERE id IN (4, 5, 6, 200001, 200003) ORDER BY id;
+SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
+--source suite/warp/include/alter_columns_leftovers.inc
+--echo # and it is done again
+ALTER TABLE t1 DROP COLUMN a, ADD COLUMN c DATE NOT NULL DEFAULT '2024-02-29' AFTER id, ADD COLUMN d INT, DROP COLUMN b, ALGORITHM=INPLACE, LOCK=NONE;
+SHOW CREATE TABLE t1;
+SELECT COUNT(*), MAX(s), MIN(c), MAX(c), COUNT(d) FROM t1;
+SELECT * FROM t1 WHERE id IN (4, 5, 6, 200001, 200003) ORDER BY id;
+--source suite/warp/include/alter_columns_leftovers.inc
+DROP TABLE t1;
