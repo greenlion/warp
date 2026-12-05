@@ -516,6 +516,44 @@ class Generator {
     @param by_name  the list of a set operation: its expressions are the
                     columns of the result, which are named
   */
+  /** Is the item an ENUM or a SET column? */
+  static bool is_enum_or_set(Item *item) {
+    if (item->real_item()->type() != Item::FIELD_ITEM) return false;
+    const Field *field = down_cast<Item_field *>(item->real_item())->field;
+    return field != nullptr && (field->real_type() == MYSQL_TYPE_ENUM ||
+                                field->real_type() == MYSQL_TYPE_SET);
+  }
+
+  /**
+    What MySQL sorts an ENUM or a SET column by: the number of the value of
+    the ENUM (0 for a value that is not one of its values), the bits of the
+    values of the SET.  The column of DuckDB has the names, which sort as
+    text.
+  */
+  std::string gen_enum_order(Item *item) {
+    const std::string column = gen_item(item);
+    const Field *field = down_cast<Item_field *>(item->real_item())->field;
+    const TYPELIB *typelib = down_cast<const Field_enum *>(field)->typelib;
+    std::string key;
+    if (field->real_type() == MYSQL_TYPE_ENUM) {
+      key = "COALESCE(list_position([";
+      for (uint i = 0; typelib != nullptr && i < typelib->count; i++) {
+        if (i > 0) key += ", ";
+        key += quote_str(typelib->type_names[i], typelib->type_lengths[i]);
+      }
+      key += "], " + column + "), 0)";
+    } else {
+      key = "(0";
+      for (uint i = 0; typelib != nullptr && i < typelib->count && i < 64; i++) {
+        key += " + CASE WHEN list_contains(string_split(" + column + ", ','), " +
+               quote_str(typelib->type_names[i], typelib->type_lengths[i]) +
+               ") THEN " + std::to_string(1ULL << i) + " ELSE 0 END";
+      }
+      key += ")";
+    }
+    return "(CASE WHEN " + column + " IS NULL THEN NULL ELSE " + key + " END)";
+  }
+
   std::string gen_order_list(ORDER *order, bool by_name) {
     std::string out;
     for (; order != nullptr; order = order->next) {
@@ -524,6 +562,8 @@ class Generator {
       if (by_name && item->real_item()->type() == Item::FIELD_ITEM) {
         Item_field *field = down_cast<Item_field *>(item->real_item());
         out += quote_id(field->field_name);
+      } else if (is_enum_or_set(item)) {
+        out += gen_enum_order(item);
       } else {
         out += gen_item(item);
       }

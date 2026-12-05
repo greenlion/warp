@@ -1,0 +1,398 @@
+#
+# JSON, BIT, ENUM and SET columns in RAPID.
+#
+# - a JSON value that came through the binary log was stored in its
+#   binary form, not as its text
+# - a BIT column was bytes after the load and a number through the binary
+#   log: it is a number, and it is compared with bit and hexadecimal
+#   literals
+# - ORDER BY of an ENUM or a SET column sorted the names; MySQL sorts the
+#   numbers of the values
+# Every query gives the same in RAPID and in InnoDB.
+#
+SET SESSION rapid_load_threads = 1;
+CREATE TABLE t1 (
+id INT NOT NULL PRIMARY KEY, j JSON, b1 BIT(1), b10 BIT(10) NOT NULL DEFAULT b'0', b64 BIT(64),
+e ENUM('zebra','apple','mango'), st SET('z','a','m','b')
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin SECONDARY_ENGINE=RAPID;
+INSERT INTO t1 VALUES
+(1, '{"a": 1, "b": [1, 2, {"c": "x"}], "s": "it''s \\"quoted\\""}', b'1', b'101', 0xFFFFFFFFFFFFFFFF, 'zebra', 'z'),
+(2, '[1, 2.5, "three", null, true]', b'0', b'1000000001', b'1', 'apple', 'a,z'),
+(3, '"just a string"', NULL, b'0', NULL, 'mango', 'm'),
+(4, NULL, b'1', b'1111111111', 0x0102030405060708, NULL, NULL),
+(5, '{}', b'0', b'11', 0, 'apple', ''),
+(6, 'null', b'1', b'100', 256, 'zebra', 'b,m'),
+(7, '{"n": {"deep": [[], {}]}}', b'0', b'101', 65535, 'mango', 'a,b,m,z'),
+(8, '12345', b'1', b'10', 4294967296, 'zebra', 'a');
+ALTER TABLE t1 SECONDARY_LOAD;
+# after the load
+# in RAPID
+SET SESSION use_secondary_engine = FORCED;
+SELECT id, j, b1 + 0 AS b1, b10 + 0 AS b10, b64 + 0 AS b64, e, st FROM t1 ORDER BY id;
+id	j	b1	b10	b64	e	st
+1	{"a": 1, "b": [1, 2, {"c": "x"}], "s": "it's \"quoted\""}	1	5	18446744073709551615	zebra	z
+2	[1, 2.5, "three", null, true]	0	513	1	apple	z,a
+3	"just a string"	NULL	0	NULL	mango	m
+4	NULL	1	1023	72623859790382856	NULL	NULL
+5	{}	0	3	0	apple	
+6	null	1	4	256	zebra	m,b
+7	{"n": {"deep": [[], {}]}}	0	5	65535	mango	z,a,m,b
+8	12345	1	2	4294967296	zebra	a
+SELECT id FROM t1 WHERE b10 = b'101' OR b64 = 0xFFFFFFFFFFFFFFFF OR b64 = 256 OR b10 = 0x03 ORDER BY id;
+id
+1
+5
+6
+7
+SELECT id FROM t1 WHERE b1 = 1 AND b10 > b'10' ORDER BY id;
+id
+1
+4
+6
+SELECT id, e FROM t1 ORDER BY e, id;
+id	e
+4	NULL
+1	zebra
+6	zebra
+8	zebra
+2	apple
+5	apple
+3	mango
+7	mango
+SELECT id, e FROM t1 ORDER BY e DESC, id DESC;
+id	e
+7	mango
+3	mango
+5	apple
+2	apple
+8	zebra
+6	zebra
+1	zebra
+4	NULL
+SELECT id, st FROM t1 ORDER BY st, id;
+id	st
+4	NULL
+5	
+1	z
+8	a
+2	z,a
+3	m
+6	m,b
+7	z,a,m,b
+SELECT id, st FROM t1 ORDER BY st DESC, id;
+id	st
+7	z,a,m,b
+6	m,b
+3	m
+2	z,a
+8	a
+1	z
+5	
+4	NULL
+SELECT e, COUNT(*) AS n, MIN(id) AS first_id FROM t1 GROUP BY e ORDER BY e;
+e	n	first_id
+NULL	1	4
+zebra	3	1
+apple	2	2
+mango	2	3
+SELECT st, COUNT(*) AS n FROM t1 GROUP BY st ORDER BY st DESC;
+st	n
+z,a,m,b	1
+m,b	1
+m	1
+z,a	1
+a	1
+z	1
+	1
+NULL	1
+SELECT COUNT(*), COUNT(j), COUNT(b1), SUM(b1), SUM(b10), MAX(b10 + 0), COUNT(DISTINCT b64), MIN(e), MAX(e), MIN(st), MAX(st) FROM t1;
+COUNT(*)	COUNT(j)	COUNT(b1)	SUM(b1)	SUM(b10)	MAX(b10 + 0)	COUNT(DISTINCT b64)	MIN(e)	MAX(e)	MIN(st)	MAX(st)
+8	7	7	4	1555	1023	7	apple	zebra		z,a,m,b
+SELECT id, b10 + 1 AS plus_one, b10 + 0x0F AS plus_fifteen, b1 * 3 AS times FROM t1 WHERE id <= 3 ORDER BY id;
+id	plus_one	plus_fifteen	times
+1	6	20	3
+2	514	528	0
+3	1	15	NULL
+# in InnoDB
+SET SESSION use_secondary_engine = OFF;
+SELECT id, j, b1 + 0 AS b1, b10 + 0 AS b10, b64 + 0 AS b64, e, st FROM t1 ORDER BY id;
+id	j	b1	b10	b64	e	st
+1	{"a": 1, "b": [1, 2, {"c": "x"}], "s": "it's \"quoted\""}	1	5	18446744073709551615	zebra	z
+2	[1, 2.5, "three", null, true]	0	513	1	apple	z,a
+3	"just a string"	NULL	0	NULL	mango	m
+4	NULL	1	1023	72623859790382856	NULL	NULL
+5	{}	0	3	0	apple	
+6	null	1	4	256	zebra	m,b
+7	{"n": {"deep": [[], {}]}}	0	5	65535	mango	z,a,m,b
+8	12345	1	2	4294967296	zebra	a
+SELECT id FROM t1 WHERE b10 = b'101' OR b64 = 0xFFFFFFFFFFFFFFFF OR b64 = 256 OR b10 = 0x03 ORDER BY id;
+id
+1
+5
+6
+7
+SELECT id FROM t1 WHERE b1 = 1 AND b10 > b'10' ORDER BY id;
+id
+1
+4
+6
+SELECT id, e FROM t1 ORDER BY e, id;
+id	e
+4	NULL
+1	zebra
+6	zebra
+8	zebra
+2	apple
+5	apple
+3	mango
+7	mango
+SELECT id, e FROM t1 ORDER BY e DESC, id DESC;
+id	e
+7	mango
+3	mango
+5	apple
+2	apple
+8	zebra
+6	zebra
+1	zebra
+4	NULL
+SELECT id, st FROM t1 ORDER BY st, id;
+id	st
+4	NULL
+5	
+1	z
+8	a
+2	z,a
+3	m
+6	m,b
+7	z,a,m,b
+SELECT id, st FROM t1 ORDER BY st DESC, id;
+id	st
+7	z,a,m,b
+6	m,b
+3	m
+2	z,a
+8	a
+1	z
+5	
+4	NULL
+SELECT e, COUNT(*) AS n, MIN(id) AS first_id FROM t1 GROUP BY e ORDER BY e;
+e	n	first_id
+NULL	1	4
+zebra	3	1
+apple	2	2
+mango	2	3
+SELECT st, COUNT(*) AS n FROM t1 GROUP BY st ORDER BY st DESC;
+st	n
+z,a,m,b	1
+m,b	1
+m	1
+z,a	1
+a	1
+z	1
+	1
+NULL	1
+SELECT COUNT(*), COUNT(j), COUNT(b1), SUM(b1), SUM(b10), MAX(b10 + 0), COUNT(DISTINCT b64), MIN(e), MAX(e), MIN(st), MAX(st) FROM t1;
+COUNT(*)	COUNT(j)	COUNT(b1)	SUM(b1)	SUM(b10)	MAX(b10 + 0)	COUNT(DISTINCT b64)	MIN(e)	MAX(e)	MIN(st)	MAX(st)
+8	7	7	4	1555	1023	7	apple	zebra		z,a,m,b
+SELECT id, b10 + 1 AS plus_one, b10 + 0x0F AS plus_fifteen, b1 * 3 AS times FROM t1 WHERE id <= 3 ORDER BY id;
+id	plus_one	plus_fifteen	times
+1	6	20	3
+2	514	528	0
+3	1	15	NULL
+# rows are inserted, updated and deleted
+INSERT INTO t1 VALUES
+(11, '{"new": [1, {"k": "v\\\\n"}], "u": "\\u00e9"}', b'1', b'1010101010', 0x8000000000000000, 'apple', 'b'),
+(12, '[]', NULL, b'1', 1, 'mango', 'm,z'),
+(13, NULL, b'0', b'0', NULL, NULL, '');
+UPDATE t1 SET j = '{"updated": true, "id": 2}', b10 = b'111', b64 = 0x00FF, e = 'zebra', st = 'a,b' WHERE id = 2;
+UPDATE t1 SET j = JSON_SET(j, '$.added', 5), b1 = b'0' WHERE id IN (1, 5);
+UPDATE t1 SET b1 = b'1', b10 = b10 | b'1000000000' WHERE id = 3;
+DELETE FROM t1 WHERE id IN (6, 8);
+SET SESSION use_secondary_engine = FORCED;
+# after the changes
+# in RAPID
+SET SESSION use_secondary_engine = FORCED;
+SELECT id, j, b1 + 0 AS b1, b10 + 0 AS b10, b64 + 0 AS b64, e, st FROM t1 ORDER BY id;
+id	j	b1	b10	b64	e	st
+1	{"a": 1, "b": [1, 2, {"c": "x"}], "s": "it's \"quoted\"", "added": 5}	0	5	18446744073709551615	zebra	z
+2	{"id": 2, "updated": true}	0	7	255	zebra	a,b
+3	"just a string"	1	512	NULL	mango	m
+4	NULL	1	1023	72623859790382856	NULL	NULL
+5	{"added": 5}	0	3	0	apple	
+7	{"n": {"deep": [[], {}]}}	0	5	65535	mango	z,a,m,b
+11	{"u": "é", "new": [1, {"k": "v\\n"}]}	1	682	9223372036854775808	apple	b
+12	[]	NULL	1	1	mango	z,m
+13	NULL	0	0	NULL	NULL	
+SELECT id FROM t1 WHERE b10 = b'101' OR b64 = 0xFFFFFFFFFFFFFFFF OR b64 = 256 OR b10 = 0x03 ORDER BY id;
+id
+1
+5
+7
+SELECT id FROM t1 WHERE b1 = 1 AND b10 > b'10' ORDER BY id;
+id
+3
+4
+11
+SELECT id, e FROM t1 ORDER BY e, id;
+id	e
+4	NULL
+13	NULL
+1	zebra
+2	zebra
+5	apple
+11	apple
+3	mango
+7	mango
+12	mango
+SELECT id, e FROM t1 ORDER BY e DESC, id DESC;
+id	e
+12	mango
+7	mango
+3	mango
+11	apple
+5	apple
+2	zebra
+1	zebra
+13	NULL
+4	NULL
+SELECT id, st FROM t1 ORDER BY st, id;
+id	st
+4	NULL
+5	
+13	
+1	z
+3	m
+12	z,m
+11	b
+2	a,b
+7	z,a,m,b
+SELECT id, st FROM t1 ORDER BY st DESC, id;
+id	st
+7	z,a,m,b
+2	a,b
+11	b
+12	z,m
+3	m
+1	z
+5	
+13	
+4	NULL
+SELECT e, COUNT(*) AS n, MIN(id) AS first_id FROM t1 GROUP BY e ORDER BY e;
+e	n	first_id
+NULL	2	4
+zebra	2	1
+apple	2	5
+mango	3	3
+SELECT st, COUNT(*) AS n FROM t1 GROUP BY st ORDER BY st DESC;
+st	n
+z,a,m,b	1
+a,b	1
+b	1
+z,m	1
+m	1
+z	1
+	2
+NULL	1
+SELECT COUNT(*), COUNT(j), COUNT(b1), SUM(b1), SUM(b10), MAX(b10 + 0), COUNT(DISTINCT b64), MIN(e), MAX(e), MIN(st), MAX(st) FROM t1;
+COUNT(*)	COUNT(j)	COUNT(b1)	SUM(b1)	SUM(b10)	MAX(b10 + 0)	COUNT(DISTINCT b64)	MIN(e)	MAX(e)	MIN(st)	MAX(st)
+9	7	8	3	2238	1023	7	apple	zebra		z,m
+SELECT id, b10 + 1 AS plus_one, b10 + 0x0F AS plus_fifteen, b1 * 3 AS times FROM t1 WHERE id <= 3 ORDER BY id;
+id	plus_one	plus_fifteen	times
+1	6	20	0
+2	8	22	0
+3	513	527	3
+# in InnoDB
+SET SESSION use_secondary_engine = OFF;
+SELECT id, j, b1 + 0 AS b1, b10 + 0 AS b10, b64 + 0 AS b64, e, st FROM t1 ORDER BY id;
+id	j	b1	b10	b64	e	st
+1	{"a": 1, "b": [1, 2, {"c": "x"}], "s": "it's \"quoted\"", "added": 5}	0	5	18446744073709551615	zebra	z
+2	{"id": 2, "updated": true}	0	7	255	zebra	a,b
+3	"just a string"	1	512	NULL	mango	m
+4	NULL	1	1023	72623859790382856	NULL	NULL
+5	{"added": 5}	0	3	0	apple	
+7	{"n": {"deep": [[], {}]}}	0	5	65535	mango	z,a,m,b
+11	{"u": "é", "new": [1, {"k": "v\\n"}]}	1	682	9223372036854775808	apple	b
+12	[]	NULL	1	1	mango	z,m
+13	NULL	0	0	NULL	NULL	
+SELECT id FROM t1 WHERE b10 = b'101' OR b64 = 0xFFFFFFFFFFFFFFFF OR b64 = 256 OR b10 = 0x03 ORDER BY id;
+id
+1
+5
+7
+SELECT id FROM t1 WHERE b1 = 1 AND b10 > b'10' ORDER BY id;
+id
+3
+4
+11
+SELECT id, e FROM t1 ORDER BY e, id;
+id	e
+4	NULL
+13	NULL
+1	zebra
+2	zebra
+5	apple
+11	apple
+3	mango
+7	mango
+12	mango
+SELECT id, e FROM t1 ORDER BY e DESC, id DESC;
+id	e
+12	mango
+7	mango
+3	mango
+11	apple
+5	apple
+2	zebra
+1	zebra
+13	NULL
+4	NULL
+SELECT id, st FROM t1 ORDER BY st, id;
+id	st
+4	NULL
+5	
+13	
+1	z
+3	m
+12	z,m
+11	b
+2	a,b
+7	z,a,m,b
+SELECT id, st FROM t1 ORDER BY st DESC, id;
+id	st
+7	z,a,m,b
+2	a,b
+11	b
+12	z,m
+3	m
+1	z
+5	
+13	
+4	NULL
+SELECT e, COUNT(*) AS n, MIN(id) AS first_id FROM t1 GROUP BY e ORDER BY e;
+e	n	first_id
+NULL	2	4
+zebra	2	1
+apple	2	5
+mango	3	3
+SELECT st, COUNT(*) AS n FROM t1 GROUP BY st ORDER BY st DESC;
+st	n
+z,a,m,b	1
+a,b	1
+b	1
+z,m	1
+m	1
+z	1
+	2
+NULL	1
+SELECT COUNT(*), COUNT(j), COUNT(b1), SUM(b1), SUM(b10), MAX(b10 + 0), COUNT(DISTINCT b64), MIN(e), MAX(e), MIN(st), MAX(st) FROM t1;
+COUNT(*)	COUNT(j)	COUNT(b1)	SUM(b1)	SUM(b10)	MAX(b10 + 0)	COUNT(DISTINCT b64)	MIN(e)	MAX(e)	MIN(st)	MAX(st)
+9	7	8	3	2238	1023	7	apple	zebra		z,m
+SELECT id, b10 + 1 AS plus_one, b10 + 0x0F AS plus_fifteen, b1 * 3 AS times FROM t1 WHERE id <= 3 ORDER BY id;
+id	plus_one	plus_fifteen	times
+1	6	20	0
+2	8	22	0
+3	513	527	3
+SET SESSION use_secondary_engine = OFF;
+ALTER TABLE t1 SECONDARY_UNLOAD;
+DROP TABLE t1;

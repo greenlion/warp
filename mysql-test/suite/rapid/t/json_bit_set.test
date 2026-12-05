@@ -1,0 +1,116 @@
+--disable_query_log
+eval INSTALL PLUGIN rapid SONAME 'ha_rapid.so';
+--enable_query_log
+
+--echo #
+--echo # JSON, BIT, ENUM and SET columns in RAPID.
+--echo #
+--echo # - a JSON value that came through the binary log was stored in its
+--echo #   binary form, not as its text
+--echo # - a BIT column was bytes after the load and a number through the binary
+--echo #   log: it is a number, and it is compared with bit and hexadecimal
+--echo #   literals
+--echo # - ORDER BY of an ENUM or a SET column sorted the names; MySQL sorts the
+--echo #   numbers of the values
+--echo # Every query gives the same in RAPID and in InnoDB.
+--echo #
+SET SESSION rapid_load_threads = 1;
+CREATE TABLE t1 (
+  id INT NOT NULL PRIMARY KEY, j JSON, b1 BIT(1), b10 BIT(10) NOT NULL DEFAULT b'0', b64 BIT(64),
+  e ENUM('zebra','apple','mango'), st SET('z','a','m','b')
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin SECONDARY_ENGINE=RAPID;
+INSERT INTO t1 VALUES
+  (1, '{"a": 1, "b": [1, 2, {"c": "x"}], "s": "it''s \\"quoted\\""}', b'1', b'101', 0xFFFFFFFFFFFFFFFF, 'zebra', 'z'),
+  (2, '[1, 2.5, "three", null, true]', b'0', b'1000000001', b'1', 'apple', 'a,z'),
+  (3, '"just a string"', NULL, b'0', NULL, 'mango', 'm'),
+  (4, NULL, b'1', b'1111111111', 0x0102030405060708, NULL, NULL),
+  (5, '{}', b'0', b'11', 0, 'apple', ''),
+  (6, 'null', b'1', b'100', 256, 'zebra', 'b,m'),
+  (7, '{"n": {"deep": [[], {}]}}', b'0', b'101', 65535, 'mango', 'a,b,m,z'),
+  (8, '12345', b'1', b'10', 4294967296, 'zebra', 'a');
+ALTER TABLE t1 SECONDARY_LOAD;
+
+let $q1 = SELECT id, j, b1 + 0 AS b1, b10 + 0 AS b10, b64 + 0 AS b64, e, st FROM t1 ORDER BY id;
+let $q2 = SELECT id FROM t1 WHERE b10 = b'101' OR b64 = 0xFFFFFFFFFFFFFFFF OR b64 = 256 OR b10 = 0x03 ORDER BY id;
+let $q3 = SELECT id FROM t1 WHERE b1 = 1 AND b10 > b'10' ORDER BY id;
+let $q4 = SELECT id, e FROM t1 ORDER BY e, id;
+let $q5 = SELECT id, e FROM t1 ORDER BY e DESC, id DESC;
+let $q6 = SELECT id, st FROM t1 ORDER BY st, id;
+let $q7 = SELECT id, st FROM t1 ORDER BY st DESC, id;
+let $q8 = SELECT e, COUNT(*) AS n, MIN(id) AS first_id FROM t1 GROUP BY e ORDER BY e;
+let $q9 = SELECT st, COUNT(*) AS n FROM t1 GROUP BY st ORDER BY st DESC;
+let $q10 = SELECT COUNT(*), COUNT(j), COUNT(b1), SUM(b1), SUM(b10), MAX(b10 + 0), COUNT(DISTINCT b64), MIN(e), MAX(e), MIN(st), MAX(st) FROM t1;
+let $q11 = SELECT id, b10 + 1 AS plus_one, b10 + 0x0F AS plus_fifteen, b1 * 3 AS times FROM t1 WHERE id <= 3 ORDER BY id;
+
+let $n = 1;
+while ($n <= 2)
+{
+  if ($n == 1)
+  {
+    --echo # after the load
+  }
+  if ($n == 2)
+  {
+    --echo # after the changes
+  }
+  let $s = 1;
+  while ($s <= 2)
+  {
+    if ($s == 1)
+    {
+      --echo # in RAPID
+    }
+    if ($s == 1)
+    {
+      SET SESSION use_secondary_engine = FORCED;
+    }
+    if ($s == 2)
+    {
+      --echo # in InnoDB
+    }
+    if ($s == 2)
+    {
+      SET SESSION use_secondary_engine = OFF;
+    }
+    eval $q1;
+    eval $q2;
+    eval $q3;
+    eval $q4;
+    eval $q5;
+    eval $q6;
+    eval $q7;
+    eval $q8;
+    eval $q9;
+    eval $q10;
+    eval $q11;
+    inc $s;
+  }
+  if ($n == 1)
+  {
+    --echo # rows are inserted, updated and deleted
+    INSERT INTO t1 VALUES
+      (11, '{"new": [1, {"k": "v\\\\n"}], "u": "\\u00e9"}', b'1', b'1010101010', 0x8000000000000000, 'apple', 'b'),
+      (12, '[]', NULL, b'1', 1, 'mango', 'm,z'),
+      (13, NULL, b'0', b'0', NULL, NULL, '');
+    UPDATE t1 SET j = '{"updated": true, "id": 2}', b10 = b'111', b64 = 0x00FF, e = 'zebra', st = 'a,b' WHERE id = 2;
+    UPDATE t1 SET j = JSON_SET(j, '$.added', 5), b1 = b'0' WHERE id IN (1, 5);
+    UPDATE t1 SET b1 = b'1', b10 = b10 | b'1000000000' WHERE id = 3;
+    DELETE FROM t1 WHERE id IN (6, 8);
+    let $c = `SELECT COUNT(*) FROM t1`;
+    let $g = `SELECT SUM(b10) FROM t1`;
+    let $i = `SELECT SUM(b1) FROM t1`;
+    let $h = `SELECT COUNT(*) FROM t1 WHERE e = 'zebra'`;
+    SET SESSION use_secondary_engine = FORCED;
+    let $wait_timeout = 120;
+    let $wait_condition = SELECT COUNT(*) = $c AND SUM(b10) = $g AND SUM(b1) = $i AND (SELECT COUNT(*) FROM t1 WHERE e = 'zebra') = $h FROM t1;
+    --source include/wait_condition.inc
+  }
+  inc $n;
+}
+SET SESSION use_secondary_engine = OFF;
+ALTER TABLE t1 SECONDARY_UNLOAD;
+DROP TABLE t1;
+
+--disable_query_log
+UNINSTALL PLUGIN rapid;
+--enable_query_log
