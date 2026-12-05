@@ -487,10 +487,55 @@ static void warp_cache_size_update(MYSQL_THD thd, SYS_VAR *var,
   }
 }
 
+/* The memory that the server can use, in bytes: the memory of the machine,
+   or the limit of the container (cgroup) that the server runs in if that is
+   less.  0 if it is not known.  (my_physical_memory() of the server does the
+   same, a plugin can not call it.) */
+static unsigned long long warp_machine_memory() {
+  unsigned long long memory = 0;
+  const long pages = sysconf(_SC_PHYS_PAGES);
+  const long page_size = sysconf(_SC_PAGESIZE);
+  if(pages > 0 && page_size > 0) {
+    memory = (unsigned long long)pages * (unsigned long long)page_size;
+  }
+  /* cgroup v2, then v1; "max" or a very large number is no limit */
+  for(const char *file : {"/sys/fs/cgroup/memory.max",
+                          "/sys/fs/cgroup/memory/memory.limit_in_bytes"}) {
+    FILE *f = fopen(file, "r");
+    if(f == NULL) continue;
+    char line[64] = {0};
+    if(fgets(line, sizeof(line), f) != NULL && line[0] >= '0' && line[0] <= '9') {
+      const unsigned long long limit = strtoull(line, NULL, 10);
+      if(limit > 0 && (memory == 0 || limit < memory)) memory = limit;
+    }
+    fclose(f);
+  }
+  return memory;
+}
+
 static int warp_init_func(void *p) {
   DBUG_ENTER("warp_init_func");
   sql_print_information("WARP storage engine initialization started");
   handlerton *warp_hton;
+  /* warp_dedicated_server: the cache gets 80 percent of the memory of the
+     machine.  A warp_cache_size that is set is kept. */
+  if(my_dedicated_server) {
+    const unsigned long long memory = warp_machine_memory();
+    if(my_cache_size != WARP_DEFAULT_CACHE_SIZE) {
+      sql_print_warning("WARP: warp_dedicated_server is ON and warp_cache_size is set: "
+                        "warp_cache_size stays %llu bytes",
+                        (unsigned long long)my_cache_size);
+    } else if(memory == 0) {
+      sql_print_warning("WARP: warp_dedicated_server is ON, but the memory of the "
+                        "machine is not known: warp_cache_size stays %llu bytes",
+                        (unsigned long long)my_cache_size);
+    } else {
+      my_cache_size = memory / 10 * 8;
+      sql_print_information("WARP: warp_dedicated_server is ON: warp_cache_size is %llu "
+                            "bytes, 80 percent of the %llu bytes of memory of the machine",
+                            (unsigned long long)my_cache_size, memory);
+    }
+  }
   if(my_cache_size>0) {
     if(ibis::fileManager::adjustCacheSize(my_cache_size) != 0) {
       /* FastBit refuses a size that is not larger than the memory it is

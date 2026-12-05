@@ -1,0 +1,42 @@
+#
+# warp_dedicated_server = ON: when the server starts, warp_cache_size is
+# 80 percent of the memory of the machine.  A warp_cache_size that is
+# set is kept.  The variable can only be set when the server starts.
+#
+call mtr.add_suppression("warp_dedicated_server is ON and warp_cache_size is set");
+# the memory of the machine, as the system reports it
+SELECT @@global.warp_dedicated_server;
+@@global.warp_dedicated_server
+1
+cache_is_80_percent_of_memory	cache_is_more_than_the_default
+1	1
+# it can not be set while the server runs
+SET GLOBAL warp_dedicated_server = OFF;
+ERROR HY000: Variable 'warp_dedicated_server' is a read only variable
+SET SESSION warp_dedicated_server = OFF;
+ERROR HY000: Variable 'warp_dedicated_server' is a read only variable
+# the engine works with the cache
+CREATE TABLE t1 (id INT, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+SELECT COUNT(*), SUM(v) FROM t1;
+COUNT(*)	SUM(v)
+3	60
+# a warp_cache_size that is set is kept
+# restart: --warp-dedicated-server=ON --warp-cache-size=1073741824
+SELECT @@global.warp_dedicated_server, @@global.warp_cache_size;
+@@global.warp_dedicated_server	@@global.warp_cache_size
+1	1073741824
+SELECT COUNT(*), SUM(v) FROM t1;
+COUNT(*)	SUM(v)
+3	60
+Pattern "warp_dedicated_server is ON and warp_cache_size is set: warp_cache_size stays 1073741824 bytes" found
+Pattern "warp_dedicated_server is ON: warp_cache_size is [0-9]* bytes, 80 percent of the [0-9]* bytes of memory of the machine" found
+# without it the cache has its default size
+# restart: --warp-dedicated-server=OFF
+SELECT @@global.warp_dedicated_server, @@global.warp_cache_size;
+@@global.warp_dedicated_server	@@global.warp_cache_size
+0	536870912
+SELECT COUNT(*), SUM(v) FROM t1;
+COUNT(*)	SUM(v)
+3	60
+DROP TABLE t1;

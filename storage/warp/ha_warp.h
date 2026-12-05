@@ -175,6 +175,9 @@ static MYSQL_THDVAR_ULONGLONG(
 static void warp_cache_size_update(MYSQL_THD thd, SYS_VAR *var,
                                    void *var_ptr, const void *save);
 
+/* the default of warp_cache_size */
+static const unsigned long long WARP_DEFAULT_CACHE_SIZE = 1024ULL * 1024 * 512;
+
 static MYSQL_SYSVAR_ULONGLONG(
   cache_size,
   my_cache_size,
@@ -182,10 +185,27 @@ static MYSQL_SYSVAR_ULONGLONG(
   "Fastbit file cache size.  An entire partition must fit in the cache.",
   NULL,
   warp_cache_size_update,
-  1024ULL * 1024 * 512,
+  WARP_DEFAULT_CACHE_SIZE,
   0ULL,
   1ULL<<63,
   0
+);
+
+/* The server is for WARP alone: when the server starts, warp_cache_size is
+   80 percent of the memory of the machine (warp_init_func), unless it is
+   set itself.  As innodb_dedicated_server, it can only be set when the
+   server starts. */
+static bool my_dedicated_server = false;
+static MYSQL_SYSVAR_BOOL(
+  dedicated_server,
+  my_dedicated_server,
+  PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+  "The server is dedicated to WARP: warp_cache_size is 80 percent of the "
+  "memory of the machine when the server starts, unless warp_cache_size is "
+  "set",
+  NULL,
+  NULL,
+  false
 );
 
 static MYSQL_SYSVAR_ULONGLONG(
@@ -543,6 +563,7 @@ class warp_index_build_scope {
 SYS_VAR* system_variables[] = {
   MYSQL_SYSVAR(partition_max_rows),
   MYSQL_SYSVAR(cache_size),
+  MYSQL_SYSVAR(dedicated_server),
   MYSQL_SYSVAR(write_cache_size),
   MYSQL_SYSVAR(compression),
   MYSQL_SYSVAR(sync_commit),
