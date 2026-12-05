@@ -1,6 +1,106 @@
 # WarpSQL changelog
 
-## WARP 2.0 beta 5 (unreleased)
+## Unreleased
+
+Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 4 commits on `trunk`,
+through `9cffde47570` (2026-12-05), and a merge of MySQL 26.10.0.1
+(`bb6368a4055`; MySQL 9.7.4.1 on the `9.7` branch). Every change is also on
+the `9.7` branch.
+
+### Highlights
+
+- **ALTER TABLE adds, drops and moves columns in place**: a column is added
+  to a WARP table of 10 million rows in 0.16 s instead of 10.7 s, while the
+  table is read and written.
+- **Materialized views are always maintained incrementally**, by several
+  sessions for large changes.
+- **Fix for wrong values of ENUM columns** after OPTIMIZE TABLE or a purge.
+
+### Upgrade notes
+
+- **`warp_mview_full_refresh_threshold` is removed.** Remove the setting
+  from the configuration of the server and from scripts that set it.
+  The changes of the base tables are always applied to the views, a view is
+  no longer refreshed completely because many rows changed.
+- **ALTER TABLE of a WARP table uses ALGORITHM=INPLACE by default** when it
+  only adds, drops or moves columns (see below). `ALGORITHM=COPY` still copies
+  the table.
+
+### New features
+
+- **Columns are added, dropped and moved in place** (`9cffde47570`).
+  `ALTER TABLE ... ALGORITHM=INPLACE, LOCK=NONE` (and the default algorithm)
+  adds, drops and moves the columns of a WARP table without copying it. The
+  files of a new column are written to every partition with the default value
+  of the column, or NULL; the files of a dropped column are removed; the files
+  of the columns that get another position are renamed (they are named after
+  the position, `c` + ordinal); the metadata of every partition and of the
+  table is written again. The table is read and written while the files of
+  the new columns are written, and the rows that are written meanwhile get
+  their values when the change is committed. On a table of 10 million rows:
+  add a column 0.16 s (copy: 10.7 s), add a column in front and drop one
+  0.34 s (copy: 11.1 s), drop a column 0.12 s.
+  - The ALTER has a transaction log (`<id>.txlog`) with the table and the new
+    positions of its columns, written before anything is changed, and a commit
+    record when every file has its new name. An ALTER that fails or is killed
+    is undone by the statement; an ALTER that did not end is undone when the
+    server starts, unless it has its commit record.
+  - Still copied: partitioned tables; new columns whose value is not the same
+    for every row (AUTO_INCREMENT, generated columns, DEFAULT
+    CURRENT_TIMESTAMP, a DATE NOT NULL without a default); a change that also
+    adds or changes a UNIQUE or PRIMARY KEY, or the type or the nullability of
+    a column.
+  - The engine does not have atomic DDL: a server that stops after the engine
+    committed and before the data dictionary is changed has the new files and
+    the old definition of the table.
+  - The purge and the merge of partitions leave a table alone while it is
+    altered.
+- **WARP_MVIEW: the changes are always applied to the views, by several
+  sessions** (`eb09bc1c06e`). `warp_mview_full_refresh_threshold` and its
+  limits are gone. When all the tables of a view are WARP tables, the
+  temporary table with the changed rows is a WARP table too, so the parallel
+  hash join of the engine is used to apply them. The changes of a large batch
+  of one table are applied by `warp_mview_apply_threads` sessions (default 8).
+  Status: `Warp_mview_parallel_applies`. Loading 60 million rows of SSB
+  `lineorder` (scale factor 10) with a view of query 4.1: 97 s until the view
+  is current (33 s without a view).
+
+### Performance
+
+- **A new partition is written without the lock of the structure of the
+  table** (`03df47b74d8`). The lock is only held until the lock of the new
+  partition is taken, so the connections that load a table create their
+  partitions at the same time. A load of 8 files in parallel: 29 s to 26 s.
+
+### Bug fixes
+
+- **An ENUM column with one value was read wrong after its partition was
+  rewritten** (`ccef3cf9cf1`). FastBit took a dictionary with a single entry
+  to mean that every row has that value and made the index without reading
+  the data and without writing the `.int` file. After OPTIMIZE TABLE or a
+  purge, the rows of a partition in which every row has the same ENUM value
+  were returned with another value (`'y'` as `'x'`). Wrong results.
+
+### Tests
+
+- `warp.alter_columns_inplace`: every column type, compared with the same
+  change made by `ALGORITHM=COPY`.
+- `warp.alter_columns_concurrent`: a table of 10 million rows that is read
+  and written during ADD COLUMN and DROP COLUMN, a killed ALTER.
+- `warp.alter_columns_crash`: the server is killed while the files of the
+  new columns are written, and in the commit of the ALTER.
+- `warp.mview_sync_parallel`: changes applied by several sessions.
+
+### New variables and status counters
+
+| Name | Kind | Default |
+|---|---|---|
+| `warp_mview_apply_threads` | variable | 8 |
+| `warp_alter_pause` | variable, for tests | 0 |
+| `Warp_mview_parallel_applies` | status | |
+| `warp_mview_full_refresh_threshold` | removed | |
+
+## WARP 2.0 beta 5 (2026-11-17)
 
 Changes since `v26.10.0-warp-2.0-beta4` (2026-11-14): 34 commits on `trunk`,
 through `a99afb09a9b` (2026-11-17). Every change is also on the `9.7` branch.
