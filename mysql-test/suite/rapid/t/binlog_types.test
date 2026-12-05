@@ -1,0 +1,133 @@
+--disable_query_log
+eval INSTALL PLUGIN rapid SONAME 'ha_rapid.so';
+--enable_query_log
+
+--echo #
+--echo # Rows of many types that are loaded into RAPID and then inserted, updated
+--echo # and deleted: the changes arrive through the binary log.  The UPDATEs and
+--echo # DELETEs found no row (a FLOAT, a DOUBLE and an ENUM of the row were
+--echo # compared with values that the table of DuckDB did not have), and a
+--echo # table with a BINARY or VARBINARY column could not be loaded.
+--echo # Every query gives the same in RAPID and in InnoDB.
+--echo #
+SET SESSION cte_max_recursion_depth = 10000;
+SET SESSION rapid_load_threads = 1;
+
+CREATE TABLE t1 (
+  id BIGINT NOT NULL PRIMARY KEY, u BIGINT UNSIGNED, grp INT, name VARCHAR(40), amount DECIMAL(12,2), d DATE,
+  ts TIMESTAMP(6) NULL, f FLOAT, dbl DOUBLE, b BLOB, txt TEXT, e ENUM('a','b','c'), st SET('p','q','r'),
+  vb VARBINARY(16), bn BINARY(4), y YEAR, sm SMALLINT UNSIGNED, hidden INT INVISIBLE DEFAULT 7
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin SECONDARY_ENGINE=RAPID;
+INSERT INTO t1 (id, u, grp, name, amount, d, ts, f, dbl, b, txt, e, st, vb, bn, y, sm, hidden)
+  WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 500)
+  SELECT x, 18446744073709551615 - x, IF(x % 13 = 0, NULL, x % 10), CONCAT('n', x), x / 4,
+         DATE_ADD('2020-01-01', INTERVAL x % 1500 DAY),
+         IF(x % 7 = 0, NULL, TIMESTAMPADD(MICROSECOND, x * 1000003, '2021-03-04 05:06:07')),
+         x / 3, x / 7, UNHEX(LPAD(HEX(x), 8, '0')), IF(x % 5 = 0, NULL, REPEAT('t', x % 50)),
+         ELT(1 + x % 3, 'a', 'b', 'c'), ELT(1 + x % 4, 'p', 'p,q', 'q,r', ''),
+         UNHEX(CONCAT('00FF', LPAD(HEX(x), 4, '0'))), UNHEX(LPAD(HEX(x % 256), 2, '0')), 2000 + x % 30, 65535 - x, x % 100
+  FROM seq;
+ALTER TABLE t1 SECONDARY_LOAD;
+
+let $q1 = SELECT COUNT(*), SUM(id), MIN(u), MAX(u), COUNT(grp), SUM(grp), SUM(amount), COUNT(ts), MIN(ts), MAX(ts), COUNT(txt), COUNT(b), SUM(y), SUM(sm), SUM(hidden) FROM t1;
+let $q2 = SELECT e, st, COUNT(*) AS n, SUM(amount) AS s, MIN(d) AS d1, MAX(d) AS d2, MIN(name) AS n1, MAX(name) AS n2, MIN(id) AS first_id FROM t1 GROUP BY e, st ORDER BY e, first_id;
+let $q3 = SELECT id, u, grp, name, amount, d, ts, f, dbl, txt, e, st, y, sm, hidden FROM t1 WHERE id IN (1, 2, 3, 250, 499, 1001, 1002, 1003) ORDER BY id;
+let $q4 = SELECT id FROM t1 WHERE vb = 0x00FF0003 OR vb = 0x00 OR vb = 0x5C785C OR bn = 0x07000000 OR bn = 0x41420000 OR b = 0x00000004 OR b = 0x00270022 ORDER BY id;
+let $q5 = SELECT COUNT(*), COUNT(vb), COUNT(DISTINCT vb), COUNT(DISTINCT bn), MIN(f), MAX(f), MIN(dbl), MAX(dbl) FROM t1;
+let $q6 = SELECT id FROM t1 WHERE f = 0.5 OR dbl = 0.1 OR e = 'c' AND st = 'q,r' AND id < 30 OR name LIKE '%\\\\%' ORDER BY id;
+
+--echo # after the load, in RAPID
+SET SESSION use_secondary_engine = FORCED;
+eval $q1;
+eval $q2;
+eval $q3;
+eval $q4;
+eval $q5;
+eval $q6;
+--echo # in InnoDB
+SET SESSION use_secondary_engine = OFF;
+eval $q1;
+eval $q2;
+eval $q3;
+eval $q4;
+eval $q5;
+eval $q6;
+
+--echo # rows are inserted, updated and deleted
+INSERT INTO t1 (id, u, grp, name, amount, d, ts, f, dbl, b, txt, e, st, vb, bn, y, sm) VALUES
+  (1001, 18446744073709551615, -5, 'it''s "new" \\ with a backslash', -0.25, '2025-12-31', '2025-01-02 03:04:05.000006',
+   0.5, 0.1, 0x00270022, 'text \\x41 and a '' quote', 'c', 'p,q,r', 0x5C785C, 'AB', 2155, 65535),
+  (1002, 0, NULL, '', 0, NULL, NULL, -1.5e10, 1.7976931348623157e308, '', '', 'a', '', 0x00, 0x00, 1901, 0),
+  (1003, NULL, 3, NULL, NULL, '1000-01-01', '1970-01-02 00:00:00', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+UPDATE t1 SET f = f * 2, dbl = dbl + 0.5, e = 'c', st = 'q,r', grp = 77, txt = CONCAT('u', id), b = 0x00000004, vb = 0x00FF0003, bn = 0x07
+  WHERE id BETWEEN 1 AND 20;
+UPDATE t1 SET amount = amount + 1, ts = '2030-06-07 08:09:10.123456', u = u - 1, y = 2040, sm = 1, hidden = 8 WHERE id BETWEEN 100 AND 120;
+UPDATE t1 SET id = id + 5000 WHERE id BETWEEN 200 AND 205;
+DELETE FROM t1 WHERE id BETWEEN 300 AND 340;
+DELETE FROM t1 WHERE e = 'b' AND id > 480;
+--echo # wait for the changes to arrive in RAPID
+let $c = `SELECT COUNT(*) FROM t1`;
+let $g = `SELECT SUM(grp) FROM t1`;
+let $i = `SELECT SUM(id) FROM t1`;
+let $h = `SELECT SUM(hidden) + SUM(y) FROM t1`;
+SET SESSION use_secondary_engine = FORCED;
+let $wait_timeout = 120;
+let $wait_condition = SELECT COUNT(*) = $c AND SUM(grp) = $g AND SUM(id) = $i AND SUM(hidden) + SUM(y) = $h FROM t1;
+--source include/wait_condition.inc
+--echo # in RAPID
+eval $q1;
+eval $q2;
+eval $q3;
+eval $q4;
+eval $q5;
+eval $q6;
+--echo # in InnoDB
+SET SESSION use_secondary_engine = OFF;
+eval $q1;
+eval $q2;
+eval $q3;
+eval $q4;
+eval $q5;
+eval $q6;
+ALTER TABLE t1 SECONDARY_UNLOAD;
+DROP TABLE t1;
+
+--echo #
+--echo # A table without a PRIMARY KEY: the rows are found by their columns
+--echo #
+CREATE TABLE t2 (k INT, name VARCHAR(20), f FLOAT, dbl DOUBLE, e ENUM('x','y'), vb VARBINARY(8), d DATE)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin SECONDARY_ENGINE=RAPID;
+INSERT INTO t2 WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < 200)
+  SELECT IF(x % 9 = 0, NULL, x), CONCAT('n', x), x / 3, x / 7, ELT(1 + x % 2, 'x', 'y'), UNHEX(LPAD(HEX(x), 4, '0')),
+         DATE_ADD('2020-01-01', INTERVAL x DAY) FROM seq;
+ALTER TABLE t2 SECONDARY_LOAD;
+INSERT INTO t2 VALUES (1000, 'new', 0.1, 0.2, 'y', 0x00FF, '2025-01-01'), (NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+UPDATE t2 SET name = CONCAT(name, '!'), f = f + 1, e = 'x' WHERE k BETWEEN 10 AND 30;
+UPDATE t2 SET k = 5000 WHERE k IS NULL AND name = 'n9';
+DELETE FROM t2 WHERE k BETWEEN 100 AND 150;
+DELETE FROM t2 WHERE vb = 0x00C7;
+let $q7 = SELECT COUNT(*), COUNT(k), SUM(k), MIN(name), MAX(name), COUNT(DISTINCT vb), MIN(d), MAX(d), MIN(f), MAX(f), MAX(dbl) FROM t2;
+let $q8 = SELECT e, COUNT(*) FROM t2 GROUP BY e ORDER BY e;
+let $q9 = SELECT k, name, f, dbl, e, d FROM t2 WHERE k IN (9, 10, 30, 31, 1000, 5000) OR name = 'n9' ORDER BY k, name;
+let $c = `SELECT COUNT(*) FROM t2`;
+let $g = `SELECT SUM(k) FROM t2`;
+let $i = `SELECT COUNT(*) FROM t2 WHERE name LIKE '%!'`;
+SET SESSION use_secondary_engine = FORCED;
+let $wait_timeout = 120;
+let $wait_condition = SELECT COUNT(*) = $c AND SUM(k) = $g AND (SELECT COUNT(*) FROM t2 WHERE name LIKE '%!') = $i FROM t2;
+--source include/wait_condition.inc
+--echo # in RAPID
+eval $q7;
+eval $q8;
+eval $q9;
+--echo # in InnoDB
+SET SESSION use_secondary_engine = OFF;
+eval $q7;
+eval $q8;
+eval $q9;
+ALTER TABLE t2 SECONDARY_UNLOAD;
+DROP TABLE t2;
+
+--disable_query_log
+UNINSTALL PLUGIN rapid;
+--enable_query_log

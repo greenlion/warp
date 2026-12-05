@@ -361,27 +361,35 @@ int ha_rapid::create_duckdb_table(const TABLE &table_arg, duckdb_connection con)
 
     create_table_query += std::string((*field)->field_name) + " ";
     switch((*field)->real_type()) {
+      /* the unsigned integers of DuckDB have names of their own, it has no
+         UNSIGNED */
       case MYSQL_TYPE_TINY:
-        create_table_query += "TINYINT";
+        create_table_query += is_unsigned ? "UTINYINT" : "TINYINT";
         break;
 
       case MYSQL_TYPE_SHORT:
-        create_table_query += "SMALLINT";
+        create_table_query += is_unsigned ? "USMALLINT" : "SMALLINT";
         break;
 
       case MYSQL_TYPE_INT24:
       case MYSQL_TYPE_LONG:
-        create_table_query += "INTEGER";
+        create_table_query += is_unsigned ? "UINTEGER" : "INTEGER";
         break;
 
       case MYSQL_TYPE_LONGLONG:
-        create_table_query += "BIGINT";
+        create_table_query += is_unsigned ? "UBIGINT" : "BIGINT";
         break;
 
       case MYSQL_TYPE_VAR_STRING:
       case MYSQL_TYPE_VARCHAR:
       case MYSQL_TYPE_STRING:
-        create_table_query += "VARCHAR(" + std::to_string((*field)->field_length) + ")";
+        /* BINARY and VARBINARY are bytes: a VARCHAR of DuckDB only takes
+           valid UTF-8 */
+        if ((*field)->charset() == &my_charset_bin) {
+          create_table_query += "BLOB";
+        } else {
+          create_table_query += "VARCHAR(" + std::to_string((*field)->field_length) + ")";
+        }
         break;
 
       case MYSQL_TYPE_TINY_BLOB:
@@ -463,10 +471,6 @@ int ha_rapid::create_duckdb_table(const TABLE &table_arg, duckdb_connection con)
         my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
                  "Unexpected column type in RAPID secondary engine");
         return 1;
-    }
-    
-    if(is_unsigned) {
-      create_table_query += " UNSIGNED";
     }
     
     if(!is_nullable) {
@@ -553,15 +557,18 @@ static const char *rapid_append_row(duckdb_appender appender, Field **fields) {
 
     // Append based on field type
     switch ((*field)->type()) {
+      /* the appender casts the value to the type of the column */
       case MYSQL_TYPE_TINY:
       case MYSQL_TYPE_SHORT:
       case MYSQL_TYPE_INT24:
       case MYSQL_TYPE_LONG:
-        duckdb_append_int32(appender, (*field)->val_int());
-        break;
-
       case MYSQL_TYPE_LONGLONG:
-        duckdb_append_int64(appender, (*field)->val_int());
+        if ((*field)->is_unsigned()) {
+          duckdb_append_uint64(appender,
+                               static_cast<uint64_t>((*field)->val_int()));
+        } else {
+          duckdb_append_int64(appender, (*field)->val_int());
+        }
         break;
 
       case MYSQL_TYPE_FLOAT:
@@ -578,7 +585,16 @@ static const char *rapid_append_row(duckdb_appender appender, Field **fields) {
       case MYSQL_TYPE_JSON: {
         String tmp;
         auto s = (*field)->val_str(&tmp);
-        duckdb_append_varchar_length(appender, s->ptr(), s->length());
+        /* BINARY and VARBINARY are BLOBs, see create_duckdb_table (an ENUM
+           or a SET has the type MYSQL_TYPE_STRING here too) */
+        if ((*field)->real_type() != MYSQL_TYPE_ENUM &&
+            (*field)->real_type() != MYSQL_TYPE_SET &&
+            (*field)->type() != MYSQL_TYPE_JSON &&
+            (*field)->charset() == &my_charset_bin) {
+          duckdb_append_blob(appender, s->ptr(), s->length());
+        } else {
+          duckdb_append_varchar_length(appender, s->ptr(), s->length());
+        }
         break;
       }
 
@@ -1483,8 +1499,20 @@ static bool ConvertDuckDBValueToField(duckdb_result *result, idx_t col, idx_t ro
       field->store(val);
       break;
     }
-    case DUCKDB_TYPE_VARCHAR:
     case DUCKDB_TYPE_BLOB: {
+      /* the bytes: as a string DuckDB gives the bytes that are not text
+         escaped (\x00), and a string ends at its first NUL */
+      duckdb_blob blob = duckdb_value_blob(result, col, row);
+      if (blob.data != nullptr) {
+        field->store(static_cast<const char *>(blob.data), blob.size,
+                     &my_charset_bin);
+        duckdb_free(blob.data);
+      } else {
+        field->store("", 0, &my_charset_bin);
+      }
+      break;
+    }
+    case DUCKDB_TYPE_VARCHAR: {
       char *val = duckdb_value_varchar(result, col, row);
       if (val != nullptr) {
         field->store(val, strlen(val), &my_charset_utf8mb4_bin);
