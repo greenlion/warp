@@ -64,12 +64,15 @@
 #include "sql/rpl_rli.h"        // Relay_log_info
 #include "sql/sql_base.h"       // open_table_def, open_table_from_share
 #include "sql/sql_class.h"
+#include "sql/sql_lex.h"         // lex_start
 #include "sql/table.h"
 #include "sql/mysqld.h"         // global_system_variables
 #include "sql/system_variables.h"
 #include "sql/tztime.h"         // Time_zone
 #include "sql/log.h"  // sql_print_error, sql_print_warning
 #include "decimal.h"  // bin2decimal, decimal2string
+#include "sql-common/json_binary.h"
+#include "sql-common/json_dom.h"  // Json_wrapper
 #include "my_time.h"  // my_time_packed_from_binary, my_datetime_packed_from_binary
 
 // Forward declare external DuckDB database handle
@@ -1309,11 +1312,26 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
         length = read_little_endian<uint32_t>(ptr);
       }
       
-      // JSON binary format is complex - for now just extract as string
-      std::string value(reinterpret_cast<const char*>(ptr), length);
+      /* The value is in the binary format of JSON: its text, as the load of
+         the table stores it (ha_rapid::load_table, Field_json::val_str) */
+      const char *data = reinterpret_cast<const char*>(ptr);
       ptr += length;
-      
-      return "'" + escape_sql_string(value) + "'";
+      if (length == 0) {
+        /* a value that was not given: the JSON null */
+        return "'null'";
+      }
+      const json_binary::Value binary = json_binary::parse_binary(data, length);
+      if (binary.type() == json_binary::Value::ERROR) {
+        sql_print_error("[RAPID Binlog] a JSON value of the binary log could not be read");
+        return "NULL";
+      }
+      Json_wrapper wrapper(binary);
+      String text;
+      if (wrapper.to_string(&text, true, "RAPID", [] {})) {
+        sql_print_error("[RAPID Binlog] a JSON value of the binary log could not be written as text");
+        return "NULL";
+      }
+      return "'" + escape_sql_string(std::string(text.ptr(), text.length())) + "'";
     }
     
     case MYSQL_TYPE_GEOMETRY: {
@@ -1835,7 +1853,7 @@ void process_query_event(Query_log_event *event) {
   This reads events directly from the server's binary log files using
   Binlog_file_reader API.
 */
-void binlog_reader_thread_func() {
+static void binlog_reader_loop() {
   fflush(stderr);
   
   // Check if binlog is open
@@ -2008,6 +2026,34 @@ void binlog_reader_thread_func() {
   
   LogErr(INFORMATION_LEVEL, ER_SECONDARY_ENGINE_PLUGIN,
          "RAPID Binlog: Reader thread stopped");
+}
+
+/**
+  The thread that reads the binary log.  It has a session: the code of the
+  server that writes a JSON value as text uses the session of its thread
+  (its time zone, its max_allowed_packet).
+*/
+void binlog_reader_thread_func() {
+  my_thread_init();
+  int stack_base;
+  THD *thd = new (std::nothrow) THD;
+  if (thd != nullptr) {
+    thd->set_new_thread_id();
+    thd->capture_stack_base(&stack_base);
+    thd->store_globals();
+    thd->set_command(COM_DAEMON);
+    thd->system_thread = SYSTEM_THREAD_BACKGROUND;
+    thd->security_context()->skip_grants();
+    thd->init_query_mem_roots();
+    lex_start(thd);
+    thd->real_id = my_thread_self();
+  }
+  binlog_reader_loop();
+  if (thd != nullptr) {
+    thd->release_resources();
+    delete thd;
+  }
+  my_thread_end();
 }
 
 /**
