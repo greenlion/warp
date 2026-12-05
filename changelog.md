@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 6 commits on `trunk`,
-through `8321ec8df00` (2026-12-05), and a merge of MySQL 26.10.0.1
+Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 9 commits on `trunk`,
+through `2e3f5505d41` (2026-12-05), and a merge of MySQL 26.10.0.1
 (`bb6368a4055`; MySQL 9.7.4.1 on the `9.7` branch). Every change is also on
 the `9.7` branch.
 
@@ -26,6 +26,9 @@ the `9.7` branch.
   from the configuration of the server and from scripts that set it.
   The changes of the base tables are always applied to the views, a view is
   no longer refreshed completely because many rows changed.
+- **RAPID: a table with a BIT column has to be loaded again**
+  (`ALTER TABLE ... SECONDARY_UNLOAD`, then `SECONDARY_LOAD`): the column is a
+  number in DuckDB now.
 - **ALTER TABLE of a WARP table uses ALGORITHM=INPLACE by default** when it
   only adds, drops or moves columns (see below). `ALGORITHM=COPY` still copies
   the table.
@@ -119,9 +122,19 @@ the `9.7` branch.
     its rows twice.
   - A backslash in a string that came through the binary log was stored
     twice; BLOB and TEXT values are written as bytes.
-  - Not changed: a JSON value that comes through the binary log is stored in
-    its binary form, a BIT column is stored differently by the load and by
-    the binary log, and a SET column is sorted as text.
+- **RAPID: a JSON value that comes through the binary log is stored as its
+  text** (`61e3a09fe7f`). It was stored in the binary format of the row
+  event. The thread that reads the binary log has a session now, which the
+  code of the server that writes JSON as text uses.
+- **RAPID: a BIT column is a number** (`28799164172`). It was the bytes of
+  the value after the load of the table and a number, read with its bytes in
+  the wrong order, after a change that came through the binary log. It is a
+  UBIGINT, and a bit or hexadecimal literal (`b'101'`, `0x03`) is a number
+  when it is compared or computed with one.
+- **RAPID: ORDER BY of an ENUM or a SET column sorts as MySQL does**
+  (`2e3f5505d41`): by the number of the value of the ENUM and by the bits of
+  the values of the SET. The names were sorted as text. The ORDER BY of a set
+  operation (UNION) still sorts the names.
 
 ### Tests
 
@@ -136,6 +149,8 @@ the `9.7` branch.
   compared with the table of the primary engine.
 - `rapid.binlog_types`: rows of many types inserted, updated and deleted,
   with and without a PRIMARY KEY, compared with InnoDB.
+- `rapid.json_bit_set`: JSON, BIT, ENUM and SET columns after the load and
+  after changes that come through the binary log, compared with InnoDB.
 
 ### New variables and status counters
 
