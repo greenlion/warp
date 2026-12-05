@@ -452,8 +452,13 @@ int ha_rapid::create_duckdb_table(const TABLE &table_arg, duckdb_connection con)
         create_table_query += "TIMESTAMP";
         break;
 
-      case MYSQL_TYPE_ENUM:
+      /* the bits of a BIT are a number, as MySQL compares and computes
+         with them */
       case MYSQL_TYPE_BIT:
+        create_table_query += "UBIGINT";
+        break;
+
+      case MYSQL_TYPE_ENUM:
       case MYSQL_TYPE_NULL:
       case MYSQL_TYPE_SET:
       case MYSQL_TYPE_BOOL:
@@ -569,6 +574,11 @@ static const char *rapid_append_row(duckdb_appender appender, Field **fields) {
         } else {
           duckdb_append_int64(appender, (*field)->val_int());
         }
+        break;
+
+      case MYSQL_TYPE_BIT:
+        duckdb_append_uint64(appender,
+                             static_cast<uint64_t>((*field)->val_int()));
         break;
 
       case MYSQL_TYPE_FLOAT:

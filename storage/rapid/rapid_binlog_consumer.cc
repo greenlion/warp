@@ -1288,10 +1288,11 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
       uint nbits = ((meta >> 8) * 8) + (meta & 0xFF);
       uint nbytes = (nbits + 7) / 8;
       
-      // Read as integer
+      // Read as integer: the bytes of a BIT are stored most significant
+      // byte first
       uint64_t value = 0;
-      for (uint i = 0; i < nbytes && i < 8; i++) {
-        value |= static_cast<uint64_t>(*ptr++) << (i * 8);
+      for (uint i = 0; i < nbytes; i++) {
+        value = (value << 8) | static_cast<uint64_t>(*ptr++);
       }
       
       return std::to_string(value);
