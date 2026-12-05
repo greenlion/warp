@@ -11,6 +11,7 @@ call mtr.add_suppression("MY-015655");
 SET SESSION warp_parallel_join_min_rows = 0;
 SET SESSION cte_max_recursion_depth = 100000;
 SET GLOBAL warp_partition_max_rows = 1000;
+SET SESSION warp_partition_max_rows = 1000;
 SET SESSION optimizer_switch = 'subquery_to_derived=on';
 
 CREATE TABLE l_w (ok INT, v INT, q DECIMAL(6,2)) ENGINE=WARP;
@@ -65,4 +66,5 @@ while ($i <= 12)
 }
 
 SET GLOBAL warp_partition_max_rows = DEFAULT;
+SET SESSION warp_partition_max_rows = DEFAULT;
 DROP TABLE l_w, o_w, c_w, l_i, o_i, c_i, queries;

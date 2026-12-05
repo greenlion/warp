@@ -63,6 +63,12 @@ eval SELECT VARIABLE_VALUE - $parallel_before AS applied_by_several_sessions FRO
 --enable_query_log
 SET GLOBAL warp_mview_apply_threads = DEFAULT;
 
+--echo # The sessions that apply a batch write their delta tables with small
+--echo # partitions (SET SESSION warp_partition_max_rows = 65000): the variable
+--echo # is of the session, the value of the server and of this connection is
+--echo # not changed
+SELECT @@global.warp_partition_max_rows, @@session.warp_partition_max_rows;
+
 DROP MATERIALIZED VIEW p_join;
 DROP MATERIALIZED VIEW p_minmax;
 DROP MATERIALIZED VIEW p_one;

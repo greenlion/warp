@@ -13,6 +13,7 @@
 --echo #
 SET @save_rows = @@global.warp_partition_max_rows;
 SET GLOBAL warp_partition_max_rows = 64000;
+SET SESSION warp_partition_max_rows = 64000;
 SET SESSION warp_parallel_join_min_rows = 0;
 SET SESSION warp_parallel_min_rows = 0;
 SET SESSION cte_max_recursion_depth = 400000;
@@ -93,5 +94,6 @@ SET SESSION warp_parallel_aggregation = DEFAULT;
 SET SESSION warp_parallel_join_min_rows = DEFAULT;
 SET SESSION warp_parallel_min_rows = DEFAULT;
 SET GLOBAL warp_partition_max_rows = @save_rows;
+SET SESSION warp_partition_max_rows = DEFAULT;
 DROP TABLE queries, f_w, d_w, c_w, f_i, d_i, c_i;
 --echo # end
