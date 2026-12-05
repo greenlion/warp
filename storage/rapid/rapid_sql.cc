@@ -562,6 +562,20 @@ class Generator {
       default:
         break;
     }
+    /* bytes (a hexadecimal literal, a value of a BINARY column): a BLOB.
+       A string literal of DuckDB is text. */
+    if (item->result_type() == STRING_RESULT && !item->is_temporal() &&
+        item->collation.collation == &my_charset_bin &&
+        item->data_type() != MYSQL_TYPE_JSON) {
+      static const char digits[] = "0123456789ABCDEF";
+      std::string hex = "from_hex('";
+      for (size_t i = 0; i < value->length(); i++) {
+        const unsigned char c = static_cast<unsigned char>(value->ptr()[i]);
+        hex += digits[c >> 4];
+        hex += digits[c & 15];
+      }
+      return hex + "')";
+    }
     const std::string text = quote_str(value->ptr(), value->length());
     switch (item->data_type()) {
       case MYSQL_TYPE_DATE:
@@ -1215,6 +1229,7 @@ class Generator {
       case Item::DECIMAL_ITEM:
       case Item::REAL_ITEM:
       case Item::STRING_ITEM:
+      case Item::HEX_BIN_ITEM:
         return gen_value(item);
       case Item::FUNC_ITEM:
       case Item::COND_ITEM:

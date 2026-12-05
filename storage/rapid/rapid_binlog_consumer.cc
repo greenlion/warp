@@ -179,6 +179,72 @@ struct TableMapInfo {
 static std::map<uint64_t, TableMapInfo> table_map_cache;
 static std::mutex table_map_mutex;
 
+/* What the definition of a table says about its columns and the binary log
+   does not: the events have the types that the rows are stored with (an
+   ENUM is a number, a BINARY is a string), and not which columns are the
+   PRIMARY KEY.  Taken from the TABLE when the table is loaded. */
+struct TableColumn {
+  enum_field_types real_type{MYSQL_TYPE_NULL};
+  bool is_unsigned{false};
+  /// BINARY, VARBINARY: a BLOB of DuckDB (see ha_rapid::create_duckdb_table)
+  bool is_binary{false};
+  /// the bytes of a BINARY column, which are padded with 0x00
+  uint32_t length{0};
+  /// the names of the values of an ENUM or a SET
+  std::vector<std::string> names;
+  bool in_primary_key{false};
+};
+
+struct TableDefinition {
+  std::vector<TableColumn> columns;
+  bool has_primary_key{false};
+};
+
+static std::map<std::string, std::shared_ptr<const TableDefinition>> table_definitions;
+static std::mutex table_definitions_mutex;
+
+static std::shared_ptr<const TableDefinition> table_definition_of(
+    const std::string &db_name, const std::string &table_name) {
+  std::lock_guard<std::mutex> lock(table_definitions_mutex);
+  auto it = table_definitions.find(db_name + "." + table_name);
+  return it == table_definitions.end() ? nullptr : it->second;
+}
+
+/* Where the binary log was when a table was loaded: the rows of the events
+   before it are in the table that was loaded.  The reader may still be
+   behind that position when the table is registered (it was started for
+   another table); it applied the changes of before the load again, which
+   doubled the rows of a table without a PRIMARY KEY. */
+struct BinlogCoordinates {
+  std::string file;  ///< without its directory
+  my_off_t position{0};
+};
+static std::map<std::string, BinlogCoordinates> table_load_coordinates;
+static std::mutex table_load_coordinates_mutex;
+/* the file that the reader thread reads and the end of its current event */
+static std::string reader_file;
+static my_off_t reader_event_end = 0;
+
+static std::string binlog_base_name(const char *name) {
+  const char *slash = strrchr(name, '/');
+  return std::string(slash != nullptr ? slash + 1 : name);
+}
+
+/* is the event that the reader has from before the load of the table? */
+static bool event_is_before_load(const std::string &db_name,
+                                 const std::string &table_name) {
+  std::lock_guard<std::mutex> lock(table_load_coordinates_mutex);
+  auto it = table_load_coordinates.find(db_name + "." + table_name);
+  if (it == table_load_coordinates.end() || reader_file.empty()) return false;
+  const BinlogCoordinates &load = it->second;
+  /* the files are numbered: a longer name is a later file */
+  if (reader_file.size() != load.file.size())
+    return reader_file.size() < load.file.size();
+  const int order = reader_file.compare(load.file);
+  if (order != 0) return order < 0;
+  return reader_event_end <= load.position;
+}
+
 // Forward declaration
 static void ensure_binlog_consumer_started();
 
@@ -198,9 +264,63 @@ bool is_table_tracked(const std::string &db_name, const std::string &table_name)
   @param table_name Table name  
   @param table Unused - kept for API compatibility
 */
-void register_table_for_binlog(const char *db_name, const char *table_name, TABLE *table [[maybe_unused]]) {
-  std::lock_guard<std::mutex> lock(tracked_tables_mutex);
+void register_table_for_binlog(const char *db_name, const char *table_name, TABLE *table) {
   std::string key = std::string(db_name) + "." + std::string(table_name);
+
+  /* the definition of the table, for the values of its rows */
+  if (table != nullptr) {
+    auto definition = std::make_shared<TableDefinition>();
+    for (Field **field = table->field; *field; field++) {
+      TableColumn column;
+      column.real_type = (*field)->real_type();
+      column.is_unsigned = (*field)->is_unsigned();
+      column.length = (*field)->field_length;
+      if (column.real_type == MYSQL_TYPE_ENUM || column.real_type == MYSQL_TYPE_SET) {
+        const TYPELIB *typelib = down_cast<Field_enum *>(*field)->typelib;
+        for (uint i = 0; typelib != nullptr && i < typelib->count; i++) {
+          column.names.emplace_back(typelib->type_names[i], typelib->type_lengths[i]);
+        }
+      } else if ((column.real_type == MYSQL_TYPE_VARCHAR ||
+                  column.real_type == MYSQL_TYPE_VAR_STRING ||
+                  column.real_type == MYSQL_TYPE_STRING) &&
+                 (*field)->charset() == &my_charset_bin) {
+        column.is_binary = true;
+      }
+      definition->columns.push_back(column);
+    }
+    if (table->s->primary_key != MAX_KEY) {
+      const KEY *pk = &table->key_info[table->s->primary_key];
+      for (uint i = 0; i < pk->user_defined_key_parts; i++) {
+        const Field *field = pk->key_part[i].field;
+        if (field != nullptr && field->field_index() < definition->columns.size()) {
+          definition->columns[field->field_index()].in_primary_key = true;
+          definition->has_primary_key = true;
+        }
+      }
+    }
+    std::lock_guard<std::mutex> lock(table_definitions_mutex);
+    table_definitions[key] = definition;
+  }
+
+  /* The table is not written while it is loaded (the metadata lock of the
+     statement): the events of the table that are in the binary log now are
+     in the table that was loaded. */
+  {
+    Log_info log_info;
+    BinlogCoordinates coordinates;
+    if (::mysql_bin_log.is_open() && ::mysql_bin_log.get_current_log(&log_info) == 0) {
+      coordinates.file = binlog_base_name(log_info.log_file_name);
+      coordinates.position = log_info.pos;
+    }
+    std::lock_guard<std::mutex> lock(table_load_coordinates_mutex);
+    if (coordinates.file.empty()) {
+      table_load_coordinates.erase(key);
+    } else {
+      table_load_coordinates[key] = coordinates;
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(tracked_tables_mutex);
   
   // First registration? Start the binlog consumer thread
   if (tracked_tables.empty()) {
@@ -226,6 +346,14 @@ void unregister_table_from_binlog(const char *db_name, const char *table_name) {
     std::lock_guard<std::mutex> lock(column_names_mutex);
     table_column_names.erase(key);
   }
+  {
+    std::lock_guard<std::mutex> lock(table_definitions_mutex);
+    table_definitions.erase(key);
+  }
+  {
+    std::lock_guard<std::mutex> lock(table_load_coordinates_mutex);
+    table_load_coordinates.erase(key);
+  }
   
   LogErr(INFORMATION_LEVEL, ER_SECONDARY_ENGINE_PLUGIN,
          ("RAPID Binlog: Stopped tracking table " + key).c_str());
@@ -237,15 +365,52 @@ void unregister_table_from_binlog(const char *db_name, const char *table_name) {
 std::string escape_sql_string(const std::string &value) {
   std::string escaped;
   for (char c : value) {
+    /* a backslash is a character like the others in a string literal of
+       DuckDB */
     if (c == '\'') {
       escaped += "''";
-    } else if (c == '\\') {
-      escaped += "\\\\";
     } else {
       escaped += c;
     }
   }
   return escaped;
+}
+
+/**
+  Bytes as a BLOB of DuckDB.
+*/
+std::string blob_sql_value(const std::string &value) {
+  static const char digits[] = "0123456789ABCDEF";
+  std::string hex = "from_hex('";
+  hex.reserve(12 + value.size() * 2);
+  for (unsigned char c : value) {
+    hex += digits[c >> 4];
+    hex += digits[c & 15];
+  }
+  hex += "')";
+  return hex;
+}
+
+/**
+  The columns that identify a row of a table in the WHERE of an UPDATE or a
+  DELETE: the PRIMARY KEY if the table has one.  Otherwise all the columns
+  whose values are compared exactly (a FLOAT or a DOUBLE is not written to
+  the statement with all its digits by every version of the row, the bytes
+  of a JSON value are not its text).
+*/
+static bool identifies_row(const std::shared_ptr<const TableDefinition> &definition,
+                           size_t column) {
+  if (definition == nullptr || column >= definition->columns.size()) return true;
+  const TableColumn &info = definition->columns[column];
+  if (definition->has_primary_key) return info.in_primary_key;
+  switch (info.real_type) {
+    case MYSQL_TYPE_FLOAT:
+    case MYSQL_TYPE_DOUBLE:
+    case MYSQL_TYPE_JSON:
+      return false;
+    default:
+      return true;
+  }
 }
 
 /**
@@ -370,9 +535,11 @@ std::string generate_update_sql(const ChangeRecord &change, duckdb_connection co
   }
   
   // WHERE clause: Use real column names with old values
+  const auto definition = table_definition_of(change.db_name, change.table_name);
   sql << " WHERE ";
   first = true;
   for (size_t i = 0; i < change.old_columns.size() && i < column_names.size(); i++) {
+    if (!identifies_row(definition, i)) continue;
     if (!first) sql << " AND ";
     sql << column_names[i];
     if (change.old_columns[i].second == "NULL") {
@@ -404,8 +571,10 @@ std::string generate_delete_sql(const ChangeRecord &change, duckdb_connection co
   }
   
   // WHERE clause: Use real column names with values
+  const auto definition = table_definition_of(change.db_name, change.table_name);
   bool first = true;
   for (size_t i = 0; i < change.columns.size() && i < column_names.size(); i++) {
+    if (!identifies_row(definition, i)) continue;
     if (!first) sql << " AND ";
     sql << column_names[i];
     if (change.columns[i].second == "NULL") {
@@ -617,26 +786,31 @@ T read_little_endian(const uchar *&ptr) {
   @param is_null Whether the field is NULL
   @return SQL string representation of the value
 */
-std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bool is_null) {
+std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bool is_null,
+                              const TableColumn *info = nullptr) {
   if (is_null) {
     return "NULL";
   }
+  const bool is_unsigned = info != nullptr && info->is_unsigned;
   
   switch (type) {
     case MYSQL_TYPE_TINY: {
-      int8_t value = static_cast<int8_t>(*ptr++);
-      return std::to_string(value);
+      const uint8_t value = *ptr++;
+      return is_unsigned ? std::to_string(value)
+                         : std::to_string(static_cast<int8_t>(value));
     }
     
     case MYSQL_TYPE_SHORT: {
-      int16_t value = read_little_endian<int16_t>(ptr);
-      return std::to_string(value);
+      const uint16_t value = read_little_endian<uint16_t>(ptr);
+      return is_unsigned ? std::to_string(value)
+                         : std::to_string(static_cast<int16_t>(value));
     }
     
     case MYSQL_TYPE_INT24: {
       // MEDIUMINT: 3 bytes
       uint32_t value = ptr[0] | (ptr[1] << 8) | (ptr[2] << 16);
       ptr += 3;
+      if (is_unsigned) return std::to_string(value);
       // Handle sign extension for signed MEDIUMINT
       if (value & 0x800000) {
         value |= 0xFF000000;
@@ -646,32 +820,41 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
     
     case MYSQL_TYPE_LONG: {
       // INT: 4 bytes
-      int32_t value = read_little_endian<int32_t>(ptr);
-      return std::to_string(value);
+      const uint32_t value = read_little_endian<uint32_t>(ptr);
+      return is_unsigned ? std::to_string(value)
+                         : std::to_string(static_cast<int32_t>(value));
     }
     
     case MYSQL_TYPE_LONGLONG: {
-      int64_t value = read_little_endian<int64_t>(ptr);
-      return std::to_string(value);
+      const uint64_t value = read_little_endian<uint64_t>(ptr);
+      return is_unsigned ? std::to_string(value)
+                         : std::to_string(static_cast<int64_t>(value));
     }
     
+    /* with the digits that give the same value back: std::to_string writes
+       six decimals */
     case MYSQL_TYPE_FLOAT: {
       float value;
       memcpy(&value, ptr, sizeof(float));
       ptr += sizeof(float);
-      return std::to_string(value);
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(value));
+      return std::string(buf);
     }
     
     case MYSQL_TYPE_DOUBLE: {
       double value;
       memcpy(&value, ptr, sizeof(double));
       ptr += sizeof(double);
-      return std::to_string(value);
+      char buf[64];
+      snprintf(buf, sizeof(buf), "%.17g", value);
+      return std::string(buf);
     }
     
     case MYSQL_TYPE_YEAR: {
       uint8_t year = *ptr++;
-      return std::to_string(1900 + year);
+      /* the year 0000 is stored as 0 */
+      return std::to_string(year == 0 ? 0 : 1900 + year);
     }
     
     case MYSQL_TYPE_DATE: {
@@ -932,6 +1115,10 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
       std::string value(reinterpret_cast<const char*>(ptr), length);
       ptr += length;
       
+      /* VARBINARY: a BLOB */
+      if (info != nullptr && info->is_binary) {
+        return blob_sql_value(value);
+      }
       // Escape and quote
       return "'" + escape_sql_string(value) + "'";
     }
@@ -943,14 +1130,30 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
       uint32_t max_length = meta >> 8;
       
       if (real_type == MYSQL_TYPE_ENUM || real_type == MYSQL_TYPE_SET) {
-        // ENUM/SET stored as integer
-        if (max_length == 1) {
-          uint8_t val = *ptr++;
-          return std::to_string(val);
-        } else if (max_length == 2) {
-          uint16_t val = read_little_endian<uint16_t>(ptr);
-          return std::to_string(val);
+        // ENUM/SET stored as integer: the number of the value of an ENUM,
+        // a bit for every value of a SET, in max_length bytes
+        uint64_t val = 0;
+        for (uint32_t i = 0; i < max_length && i < 8; i++) {
+          val |= static_cast<uint64_t>(*ptr++) << (i * 8);
         }
+        if (max_length > 8) ptr += max_length - 8;
+        /* The column of DuckDB has the names of the values, as the load of
+           the table stores them (ha_rapid::load_table). */
+        if (info != nullptr && !info->names.empty()) {
+          std::string text;
+          if (real_type == MYSQL_TYPE_ENUM) {
+            if (val >= 1 && val <= info->names.size()) text = info->names[val - 1];
+          } else {
+            for (size_t i = 0; i < info->names.size() && i < 64; i++) {
+              if (val & (1ULL << i)) {
+                if (!text.empty()) text += ',';
+                text += info->names[i];
+              }
+            }
+          }
+          return "'" + escape_sql_string(text) + "'";
+        }
+        return std::to_string(val);
       }
       
       // For CHAR with multibyte charset, it's stored with length prefix
@@ -964,6 +1167,13 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
       
       std::string value(reinterpret_cast<const char*>(ptr), actual_length);
       ptr += actual_length;
+      
+      /* BINARY: a BLOB.  The bytes 0x00 at the end of the value are not in
+         the event, the column has them. */
+      if (info != nullptr && info->is_binary) {
+        if (value.size() < info->length) value.resize(info->length, '\0');
+        return blob_sql_value(value);
+      }
       
       // Trim trailing spaces for CHAR
       if (!value.empty()) {
@@ -1006,23 +1216,10 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
       std::string value(reinterpret_cast<const char*>(ptr), length);
       ptr += length;
       
-      // If it looks like text (no null bytes), treat as TEXT
-      if (value.find('\0') == std::string::npos) {
-        return "'" + escape_sql_string(value) + "'";
-      } else {
-        // Binary data - encode as hex string using DuckDB's blob literal format
-        // DuckDB supports: '\xHEXSTRING'::BLOB where HEXSTRING has no separators
-        std::string hex = "'\\x";
-        hex.reserve(3 + length * 2 + 6);  // '\x' + 2 chars per byte + '::BLOB'
-        
-        for (size_t i = 0; i < length; i++) {
-          char hex_buf[3];
-          snprintf(hex_buf, sizeof(hex_buf), "%02x", static_cast<unsigned char>(value[i]));
-          hex += hex_buf;
-        }
-        hex += "'::BLOB";
-        return hex;
-      }
+      /* The column of DuckDB is a BLOB, for TEXT too: the bytes.  (A string
+         literal is text, in which a backslash and an x start the code of a
+         byte when it is made a BLOB.) */
+      return blob_sql_value(value);
     }
     
     case MYSQL_TYPE_NEWDECIMAL: {
@@ -1181,6 +1378,8 @@ const uchar* parse_binlog_row(const TableMapInfo &table_info, const uchar *row_d
       columns_in_image++;
     }
   }
+  const auto definition =
+      table_definition_of(table_info.db_name, table_info.table_name);
   uint null_byte_count = (columns_in_image + 7) / 8;
   const uchar *null_bits = row_data;
   const uchar *field_data = row_data + null_byte_count;
@@ -1207,7 +1406,11 @@ const uchar* parse_binlog_row(const TableMapInfo &table_info, const uchar *row_d
     
     // Parse the field value (this advances field_data pointer)
     // Parse the field value (this advances field_data pointer)
-    std::string value = parse_field_value(field_data, col_meta.type, col_meta.meta, is_null);
+    std::string value = parse_field_value(
+        field_data, col_meta.type, col_meta.meta, is_null,
+        definition != nullptr && col_idx < definition->columns.size()
+            ? &definition->columns[col_idx]
+            : nullptr);
     
     columns.push_back({col_meta.name, value});
     field_index++;
@@ -1232,8 +1435,9 @@ void process_write_rows(Write_rows_log_event *event) {
   
   const TableMapInfo &table_info = it->second;
   
-  if (!is_table_tracked(table_info.db_name, table_info.table_name)) {
-    return;  // Not tracking this table
+  if (!is_table_tracked(table_info.db_name, table_info.table_name) ||
+      event_is_before_load(table_info.db_name, table_info.table_name)) {
+    return;  // Not tracking this table, or the rows were loaded
   }
   
   
@@ -1283,7 +1487,8 @@ void process_update_rows(Update_rows_log_event *event) {
   
   const TableMapInfo &table_info = it->second;
   
-  if (!is_table_tracked(table_info.db_name, table_info.table_name)) {
+  if (!is_table_tracked(table_info.db_name, table_info.table_name) ||
+      event_is_before_load(table_info.db_name, table_info.table_name)) {
     return;
   }
   
@@ -1337,7 +1542,8 @@ void process_delete_rows(Delete_rows_log_event *event) {
   
   const TableMapInfo &table_info = it->second;
   
-  if (!is_table_tracked(table_info.db_name, table_info.table_name)) {
+  if (!is_table_tracked(table_info.db_name, table_info.table_name) ||
+      event_is_before_load(table_info.db_name, table_info.table_name)) {
     return;
   }
   
@@ -1716,6 +1922,13 @@ void binlog_reader_thread_func() {
       continue;
     }
     
+    /* where the event is, see event_is_before_load */
+    {
+      std::lock_guard<std::mutex> lock(table_load_coordinates_mutex);
+      reader_file = binlog_base_name(log_file_name);
+      reader_event_end = ev->common_header->log_pos;
+    }
+
     // Dispatch event based on type
     switch (ev->get_type_code()) {
       case TABLE_MAP_EVENT:
