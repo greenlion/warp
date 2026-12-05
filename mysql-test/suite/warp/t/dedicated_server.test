@@ -1,0 +1,54 @@
+--echo #
+--echo # warp_dedicated_server = ON: when the server starts, warp_cache_size is
+--echo # 80 percent of the memory of the machine.  A warp_cache_size that is
+--echo # set is kept.  The variable can only be set when the server starts.
+--echo #
+call mtr.add_suppression("warp_dedicated_server is ON and warp_cache_size is set");
+
+--echo # the memory of the machine, as the system reports it
+perl;
+  open(my $in, "<", "/proc/meminfo") or die "no /proc/meminfo";
+  my $kb = 0;
+  while (<$in>) { $kb = $1 if /^MemTotal:\s+(\d+)\s+kB/; }
+  close($in);
+  open(my $out, ">", "$ENV{MYSQL_TMP_DIR}/warp_memory.inc") or die "no file";
+  print $out "let \$memory = " . ($kb * 1024) . ";\n";
+  close($out);
+EOF
+--source $MYSQL_TMP_DIR/warp_memory.inc
+--remove_file $MYSQL_TMP_DIR/warp_memory.inc
+
+SELECT @@global.warp_dedicated_server;
+--disable_query_log
+eval SELECT @@global.warp_cache_size BETWEEN 0.79 * $memory AND 0.81 * $memory AS cache_is_80_percent_of_memory,
+            @@global.warp_cache_size > 536870912 AS cache_is_more_than_the_default;
+--enable_query_log
+
+--echo # it can not be set while the server runs
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL warp_dedicated_server = OFF;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET SESSION warp_dedicated_server = OFF;
+
+--echo # the engine works with the cache
+CREATE TABLE t1 (id INT, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30);
+SELECT COUNT(*), SUM(v) FROM t1;
+
+--echo # a warp_cache_size that is set is kept
+--let $restart_parameters = restart: --warp-dedicated-server=ON --warp-cache-size=1073741824
+--source include/restart_mysqld.inc
+SELECT @@global.warp_dedicated_server, @@global.warp_cache_size;
+SELECT COUNT(*), SUM(v) FROM t1;
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN = warp_dedicated_server is ON and warp_cache_size is set: warp_cache_size stays 1073741824 bytes
+--source include/search_pattern.inc
+--let SEARCH_PATTERN = warp_dedicated_server is ON: warp_cache_size is [0-9]* bytes, 80 percent of the [0-9]* bytes of memory of the machine
+--source include/search_pattern.inc
+
+--echo # without it the cache has its default size
+--let $restart_parameters = restart: --warp-dedicated-server=OFF
+--source include/restart_mysqld.inc
+SELECT @@global.warp_dedicated_server, @@global.warp_cache_size;
+SELECT COUNT(*), SUM(v) FROM t1;
+DROP TABLE t1;
