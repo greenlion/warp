@@ -191,6 +191,11 @@ static void warp_remove_dir(const std::string &dir) {
    and replace are found by the repair of an interrupted one. */
 static std::mutex warp_rewrite_mtx;
 
+/* The tables whose columns are changed in place (see warp_alter.h): the files
+   of their new columns are in the directories of their partitions, which are
+   not replaced meanwhile.  Protected by warp_rewrite_mtx. */
+static std::set<std::string> warp_altering_tables;
+
 /* The file in a merged partition that names the partitions that were merged
    into it.  It is there from the moment the partition is in place until the
    partitions that were merged are removed, see warp_purge_recover. */
@@ -519,6 +524,7 @@ static uint64_t warp_purge_table(const std::string &data_dir, unsigned threshold
   if(warp_state == NULL) return 0;
   std::lock_guard<std::mutex> guard(warp_rewrite_mtx);
   uint64_t removed = 0;
+  if(warp_altering_tables.count(data_dir) != 0) return 0;
   try {
     warp_purge_recover(data_dir);
     std::vector<uint64_t> numbers;
@@ -553,6 +559,7 @@ static uint64_t warp_merge_tail_partitions(const std::string &data_dir) {
   if(warp_state == NULL || my_tail_partition_rows == 0) return 0;
   std::lock_guard<std::mutex> guard(warp_rewrite_mtx);
   const uint64_t tail_rows = std::min<uint64_t>(my_tail_partition_rows, my_partition_max_rows);
+  if(warp_altering_tables.count(data_dir) != 0) return 0;
   uint64_t merged_away = 0;
   try {
     warp_purge_recover(data_dir);

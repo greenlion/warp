@@ -604,134 +604,141 @@ bool ha_warp::is_deleted(uint64_t rownum) {
   return warp_state->delete_bitmap->is_set(rownum);
 }
 
-int ha_warp::encode_quote(uchar *) {
+/* The value of a field in the form that the rows are given to FastBit (a
+   field of a line of CSV), with the NULL marker of a column that can be
+   NULL, and the comma that ends it. */
+static void warp_encode_field(Field *field, String &buffer) {
   char attribute_buffer[1024];
   String attribute(attribute_buffer, sizeof(attribute_buffer), &my_charset_bin);
+  const char *ptr;
+  const char *end_ptr;
+
+  /* For both strings and numeric types, the value of a NULL
+     column in the database is 0. This value isn't ever used
+     as it is just a placeholder. The associated NULL marker
+     is marked as 1.  There are no NULL markers for columns
+     which are NOT NULLable.
+
+     This side effect must be handled by condition pushdown
+     because comparisons for the value zero must take into
+     account the NULL marker and it is also used to handle
+     IS NULL/IS NOT NULL too.
+  */
+  if(field->is_null()) {
+    buffer.append("0,1,");
+    return;
+  }
+
+  /* Convert the value to string */
+  bool no_quote = false;
+  attribute.length(0);
+  switch(field->real_type()) {
+    case MYSQL_TYPE_DECIMAL:
+    case MYSQL_TYPE_NEWDECIMAL:
+      field->val_str(&attribute, &attribute);
+      break;
+
+    case MYSQL_TYPE_YEAR:
+      field->val_int_as_str(&attribute, false);
+
+      no_quote = true;
+      break;
+
+    case MYSQL_TYPE_BIT:
+      attribute.append(std::to_string(
+          static_cast<ulonglong>(field->val_int())).c_str());
+      no_quote = true;
+      break;
+
+    case MYSQL_TYPE_DATE:
+    case MYSQL_TYPE_TIME:
+    case MYSQL_TYPE_TIMESTAMP:
+    case MYSQL_TYPE_DATETIME:
+    case MYSQL_TYPE_NEWDATE:
+    case MYSQL_TYPE_TIMESTAMP2:
+    case MYSQL_TYPE_DATETIME2:
+    case MYSQL_TYPE_TIME2: 
+    {
+      if (warp_is_time_type(field->real_type())) {
+        Time_val tmp_time;
+        field->val_time(&tmp_time);
+        attribute.append(std::to_string(warp_encode_time(tmp_time)).c_str());
+      } else if (warp_is_timestamp_type(field->real_type())) {
+        attribute.append(
+            std::to_string(warp_timestamp_field_value(field)).c_str());
+      } else {
+        Datetime_val tmp_dt;
+        field->val_datetime(&tmp_dt, TIME_DATETIME_ONLY);
+        auto tmp = TIME_to_longlong_datetime_packed(tmp_dt);
+        attribute.append(std::to_string(tmp).c_str());
+      }
+      no_quote = true;
+    }
+
+    break;
+
+    default:
+      field->val_str(&attribute, &attribute);
+      break;
+  }
+
+  /* MySQL is going to tell us that the date and time types need quotes
+     in string form, but they are being written into the storage engine
+     in integer format the quotes are not needed in this encapsulation.
+  */
+  if(field->str_needs_quotes() && !no_quote) {
+    ptr = attribute.ptr();
+    end_ptr = attribute.length() + ptr;
+
+    /* the bytes of a binary string, NUL included, are written encoded */
+    std::string encoded;
+    if(warp_is_binary_string(field)) {
+      warp_encode_binary(ptr, attribute.length(), encoded);
+      ptr = encoded.data();
+      end_ptr = ptr + encoded.size();
+    }
+
+    buffer.append('"');
+
+    /* FastBit's parser (ibis::util::readString) only understands a
+       backslash in front of the quote character or another backslash.
+       Every other character, including newlines, is copied as is. */
+    for (; ptr < end_ptr; ptr++) {
+      if(*ptr == '"' || *ptr == '\\') {
+        buffer.append('\\');
+        buffer.append(*ptr);
+      } else if(*ptr == 0) {
+        /* FastBit stores strings null terminated, so an embedded null
+           can not be stored */
+        buffer.append('\\');
+        buffer.append('0');
+      } else {
+        buffer.append(*ptr);
+      }
+    }
+    buffer.append('"');
+  } else {
+    buffer.append(attribute);
+  }
+
+  /* A NULL marker (for example the column n0 for column c0) is
+     marked as zero when the value is not NULL. The NULL marker
+     column is always included in a fetch for the corresponding
+     cX column. NOT NULL columns do not have an associated NULL
+     marker.  Note the trailing comma (also above).
+  */
+  if(field->is_nullable()) {
+    buffer.append(",0,");
+  } else {
+    buffer.append(',');
+  }
+}
+
+int ha_warp::encode_quote(uchar *) {
   buffer.length(0);
 
   for (Field **field = table->field; *field; field++) {
-    const char *ptr;
-    const char *end_ptr;
-
-    /* For both strings and numeric types, the value of a NULL
-       column in the database is 0. This value isn't ever used
-       as it is just a placeholder. The associated NULL marker
-       is marked as 1.  There are no NULL markers for columns
-       which are NOT NULLable.
-
-       This side effect must be handled by condition pushdown
-       because comparisons for the value zero must take into
-       account the NULL marker and it is also used to handle
-       IS NULL/IS NOT NULL too.
-    */
-    if((*field)->is_null()) {
-      buffer.append("0,1,");
-      continue;
-    }
-
-    /* Convert the value to string */
-    bool no_quote = false;
-    attribute.length(0);
-    switch((*field)->real_type()) {
-      case MYSQL_TYPE_DECIMAL:
-      case MYSQL_TYPE_NEWDECIMAL:
-        (*field)->val_str(&attribute, &attribute);
-        break;
-
-      case MYSQL_TYPE_YEAR:
-        (*field)->val_int_as_str(&attribute, false);
-
-        no_quote = true;
-        break;
-
-      case MYSQL_TYPE_BIT:
-        attribute.append(std::to_string(
-            static_cast<ulonglong>((*field)->val_int())).c_str());
-        no_quote = true;
-        break;
-
-      case MYSQL_TYPE_DATE:
-      case MYSQL_TYPE_TIME:
-      case MYSQL_TYPE_TIMESTAMP:
-      case MYSQL_TYPE_DATETIME:
-      case MYSQL_TYPE_NEWDATE:
-      case MYSQL_TYPE_TIMESTAMP2:
-      case MYSQL_TYPE_DATETIME2:
-      case MYSQL_TYPE_TIME2: 
-      {
-        if (warp_is_time_type((*field)->real_type())) {
-          Time_val tmp_time;
-          (*field)->val_time(&tmp_time);
-          attribute.append(std::to_string(warp_encode_time(tmp_time)).c_str());
-        } else if (warp_is_timestamp_type((*field)->real_type())) {
-          attribute.append(
-              std::to_string(warp_timestamp_field_value(*field)).c_str());
-        } else {
-          Datetime_val tmp_dt;
-          (*field)->val_datetime(&tmp_dt, TIME_DATETIME_ONLY);
-          auto tmp = TIME_to_longlong_datetime_packed(tmp_dt);
-          attribute.append(std::to_string(tmp).c_str());
-        }
-        no_quote = true;
-      }
-
-      break;
-
-      default:
-        (*field)->val_str(&attribute, &attribute);
-        break;
-    }
-
-    /* MySQL is going to tell us that the date and time types need quotes
-       in string form, but they are being written into the storage engine
-       in integer format the quotes are not needed in this encapsulation.
-    */
-    if((*field)->str_needs_quotes() && !no_quote) {
-      ptr = attribute.ptr();
-      end_ptr = attribute.length() + ptr;
-
-      /* the bytes of a binary string, NUL included, are written encoded */
-      std::string encoded;
-      if(warp_is_binary_string(*field)) {
-        warp_encode_binary(ptr, attribute.length(), encoded);
-        ptr = encoded.data();
-        end_ptr = ptr + encoded.size();
-      }
-
-      buffer.append('"');
-
-      /* FastBit's parser (ibis::util::readString) only understands a
-         backslash in front of the quote character or another backslash.
-         Every other character, including newlines, is copied as is. */
-      for (; ptr < end_ptr; ptr++) {
-        if(*ptr == '"' || *ptr == '\\') {
-          buffer.append('\\');
-          buffer.append(*ptr);
-        } else if(*ptr == 0) {
-          /* FastBit stores strings null terminated, so an embedded null
-             can not be stored */
-          buffer.append('\\');
-          buffer.append('0');
-        } else {
-          buffer.append(*ptr);
-        }
-      }
-      buffer.append('"');
-    } else {
-      buffer.append(attribute);
-    }
-
-    /* A NULL marker (for example the column n0 for column c0) is
-       marked as zero when the value is not NULL. The NULL marker
-       column is always included in a fetch for the corresponding
-       cX column. NOT NULL columns do not have an associated NULL
-       marker.  Note the trailing comma (also above).
-    */
-    if((*field)->is_nullable()) {
-      buffer.append(",0,");
-    } else {
-      buffer.append(',');
-    }
+    warp_encode_field(*field, buffer);
   }
 
   /* the RID column is at the end of every table */
@@ -3159,6 +3166,9 @@ bool ha_warp::check_if_incompatible_data(HA_CREATE_INFO *, uint) {
    the definition of the table in the data dictionary and does not touch the
    data.  Everything else is done by copying the table, which is also where
    keys that WARP does not support are refused (see ha_warp::create). */
+static bool warp_alter_columns_supported(TABLE *altered_table,
+                                         Alter_inplace_info *ha_alter_info);
+
 enum_alter_inplace_result ha_warp::check_if_supported_inplace_alter(
     TABLE *altered_table, Alter_inplace_info *ha_alter_info) {
   DBUG_ENTER("ha_warp::check_if_supported_inplace_alter");
@@ -3185,8 +3195,27 @@ enum_alter_inplace_result ha_warp::check_if_supported_inplace_alter(
     DBUG_RETURN(HA_ALTER_INPLACE_INSTANT);
   }
 
-  /* only index changes, and at least one */
-  if((flags & ~index_changes) != 0 || (flags & index_changes) == 0) {
+  /* Columns that are added, dropped or moved: the files of the columns are
+     written, removed and renamed, the table is not copied (warp_alter.h).
+     The indexes that change with them are declarations.  A UNIQUE or
+     PRIMARY KEY that changes is not in the list, the copy checks it.  The
+     table is read and written while the files are written. */
+  static const Alter_inplace_info::HA_ALTER_FLAGS column_changes =
+      Alter_inplace_info::ADD_STORED_BASE_COLUMN |
+      Alter_inplace_info::DROP_STORED_COLUMN |
+      Alter_inplace_info::ALTER_STORED_COLUMN_ORDER;
+  const bool columns_change = (flags & column_changes) != 0;
+  if(columns_change) {
+    /* the default of a column is kept by the data dictionary (the server
+       says that it changes when a column is moved by MODIFY COLUMN) */
+    if((flags & ~(column_changes | index_changes |
+                  Alter_inplace_info::ALTER_COLUMN_DEFAULT)) != 0 || is_partition_child ||
+       table->s->tmp_table != NO_TMP_TABLE ||
+       !warp_alter_columns_supported(altered_table, ha_alter_info)) {
+      DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+    }
+  } else if((flags & ~index_changes) != 0 || (flags & index_changes) == 0) {
+    /* only index changes, and at least one */
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
   }
   /* every index of the new definition must be one that WARP accepts (the
@@ -3201,6 +3230,9 @@ enum_alter_inplace_result ha_warp::check_if_supported_inplace_alter(
         DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
       }
     }
+  }
+  if(columns_change) {
+    DBUG_RETURN(HA_ALTER_INPLACE_NO_LOCK);
   }
   /* The server must be told "in place" if the statement asks for ALGORITHM=INPLACE;
      "instant" otherwise.  Nothing is locked: no data is read or written. */
@@ -5832,6 +5864,7 @@ ha_rows ha_warp::records_in_range(uint idxno, key_range *min_key,
  * Whatever part of the FILTER condition can not be evaluated by WARP is left
  * in the FILTER.  If everything was pushed the FILTER is eliminated.
  */
+#include "warp_alter.h"
 #include "ha_warp_part.h"
 
 /* a partitioned table is a WARP table for each partition, see ha_warp_part */
@@ -9555,6 +9588,8 @@ static void remove_stale_trx_logs() {
     if(!is_trx_log_name(ent->d_name)) {
       continue;
     }
+    /* the log of an ALTER TABLE that did not end: it is undone or finished */
+    warp_alter_recover_log(ent->d_name);
     if(unlink(ent->d_name) != 0 && errno != ENOENT) {
       sql_print_error("Could not remove transaction log %s", ent->d_name);
     }

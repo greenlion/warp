@@ -1,0 +1,209 @@
+--echo #
+--echo # ALTER TABLE ... ADD COLUMN, ALGORITHM=INPLACE of a WARP table of 10
+--echo # million rows while other connections read and write the table.
+--echo #
+--echo # The table is read and written while the files of the new column are
+--echo # written; warp_alter_pause = 1 makes the ALTER wait at that point, so
+--echo # that what the other connections do meanwhile is the same every time.
+--echo #
+
+call mtr.add_suppression("MY-015655");
+
+CREATE TABLE t1 (id BIGINT NOT NULL, grp INT NOT NULL, val INT NOT NULL, KEY k_id (id)) ENGINE=WARP;
+INSERT INTO t1
+  WITH d AS (SELECT 0 AS n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+             UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)
+  SELECT x.id, x.id % 100, 1
+  FROM (SELECT 1 + a.n + 10 * b.n + 100 * c.n + 1000 * d1.n + 10000 * e.n + 100000 * f.n + 1000000 * g.n AS id
+        FROM d a, d b, d c, d d1, d e, d f, d g) x;
+SELECT COUNT(*), MIN(id), MAX(id), SUM(val) FROM t1;
+--source suite/warp/include/list_partitions_t1.inc
+
+connect (alt, localhost, root,,);
+connect (other, localhost, root,,);
+
+--echo #
+--echo # 1. the table is read and written between the build and the commit of
+--echo #    the ALTER: rows are added to a partition whose files are built, new
+--echo #    partitions are made, rows are updated and deleted
+--echo #
+connection default;
+SET GLOBAL warp_alter_pause = 1;
+connection alt;
+send ALTER TABLE t1 ADD COLUMN c1 INT NOT NULL DEFAULT 42, ALGORITHM=INPLACE, LOCK=NONE;
+connection default;
+--source suite/warp/include/alter_columns_wait_paused.inc
+--echo # the table has its old definition, and it is read
+SELECT COUNT(*), SUM(val) FROM t1;
+SELECT COUNT(*) FROM t1 WHERE grp = 7;
+SELECT * FROM t1 WHERE id = 5000000;
+--echo # a few rows, and more rows than fit in a partition
+INSERT INTO t1 VALUES (10000001, 1, 1), (10000002, 2, 1), (10000003, 3, 1);
+INSERT INTO t1 SELECT id + 20000000, grp, val FROM t1 WHERE id <= 1200000;
+UPDATE t1 SET val = 2 WHERE id BETWEEN 1 AND 1000;
+DELETE FROM t1 WHERE id BETWEEN 2001 AND 3000;
+--echo # another connection has a transaction with the table
+connection other;
+BEGIN;
+INSERT INTO t1 VALUES (10000004, 4, 1);
+UPDATE t1 SET val = 3 WHERE id = 10000001;
+SELECT COUNT(*), SUM(val) FROM t1;
+connection default;
+SET GLOBAL warp_alter_pause = 0;
+--echo # the ALTER waits for the transaction before it commits
+let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist
+                      WHERE state = 'Waiting for table metadata lock' AND info LIKE 'ALTER TABLE t1%';
+--source include/wait_condition.inc
+connection other;
+INSERT INTO t1 VALUES (10000005, 5, 1);
+SELECT COUNT(*), SUM(val) FROM t1;
+COMMIT;
+connection alt;
+reap;
+connection default;
+--echo # every row has the new column: the rows that were there, and the rows
+--echo # that were written while the ALTER ran
+SHOW CREATE TABLE t1;
+SELECT COUNT(*), SUM(val), MIN(c1), MAX(c1), SUM(c1) FROM t1;
+SELECT COUNT(*) FROM t1 WHERE c1 = 42;
+SELECT COUNT(*) FROM t1 WHERE c1 <> 42;
+SELECT * FROM t1 WHERE id IN (1, 1000, 1001, 2000, 2001, 3000, 3001, 5000000, 10000000) ORDER BY id;
+SELECT * FROM t1 WHERE id BETWEEN 10000001 AND 10000005 ORDER BY id;
+SELECT COUNT(*), MIN(id), MAX(id), SUM(c1) FROM t1 WHERE id > 20000000;
+--source suite/warp/include/list_partitions_t1.inc
+--source suite/warp/include/alter_columns_leftovers.inc
+connection other;
+SELECT COUNT(*), SUM(c1) FROM t1;
+INSERT INTO t1 VALUES (10000006, 6, 1, 43);
+SELECT * FROM t1 WHERE c1 = 43;
+
+--echo #
+--echo # 2. an ALTER that is killed is undone: the table is as it was, with
+--echo #    the rows that were written meanwhile
+--echo #
+connection default;
+SET GLOBAL warp_alter_pause = 1;
+connection alt;
+let $alt_id = `SELECT CONNECTION_ID()`;
+send ALTER TABLE t1 ADD COLUMN c2 VARCHAR(10) COLLATE utf8mb4_bin DEFAULT 'killed' AFTER id, ADD COLUMN c3 BIGINT, ALGORITHM=INPLACE, LOCK=NONE;
+connection default;
+--source suite/warp/include/alter_columns_wait_paused.inc
+INSERT INTO t1 VALUES (10000007, 7, 1, 44);
+DELETE FROM t1 WHERE id = 10000002;
+--disable_query_log
+eval KILL QUERY $alt_id;
+--enable_query_log
+connection alt;
+--error ER_QUERY_INTERRUPTED
+reap;
+connection default;
+SET GLOBAL warp_alter_pause = 0;
+SHOW CREATE TABLE t1;
+SELECT COUNT(*), SUM(val), SUM(c1) FROM t1;
+SELECT * FROM t1 WHERE id BETWEEN 10000001 AND 10000007 ORDER BY id;
+--source suite/warp/include/alter_columns_leftovers.inc
+--echo # and the same ALTER works afterwards
+ALTER TABLE t1 ADD COLUMN c2 VARCHAR(10) COLLATE utf8mb4_bin DEFAULT 'killed' AFTER id, ADD COLUMN c3 BIGINT, ALGORITHM=INPLACE, LOCK=NONE;
+SELECT COUNT(*), SUM(val), SUM(c1), COUNT(c3), MIN(c2), MAX(c2) FROM t1;
+SELECT COUNT(*) FROM t1 WHERE c2 = 'killed' AND c3 IS NULL;
+
+--echo #
+--echo # 3. a column is dropped and a column is added in front of the others
+--echo #    while the table is written: the files of all the columns are renamed
+--echo #
+SET GLOBAL warp_alter_pause = 1;
+connection alt;
+send ALTER TABLE t1 DROP COLUMN c2, ADD COLUMN c0 DATE NOT NULL DEFAULT '2024-02-29' FIRST, ALGORITHM=INPLACE, LOCK=NONE;
+connection default;
+--source suite/warp/include/alter_columns_wait_paused.inc
+INSERT INTO t1 (id, grp, val, c1) SELECT id + 30000000, grp, val, 45 FROM t1 WHERE id <= 300000;
+UPDATE t1 SET c1 = 46 WHERE id BETWEEN 9000001 AND 9000100;
+SELECT COUNT(*), SUM(val), SUM(c1), MIN(c2), MAX(c2) FROM t1;
+SET GLOBAL warp_alter_pause = 0;
+connection alt;
+reap;
+connection default;
+SHOW CREATE TABLE t1;
+SELECT COUNT(*), SUM(val), SUM(c1), COUNT(c3), MIN(c0), MAX(c0) FROM t1;
+SELECT c1, COUNT(*) FROM t1 GROUP BY c1 ORDER BY c1;
+SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 9000001 AND 9000200;
+SELECT * FROM t1 WHERE id IN (1, 9000001, 10000007, 30000001) ORDER BY id;
+--source suite/warp/include/alter_columns_leftovers.inc
+
+--echo #
+--echo # 4. the table is read and written all the time by two connections
+--echo #    while columns are added and dropped, without the pause
+--echo #
+delimiter //;
+CREATE PROCEDURE alter_writer()
+BEGIN
+  DECLARE next_id BIGINT DEFAULT 50000000;
+  SET @written = 0, @deleted = 0, @write_rounds = 0;
+  WHILE IS_FREE_LOCK('warp_alter_test') = 0 DO
+    INSERT INTO t1 (id, grp, val) VALUES (next_id, 1, 1), (next_id + 1, 2, 1), (next_id + 2, 3, 1),
+                                         (next_id + 3, 4, 1), (next_id + 4, 5, 1);
+    UPDATE t1 SET val = val + 1 WHERE id = next_id + 1;
+    DELETE FROM t1 WHERE id = next_id + 2;
+    SET @written = @written + 5, @deleted = @deleted + 1, @write_rounds = @write_rounds + 1;
+    SET next_id = next_id + 5;
+  END WHILE;
+END//
+CREATE PROCEDURE alter_reader()
+BEGIN
+  DECLARE n BIGINT;
+  DECLARE s BIGINT;
+  SET @wrong = 0, @read_rounds = 0;
+  WHILE IS_FREE_LOCK('warp_alter_test') = 0 DO
+    SELECT COUNT(*), SUM(val) INTO n, s FROM t1 WHERE id BETWEEN 4000001 AND 6000000;
+    IF n <> 2000000 OR s <> 2000000 THEN
+      SET @wrong = @wrong + 1;
+    END IF;
+    SELECT COUNT(*) INTO n FROM t1 WHERE id >= 50000000 AND val NOT IN (1, 2);
+    IF n <> 0 THEN
+      SET @wrong = @wrong + 1;
+    END IF;
+    SET @read_rounds = @read_rounds + 1;
+  END WHILE;
+END//
+delimiter ;//
+SELECT GET_LOCK('warp_alter_test', 0);
+connection alt;
+send CALL alter_writer();
+connection other;
+send CALL alter_reader();
+connection default;
+let $wait_condition = SELECT COUNT(*) >= 5 FROM t1 WHERE id >= 50000000;
+--source include/wait_condition.inc
+ALTER TABLE t1 ADD COLUMN c4 BIGINT NOT NULL DEFAULT 5, ALGORITHM=INPLACE, LOCK=NONE;
+SELECT COUNT(*) FROM t1 WHERE id <= 10000000 AND c4 = 5;
+ALTER TABLE t1 ADD COLUMN c5 VARCHAR(10) COLLATE utf8mb4_bin DEFAULT 'abc' AFTER id, ALGORITHM=INPLACE, LOCK=NONE;
+SELECT COUNT(*) FROM t1 WHERE id <= 10000000 AND c5 = 'abc';
+ALTER TABLE t1 DROP COLUMN c4, DROP COLUMN c0, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE t1 ADD COLUMN c6 DOUBLE, ADD COLUMN c7 ENUM('a','b') NOT NULL DEFAULT 'b' FIRST, ALGORITHM=INPLACE, LOCK=NONE;
+SELECT COUNT(*) FROM t1 WHERE id <= 10000000 AND c7 = 'b' AND c6 IS NULL AND c5 = 'abc';
+SELECT RELEASE_LOCK('warp_alter_test');
+connection alt;
+reap;
+connection other;
+reap;
+SELECT @wrong AS wrong_reads, @read_rounds > 0 AS has_read;
+connection alt;
+SELECT @write_rounds > 0 AS has_written;
+--echo # the rows of the writer: 4 of every 5 are there, one of them updated
+let $written = `SELECT @written - @deleted`;
+let $rounds = `SELECT @write_rounds`;
+--disable_query_log
+eval SELECT COUNT(*) = $written AS rows_are_there, SUM(val) = $written + $rounds AS values_are_right,
+            COUNT(*) = SUM(c1 = 42 AND c5 = 'abc' AND c7 = 'b' AND c6 IS NULL) AS new_columns_are_right
+     FROM t1 WHERE id >= 50000000;
+--enable_query_log
+connection default;
+SHOW CREATE TABLE t1;
+SELECT COUNT(*), SUM(val), SUM(c1), COUNT(c3), COUNT(c6), MIN(c5), MAX(c5), MIN(c7), MAX(c7) FROM t1 WHERE id < 50000000;
+--source suite/warp/include/alter_columns_leftovers.inc
+
+disconnect alt;
+disconnect other;
+DROP PROCEDURE alter_writer;
+DROP PROCEDURE alter_reader;
+DROP TABLE t1;

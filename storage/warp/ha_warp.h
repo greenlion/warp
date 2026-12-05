@@ -244,6 +244,27 @@ static MYSQL_SYSVAR_BOOL(
   true
 );
 
+/* For the tests of ALTER TABLE in place.  1: a change of the columns of a
+   table waits after the files of its new columns are written and before the
+   change is committed, the table is read and written by the other
+   connections meanwhile.  2: it waits in its commit, when the files have
+   their new names and before its commit record is written. */
+static uint my_alter_pause = 0;
+static MYSQL_SYSVAR_UINT(
+  alter_pause,
+  my_alter_pause,
+  PLUGIN_VAR_RQCMDARG,
+  "For tests: an ALTER TABLE that adds or drops columns in place waits "
+  "before it commits the change (1) or before it writes its commit record "
+  "(2), as long as this is set",
+  NULL,
+  NULL,
+  0,
+  0,
+  2,
+  0
+);
+
 static MYSQL_SYSVAR_UINT(
   sync_interval,
   my_sync_interval,
@@ -519,6 +540,7 @@ SYS_VAR* system_variables[] = {
   MYSQL_SYSVAR(write_cache_size),
   MYSQL_SYSVAR(compression),
   MYSQL_SYSVAR(sync_commit),
+  MYSQL_SYSVAR(alter_pause),
   MYSQL_SYSVAR(sync_interval),
   MYSQL_SYSVAR(compression_level),
   MYSQL_SYSVAR(lock_wait_timeout),
@@ -757,6 +779,11 @@ const char delete_marker    = 3;
 const char commit_marker    = 4;
 const char rollback_marker  = 5;
 const char savepoint_marker = 6;
+/* an ALTER TABLE that is done in place (see warp_alter.h): the log starts
+   with alter_marker and the data directory of the table, alter_commit_marker
+   follows when the change is decided */
+const char alter_marker        = 7;
+const char alter_commit_marker = 8;
 #define ROLLBACK_STATEMENT 0
 
 /* each trx in the commit_list has one of these states */
@@ -1764,6 +1791,20 @@ class ha_warp : public handler {
      the data is not touched. */
   enum_alter_inplace_result check_if_supported_inplace_alter(
       TABLE *altered_table, Alter_inplace_info *ha_alter_info) override;
+  /* Columns are added, dropped and moved in place, see warp_alter.h */
+  bool prepare_inplace_alter_table(TABLE *altered_table,
+                                   Alter_inplace_info *ha_alter_info,
+                                   const dd::Table *old_table_def,
+                                   dd::Table *new_table_def) override;
+  bool inplace_alter_table(TABLE *altered_table,
+                           Alter_inplace_info *ha_alter_info,
+                           const dd::Table *old_table_def,
+                           dd::Table *new_table_def) override;
+  bool commit_inplace_alter_table(TABLE *altered_table,
+                                  Alter_inplace_info *ha_alter_info,
+                                  bool commit, const dd::Table *old_table_def,
+                                  dd::Table *new_table_def) override;
+  struct warp_alter_ctx *alter_ctx = nullptr;
   int delete_table(const char *table_name, const dd::Table *);
   warp_trx* create_trx(THD* thd);
   int external_lock(THD *thd, int lock_type);
