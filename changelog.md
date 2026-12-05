@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 9 commits on `trunk`,
-through `2e3f5505d41` (2026-12-05), and a merge of MySQL 26.10.0.1
+Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 10 commits on `trunk`,
+through `9cdb4f64cdd` (2026-12-05), and a merge of MySQL 26.10.0.1
 (`bb6368a4055`; MySQL 9.7.4.1 on the `9.7` branch). Every change is also on
 the `9.7` branch.
 
@@ -26,6 +26,10 @@ the `9.7` branch.
   from the configuration of the server and from scripts that set it.
   The changes of the base tables are always applied to the views, a view is
   no longer refreshed completely because many rows changed.
+- **`warp_partition_max_rows` is a session variable.** `SET GLOBAL` changes
+  the value of the sessions that connect afterwards, not of the session that
+  runs it: a script that sets it and then loads a table in the same
+  connection needs `SET SESSION` too.
 - **RAPID: a table with a BIT column has to be loaded again**
   (`ALTER TABLE ... SECONDARY_UNLOAD`, then `SECONDARY_LOAD`): the column is a
   number in DuckDB now.
@@ -86,6 +90,13 @@ the `9.7` branch.
   session and eight: InnoDB 47.0 s and 6.7 s, WARP 7.8 s and 1.0 s. Status:
   `Rapid_parallel_loads`, `Rapid_load_sessions`,
   `Rapid_parallel_load_failures`.
+
+- **`warp_partition_max_rows` is a session variable** (`9cdb4f64cdd`). A
+  session that writes a table uses its own value; the background work that
+  has no session (the purge and the merge of partitions) uses the global
+  value. The sessions of the WARP_MVIEW daemon that apply a part of a large
+  batch set it to 65000 for themselves: their delta tables have more
+  partitions, which the engine reads with a thread each.
 
 ### Performance
 
@@ -159,6 +170,7 @@ the `9.7` branch.
 | `warp_mview_apply_threads` | variable | 8 |
 | `warp_alter_pause` | variable, for tests | 0 |
 | `rapid_load_threads` | session variable | 0 (one per CPU, at most 32) |
+| `warp_partition_max_rows` | now a session variable | 1000000 |
 | `Rapid_parallel_loads`, `Rapid_load_sessions`, `Rapid_parallel_load_failures` | status | |
 | `Warp_mview_parallel_applies` | status | |
 | `warp_mview_full_refresh_threshold` | removed | |
