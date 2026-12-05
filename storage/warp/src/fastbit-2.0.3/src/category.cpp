@@ -387,10 +387,12 @@ ibis::direkte* ibis::category::fillIndex(const char *dir) const {
     }
 
     ibis::direkte *rlc = 0;
-    if (dic.size() == 1) { // assume every entry has the given value
-        rlc = new ibis::direkte(this, 1, thePart->nRows());
-    }
-    else { // actually read the raw data to build an index
+    // The raw data is always read to build the index.  A dictionary with a
+    // single entry used to be taken to mean that every row has that value:
+    // the index was made without reading the data and without writing the
+    // .int file, and the rows were then read with the wrong value (a
+    // partition that was rewritten has its dictionary before its .int file).
+    { // actually read the raw data to build an index
         const bool iscurrent =
             (std::strcmp(dir, thePart->currentDataDir()) == 0 &&
              thePart->getStateNoLocking() != ibis::part::PRETRANSITION_STATE);
