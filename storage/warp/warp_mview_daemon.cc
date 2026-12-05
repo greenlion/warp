@@ -4014,6 +4014,9 @@ size_t Daemon::agg_term_columns(const Mview_def &def) const {
    of two changed instances join the changed rows of the one to those of
    the other) and they are many. */
 static const size_t PARALLEL_BATCH_ROWS = 100000;
+/* the rows of a partition of the delta table of a session that applies a
+   part of a batch, see apply_delta_parallel */
+static const long long DELTA_PARTITION_ROWS = 65000;
 
 int Daemon::parallel_instance(size_t view) const {
   const Mview_def &def = views[view];
@@ -4080,6 +4083,13 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
       "SET SESSION autocommit = 0",
       "SET SESSION lock_wait_timeout = " + timeout,
       "SET SESSION warp_lock_wait_timeout = " + timeout,
+      /* The delta table of the session is written with small partitions:
+         the engine reads the partitions of a table with a thread each, so
+         the statement that joins the delta table with the other tables runs
+         on more threads.  The variable is of the session, which ends when
+         its part of the batch is applied. */
+      "SET SESSION warp_partition_max_rows = " +
+          std::to_string(DELTA_PARTITION_ROWS),
       "USE " + qi(def.db),
       delta_table_sql(table, delta, true),
   };

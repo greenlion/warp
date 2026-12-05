@@ -8,6 +8,7 @@
 #
 SET @save_rows = @@global.warp_partition_max_rows;
 SET GLOBAL warp_partition_max_rows = 64000;
+SET SESSION warp_partition_max_rows = 64000;
 SET SESSION warp_parallel_join_min_rows = 0;
 SET SESSION cte_max_recursion_depth = 300000;
 CREATE TABLE t_w (id INT, k INT, s INT, d DATE) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
@@ -162,4 +163,5 @@ DROP TABLE r_on, r_off, r_i;
 SET SESSION warp_semi_key_pushdown = DEFAULT;
 SET SESSION warp_parallel_join_min_rows = DEFAULT;
 SET GLOBAL warp_partition_max_rows = @save_rows;
+SET SESSION warp_partition_max_rows = DEFAULT;
 DROP TABLE queries, t_w, o_w, p_w, t_i, o_i, p_i;

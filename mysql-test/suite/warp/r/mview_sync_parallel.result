@@ -69,6 +69,13 @@ p_nog: 1 rows, 0 missing, 0 extra
 applied_by_several_sessions
 0
 SET GLOBAL warp_mview_apply_threads = DEFAULT;
+# The sessions that apply a batch write their delta tables with small
+# partitions (SET SESSION warp_partition_max_rows = 65000): the variable
+# is of the session, the value of the server and of this connection is
+# not changed
+SELECT @@global.warp_partition_max_rows, @@session.warp_partition_max_rows;
+@@global.warp_partition_max_rows	@@session.warp_partition_max_rows
+1000000	1000000
 DROP MATERIALIZED VIEW p_join;
 DROP MATERIALIZED VIEW p_minmax;
 DROP MATERIALIZED VIEW p_one;

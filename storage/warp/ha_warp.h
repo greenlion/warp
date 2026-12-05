@@ -145,11 +145,15 @@ extern thread_local std::vector<const warp_pj_plan *> warp_pj_running;
 bool warp_pj_table_is_running(const TABLE *table);
 
 /* engine variables */
-static unsigned long long my_partition_max_rows, my_cache_size, my_write_cache_size;//, my_lock_wait_timeout;
+static unsigned long long my_cache_size, my_write_cache_size;//, my_lock_wait_timeout;
 
-static MYSQL_SYSVAR_ULONGLONG(
+/* A session variable: a session that writes a table can choose the size of
+   the partitions that it writes (the sessions of the materialized view
+   daemon write small partitions, see apply_delta_parallel in
+   warp_mview_daemon.cc).  The background work that has no session (the
+   purge and the merge of partitions) uses the global value. */
+static MYSQL_THDVAR_ULONGLONG(
   partition_max_rows,
-  my_partition_max_rows,
   PLUGIN_VAR_RQCMDARG,
   "The maximum number of rows in a Fastbit partition.  An entire partition must fit in the cache.",
   NULL,
@@ -159,6 +163,8 @@ static MYSQL_SYSVAR_ULONGLONG(
   1ULL<<63,
   0
 );
+/* the value of the session of the thread, the global value if it has none */
+#define my_partition_max_rows (THDVAR(current_thd, partition_max_rows))
 
 /* warp_init_func applies warp_cache_size to the running FastBit cache
    only when the plugin is initialized; a value that arrives later (SET
