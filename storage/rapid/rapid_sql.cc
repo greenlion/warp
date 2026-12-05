@@ -950,24 +950,32 @@ class Generator {
   std::string gen_func(Item_func *func) {
     Item **args = func->arguments();
     const uint count = func->argument_count();
-    auto binary = [&](const char *op) {
-      return "(" + gen_item(args[0]) + " " + op + " " + gen_item(args[1]) + ")";
-    };
-    /* A comparison of a number with a string: MySQL compares them as
-       numbers (a string that is not a number is 0), DuckDB fails. */
     auto is_number = [](Item *item) {
-      return !item->is_temporal() &&
+      return !item->is_temporal() && item->type() != Item::HEX_BIN_ITEM &&
              (item->result_type() == INT_RESULT ||
               item->result_type() == DECIMAL_RESULT ||
               item->result_type() == REAL_RESULT);
     };
+    /* An argument of an operator with two arguments.  A hexadecimal or bit
+       literal (0x41, b'101') is a number when the other argument is one, a
+       BIT column for example; otherwise it is bytes. */
+    auto operand = [&](uint i) {
+      if (args[i]->type() == Item::HEX_BIN_ITEM && is_number(args[1 - i]))
+        return std::to_string(static_cast<ulonglong>(args[i]->val_int()));
+      return gen_item(args[i]);
+    };
+    auto binary = [&](const char *op) {
+      return "(" + operand(0) + " " + op + " " + operand(1) + ")";
+    };
+    /* A comparison of a number with a string: MySQL compares them as
+       numbers (a string that is not a number is 0), DuckDB fails. */
     auto is_string = [](Item *item) {
       return !item->is_temporal() && item->result_type() == STRING_RESULT &&
-             item->type() != Item::NULL_ITEM;
+             item->type() != Item::NULL_ITEM && item->type() != Item::HEX_BIN_ITEM;
     };
     auto compare = [&](const char *op) {
-      std::string left = gen_item(args[0]);
-      std::string right = gen_item(args[1]);
+      std::string left = operand(0);
+      std::string right = operand(1);
       auto as_number = [](const std::string &text) {
         return "(CASE WHEN " + text + " IS NULL THEN NULL ELSE COALESCE(TRY_CAST(" +
                text + " AS DOUBLE), 0) END)";
