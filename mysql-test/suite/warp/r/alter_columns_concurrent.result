@@ -115,7 +115,7 @@ p9 1000000
 p10 200003
 p11 1000000
 p12 1003
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 SELECT COUNT(*), SUM(c1) FROM t1;
 COUNT(*)	SUM(c1)
 11199005	470358210
@@ -153,7 +153,7 @@ id	grp	val	c1
 10000005	5	1	42
 10000006	6	1	43
 10000007	7	1	44
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 # and the same ALTER works afterwards
 ALTER TABLE t1 ADD COLUMN c2 VARCHAR(10) COLLATE utf8mb4_bin DEFAULT 'killed' AFTER id, ADD COLUMN c3 BIGINT, ALGORITHM=INPLACE, LOCK=NONE;
 SELECT COUNT(*), SUM(val), SUM(c1), COUNT(c3), MIN(c2), MAX(c2) FROM t1;
@@ -204,7 +204,7 @@ c0	id	grp	val	c1	c3
 2024-02-29	9000001	1	1	46	NULL
 2024-02-29	10000007	7	1	44	NULL
 2024-02-29	30000001	1	2	45	NULL
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 #
 # 4. the table is read and written all the time by two connections
 #    while columns are added and dropped, without the pause
@@ -285,7 +285,7 @@ t1	CREATE TABLE `t1` (
 SELECT COUNT(*), SUM(val), SUM(c1), COUNT(c3), COUNT(c6), MIN(c5), MAX(c5), MIN(c7), MAX(c7) FROM t1 WHERE id < 50000000;
 COUNT(*)	SUM(val)	SUM(c1)	COUNT(c3)	COUNT(c6)	MIN(c5)	MAX(c5)	MIN(c7)	MAX(c7)
 11498006	11500008	483813655	0	0	abc	abc	b	b
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 DROP PROCEDURE alter_writer;
 DROP PROCEDURE alter_reader;
 DROP TABLE t1;

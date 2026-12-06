@@ -1,0 +1,168 @@
+#
+# Atomic DDL of WARP: a DDL statement on a WARP table, the change of the
+# data dictionary and the binary log are one transaction.  A statement
+# that fails leaves nothing behind, the tables are as they were.
+#
+SELECT @@warp_atomic_ddl;
+@@warp_atomic_ddl
+1
+SET GLOBAL warp_atomic_ddl = OFF;
+ERROR HY000: Variable 'warp_atomic_ddl' is a read only variable
+SELECT transactions, xa FROM information_schema.engines WHERE engine = 'WARP';
+transactions	xa
+YES	YES
+CREATE TABLE t1 (id INT NOT NULL, v INT, s VARCHAR(20), PRIMARY KEY (id)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO t1 VALUES (1, 10, 'one'), (2, 20, 'two'), (3, 300, 'three');
+CREATE TABLE t2 (id INT NOT NULL, w INT) ENGINE=WARP;
+INSERT INTO t2 VALUES (10, 1), (20, 2);
+CREATE TABLE i1 (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO i1 VALUES (1), (2);
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+#
+# RENAME TABLE of several tables: the second rename fails, the first one
+# is undone
+#
+RENAME TABLE t1 TO t3, t2 TO i1;
+ERROR 42S01: Table 'i1' already exists
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+RENAME TABLE t1 TO t3, t3 TO t4, missing TO t5;
+ERROR 42S02: Table 'test.missing' doesn't exist
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+RENAME TABLE t1 TO t3, t2 TO t1, t3 TO t2;
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,w) WARP: 2 rows, sum of id 30
+table t2 (id,v,s) WARP: 3 rows, sum of id 6
+RENAME TABLE t1 TO t3, t2 TO t1, t3 TO t2;
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+#
+# CREATE TABLE ... SELECT that fails when it has written rows: there is no
+# table
+#
+CREATE TABLE t3 (id INT NOT NULL, PRIMARY KEY (id)) ENGINE=WARP
+SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 1;
+ERROR 23000: Duplicate entry '1' for key 't3.PRIMARY'
+CREATE TABLE t3 ENGINE=WARP
+SELECT id, IF(id = 3, (SELECT id FROM i1), v) AS v FROM t1;
+ERROR 21000: Subquery returns more than 1 row
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# the statement, its rows and its commit are one transaction of the binary log
+CREATE TABLE t3 ENGINE=WARP SELECT id, v * 2 AS twice FROM t1 WHERE id < 3;
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+binlog.000001	#	Gtid	1	#	SET @@SESSION.GTID_NEXT= #
+binlog.000001	#	Query	1	#	BEGIN
+binlog.000001	#	Query	1	#	use `test`; CREATE TABLE `t3` (
+  `id` int NOT NULL,
+  `twice` bigint DEFAULT NULL
+) START TRANSACTION ENGINE=WARP
+binlog.000001	#	Table_map	1	#	table_id: # (test.t3)
+binlog.000001	#	Write_rows	1	#	table_id: # flags: STMT_END_F USE_SQL_FOREIGN_KEY_F
+binlog.000001	#	Xid	1	#	COMMIT /* xid=# */
+SELECT * FROM t3 ORDER BY id;
+id	twice
+1	20
+2	40
+#
+# ALTER TABLE that copies the rows and fails: the table is as it was
+#
+ALTER TABLE t1 MODIFY v TINYINT;
+ERROR 22003: Out of range value for column 'v' at row 3
+ALTER TABLE t1 ADD COLUMN u INT NOT NULL DEFAULT 1, ADD UNIQUE KEY k_u (u), ALGORITHM=COPY;
+ERROR 23000: Duplicate entry '1' for key 't1.k_u'
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+table t3 (id,twice) WARP: 2 rows, sum of id 3
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# and one that does not fail
+ALTER TABLE t1 MODIFY v BIGINT, ADD COLUMN c INT DEFAULT 5, ALGORITHM=COPY;
+ALTER TABLE t1 ADD COLUMN d INT DEFAULT 6 FIRST, ALGORITHM=INPLACE;
+SELECT * FROM t1 ORDER BY id;
+d	id	v	s	c
+6	1	10	one	5
+6	2	20	two	5
+6	3	300	three	5
+ALTER TABLE i1 ENGINE=WARP;
+ALTER TABLE t2 ENGINE=InnoDB;
+table i1 (id) WARP: 2 rows, sum of id 3
+table t1 (d,id,v,s,c) WARP: 3 rows, sum of id 6
+table t2 (id,w) InnoDB: 2 rows, sum of id 30
+table t3 (id,twice) WARP: 2 rows, sum of id 3
+ALTER TABLE i1 ENGINE=InnoDB;
+ALTER TABLE t2 ENGINE=WARP;
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (d,id,v,s,c) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+table t3 (id,twice) WARP: 2 rows, sum of id 3
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+#
+# TRUNCATE TABLE, and the DDL statements of a session that has locked tables
+#
+TRUNCATE TABLE t3;
+INSERT INTO t3 VALUES (7, 70);
+LOCK TABLES t1 WRITE, t3 WRITE;
+TRUNCATE TABLE t3;
+ALTER TABLE t1 DROP COLUMN d, ALGORITHM=INPLACE;
+ALTER TABLE t1 DROP COLUMN c, ALGORITHM=COPY;
+INSERT INTO t3 VALUES (8, 80);
+UNLOCK TABLES;
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+table t3 (id,twice) WARP: 1 rows, sum of id 8
+#
+# A DDL statement commits the transaction of the session
+#
+BEGIN;
+INSERT INTO t1 VALUES (4, 40, 'four');
+INSERT INTO i1 VALUES (3);
+Warnings:
+Warning	6414	Combining the storage engines InnoDB and WARP is deprecated, but the statement or transaction updates both the InnoDB table test.i1 and the WARP table test.t1.
+CREATE TABLE t4 (id INT NOT NULL) ENGINE=WARP;
+ROLLBACK;
+table i1 (id) InnoDB: 3 rows, sum of id 6
+table t1 (id,v,s) WARP: 4 rows, sum of id 10
+table t2 (id,w) WARP: 2 rows, sum of id 30
+table t3 (id,twice) WARP: 1 rows, sum of id 8
+table t4 (id) WARP: 0 rows, sum of id 0
+#
+# Temporary tables are not logged
+#
+CREATE TEMPORARY TABLE tmp1 (id INT NOT NULL, v INT) ENGINE=WARP;
+INSERT INTO tmp1 VALUES (1, 1), (2, 2);
+ALTER TABLE tmp1 ADD COLUMN c INT DEFAULT 3;
+SELECT * FROM tmp1 ORDER BY id;
+id	v	c
+1	1	3
+2	2	3
+TRUNCATE TABLE tmp1;
+SELECT COUNT(*) FROM tmp1;
+COUNT(*)
+0
+DROP TEMPORARY TABLE tmp1;
+#
+# DROP TABLE of tables of two engines is one statement of the binary log,
+# and DROP DATABASE removes the tables of WARP
+#
+DROP TABLE t1, i1, t4;
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+binlog.000001	#	Gtid	1	#	SET @@SESSION.GTID_NEXT= #
+binlog.000001	#	Query	1	#	use `test`; DROP TABLE `t1`,`i1`,`t4` /* generated by server */ /* xid=# */
+DROP TABLE t2, t3, missing;
+ERROR 42S02: Unknown table 'test.missing'
+table t2 (id,w) WARP: 2 rows, sum of id 30
+table t3 (id,twice) WARP: 1 rows, sum of id 8
+CREATE DATABASE atomic_db;
+CREATE TABLE atomic_db.t1 (id INT NOT NULL) ENGINE=WARP;
+CREATE TABLE atomic_db.t2 (id INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO atomic_db.t1 VALUES (1);
+DROP DATABASE atomic_db;
+DROP TABLE t2, t3;
+no tables
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0

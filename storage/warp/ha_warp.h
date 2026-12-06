@@ -191,6 +191,43 @@ static MYSQL_SYSVAR_ULONGLONG(
   0
 );
 
+/* For tests of the atomic DDL: the commit of a DDL statement on a WARP
+   table waits as long as this is set.  1: before WARP is prepared.  2: when
+   WARP is prepared.  3: before the commit of WARP (the binary log has the
+   statement).  4: when the commit is in the DDL log, before the directories
+   that were dropped are removed. */
+static uint my_ddl_pause = 0;
+static MYSQL_SYSVAR_UINT(
+  ddl_pause,
+  my_ddl_pause,
+  PLUGIN_VAR_RQCMDARG,
+  "For tests: the commit of a DDL statement on a WARP table waits before "
+  "WARP is prepared (1), when it is prepared (2), before it is committed "
+  "(3) or when its commit is logged (4), as long as this is set",
+  NULL,
+  NULL,
+  0,
+  0,
+  4,
+  0
+);
+
+/* The DDL statements on WARP tables are atomic (warp_ddl.h): the change of
+   the table, the data dictionary and the binary log are one transaction.
+   It can only be set when the server starts. */
+static bool my_atomic_ddl = true;
+static MYSQL_SYSVAR_BOOL(
+  atomic_ddl,
+  my_atomic_ddl,
+  PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+  "DDL statements on WARP tables are atomic: the table, the data dictionary "
+  "and the binary log are changed in one transaction, which is committed or "
+  "rolled back as a whole, also when the server stops in the middle of it",
+  NULL,
+  NULL,
+  true
+);
+
 /* The server is for WARP alone: when the server starts, warp_cache_size is
    80 percent of the memory of the machine (warp_init_func), unless it is
    set itself.  As innodb_dedicated_server, it can only be set when the
@@ -564,6 +601,8 @@ SYS_VAR* system_variables[] = {
   MYSQL_SYSVAR(partition_max_rows),
   MYSQL_SYSVAR(cache_size),
   MYSQL_SYSVAR(dedicated_server),
+  MYSQL_SYSVAR(atomic_ddl),
+  MYSQL_SYSVAR(ddl_pause),
   MYSQL_SYSVAR(write_cache_size),
   MYSQL_SYSVAR(compression),
   MYSQL_SYSVAR(sync_commit),

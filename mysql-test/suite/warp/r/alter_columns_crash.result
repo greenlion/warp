@@ -1,6 +1,6 @@
 #
 # A server that stops while a WARP table is altered in place: the ALTER
-# has a transaction log, and when the server starts the ALTER that did
+# is in the DDL log, and when the server starts the ALTER that did
 # not end is undone.  The table is as it was, with the rows that were
 # written while the ALTER ran.
 #
@@ -20,12 +20,12 @@ SET GLOBAL warp_alter_pause = 1;
 ALTER TABLE t1 ADD COLUMN a INT NOT NULL DEFAULT 1 FIRST, DROP COLUMN v, ADD COLUMN b VARCHAR(10) DEFAULT 'b', ALGORITHM=INPLACE, LOCK=NONE;
 INSERT INTO t1 VALUES (200001, 1, 'during'), (200002, 2, 'during');
 DELETE FROM t1 WHERE id = 5;
-# the files of the new columns and the transaction log of the ALTER
+# the files of the new columns and the DDL log of the ALTER
 ~alter~~c0 in 4 partitions
 ~alter~~c3 in 4 partitions
 ~alter~~c3.sp in 4 partitions
 ~alter~~n3 in 4 partitions
-transaction logs of ALTER TABLE: 1
+DDL logs: 1
 # the server is killed
 # Kill and restart
 # the ALTER was undone
@@ -49,8 +49,8 @@ id	v	s
 SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
 COUNT(*)
 100
-files of the ALTER TABLE that are left: 0, transaction logs: 0
-Pattern "WARP: the ALTER TABLE of ./test/t1.data that did not end was undone" found
+files of the ALTER TABLE that are left: 0, DDL logs: 0
+Pattern "WARP: the DDL statement of the log warp_ddl.[0-9]+.log that did not end was undone" found
 # and it is done again
 SET GLOBAL warp_partition_max_rows = 64000;
 SET SESSION warp_partition_max_rows = 64000;
@@ -73,7 +73,7 @@ a	id	s	b
 1	6	s6	b
 1	200001	during	b
 1	200002	during	b
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 # restart
 SELECT COUNT(*), SUM(a), MAX(s), MIN(b), MAX(b) FROM t1;
 COUNT(*)	SUM(a)	MAX(s)	MIN(b)	MAX(b)
@@ -93,7 +93,7 @@ ALTER TABLE t1 DROP COLUMN a, ADD COLUMN c DATE NOT NULL DEFAULT '2024-02-29' AF
 ~alter~c3.sp~ in 4 partitions
 ~alter~c3~ in 4 partitions
 ~alter~n3~ in 4 partitions
-transaction logs of ALTER TABLE: 1
+DDL logs: 1
 # Kill and restart
 SHOW CREATE TABLE t1;
 Table	Create Table
@@ -116,7 +116,7 @@ a	id	s	b
 SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
 COUNT(*)
 100
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 # and it is done again
 ALTER TABLE t1 DROP COLUMN a, ADD COLUMN c DATE NOT NULL DEFAULT '2024-02-29' AFTER id, ADD COLUMN d INT, DROP COLUMN b, ALGORITHM=INPLACE, LOCK=NONE;
 SHOW CREATE TABLE t1;
@@ -137,5 +137,5 @@ id	c	s	d
 6	2024-02-29	s6	NULL
 200001	2024-02-29	during	NULL
 200003	2024-02-29	more	NULL
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 DROP TABLE t1;

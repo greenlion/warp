@@ -85,16 +85,21 @@ using namespace SIMDCompressionLib;
 
 int warp_push_to_engine(THD *, AccessPath *, JOIN *);
 static void forget_partitions(const char *table_name);
+/* warp_ddl.h */
+static handlerton *warp_ddl_hton = nullptr;
+static int warp_prepare(handlerton *, THD *thd, bool all);
+static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *);
+static xa_status_code warp_commit_by_xid(handlerton *, XID *xid);
+static xa_status_code warp_rollback_by_xid(handlerton *, XID *xid);
 static std::string warp_autoinc_file(const char *data_dir);
 // Stuff for shares */
 mysql_mutex_t warp_mutex;
 static std::unique_ptr<collation_unordered_multimap<std::string, WARP_SHARE *>>
     warp_open_tables;
 
-/* Called by the server after a statement that changed the data dictionary
-   for a table of the engine (ALTER TABLE ... SECONDARY_LOAD / SECONDARY_UNLOAD
-   call it without asking whether the engine has one).  WARP keeps nothing
-   that has to be finished or undone then. */
+/* Called by the server after a DDL statement on a table of the engine, when
+   its transaction is committed or rolled back.  WARP has finished or undone
+   the statement by then, in warp_commit and warp_rollback (warp_ddl.h). */
 static void warp_post_ddl(THD *) {}
 
 static handler *warp_create_handler(handlerton *hton, TABLE_SHARE *table,
@@ -559,6 +564,7 @@ static int warp_init_func(void *p) {
 #endif
   
   warp_hton = (handlerton *)p;
+  warp_ddl_hton = warp_hton;
   mysql_mutex_init(warp_key_mutex_warp, &warp_mutex, MY_MUTEX_INIT_FAST);
   warp_open_tables.reset(
       new collation_unordered_multimap<std::string, WARP_SHARE *>(
@@ -570,6 +576,16 @@ static int warp_init_func(void *p) {
      SECONDARY_ENGINE = RAPID, SECONDARY_LOAD): the secondary engine reads
      the rows with a scan of the table and follows the binary log. */
   warp_hton->flags = HTON_CAN_RECREATE | HTON_SUPPORTS_SECONDARY_ENGINE;
+  /* warp_atomic_ddl: a DDL statement on a WARP table is one transaction
+     with the change of the data dictionary and the binary log, WARP is
+     prepared and committed with them (warp_ddl.h) */
+  if(my_atomic_ddl) {
+    warp_hton->flags |= HTON_SUPPORTS_ATOMIC_DDL;
+    warp_hton->prepare = warp_prepare;
+    warp_hton->recover = warp_recover;
+    warp_hton->commit_by_xid = warp_commit_by_xid;
+    warp_hton->rollback_by_xid = warp_rollback_by_xid;
+  }
   /* ALTER TABLE ... SECONDARY_LOAD calls it when it has ended */
   warp_hton->post_ddl = warp_post_ddl;
   warp_hton->partition_flags = warp_partition_flags;
@@ -620,29 +636,6 @@ ha_warp::ha_warp(handlerton *hton, TABLE_SHARE *table_arg)
 
 const char **ha_warp::bas_ext() const {  
   return ha_warp_exts;
-}
-
-int ha_warp::rename_table(const char * from, const char * to, const dd::Table* , dd::Table* ) {
-  DBUG_ENTER("ha_example::rename_table ");
-  /* The FastBit cache is keyed by file name.  The files of both names are
-     dropped from it, otherwise a table that is created later with one of the
-     names would read the content of the old files. */
-  const std::string from_dir = std::string(from) + ".data";
-  const std::string to_dir = std::string(to) + ".data";
-  /* no purge or scan of a partition is running while the directory moves */
-  warp_table_write_lock from_lock(from_dir.c_str());
-  ibis::fileManager::instance().flushDir(from_dir.c_str());
-  ibis::fileManager::instance().flushDir(to_dir.c_str());
-  std::string cmd = "mv " + std::string(from) + ".data/ " + std::string(to) + ".data/";
-  
-  __attribute__((unused))int retval = system(cmd.c_str());
-  ibis::fileManager::instance().flushDir(from_dir.c_str());
-  ibis::fileManager::instance().flushDir(to_dir.c_str());
-  forget_partitions(from);
-  forget_partitions(to);
-  warp_forget_table_locks(from_dir);
-  warp_forget_table_locks(to_dir);
-  DBUG_RETURN(0);
 }
 
 bool ha_warp::is_deleted(uint64_t rownum) {
@@ -906,6 +899,7 @@ static void forget_partitions(const char *table_name) {
 
 
 #include "warp_purge.h"
+#include "warp_ddl.h"
 
 static int show_warp_purged_rows(MYSQL_THD, SHOW_VAR *var, char *buff) {
   var->type = SHOW_LONGLONG;
@@ -2007,25 +2001,51 @@ int ha_warp::delete_row(const uchar *buf) {
   DBUG_RETURN(0);
 }
 
+int ha_warp::rename_table(const char * from, const char * to, const dd::Table* , dd::Table* ) {
+  DBUG_ENTER("ha_example::rename_table ");
+  /* The directory gets its new name (warp_ddl.h): the rename is undone if
+     the transaction of the statement is rolled back.  The FastBit cache is
+     keyed by file name, the files of both names are dropped from it,
+     otherwise a table that is created later with one of the names would
+     read the content of the old files. */
+  const std::string from_dir = std::string(from) + ".data";
+  const std::string to_dir = std::string(to) + ".data";
+  if(!warp_ddl_exists(from_dir)) DBUG_RETURN(0);
+  warp_ddl_scope ddl(current_thd, from);
+  /* a directory that no table has: it would be in the way */
+  if(warp_ddl_exists(to_dir) && !warp_ddl_drop(ddl.log, to_dir)) {
+    ddl.ok = false;
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+  }
+  if(!warp_ddl_rename(ddl.log, from_dir, to_dir)) {
+    ddl.ok = false;
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+  }
+  forget_partitions(from);
+  forget_partitions(to);
+  DBUG_RETURN(0);
+}
+
 int ha_warp::delete_table(const char *table_name, const dd::Table *) {
   DBUG_ENTER("ha_warp::delete_table");
 
-  // FIXME: this needs to be safer
-  /* the files of the table are removed from the FastBit cache too, a table
-     that is created with the same name must not read them */
+  /* The directory of the table gets another name, and is removed when the
+     transaction of the statement commits (warp_ddl.h); the table is back
+     if it is rolled back.  The files of the table are removed from the
+     FastBit cache too, a table that is created with the same name must not
+     read them. */
   const std::string data_dir = std::string(table_name) + ".data";
-  /* no purge or scan of a partition is running while the files are removed */
-  std::unique_ptr<warp_table_write_lock> data_lock(new warp_table_write_lock(data_dir.c_str()));
-  ibis::fileManager::instance().flushDir(data_dir.c_str());
-  std::string cmdline =
-      std::string("rm -rf ") + std::string(table_name) + ".data/";
-  int rc = system(cmdline.c_str());
-  ibis::fileManager::instance().flushDir(data_dir.c_str());
+  int rc = 0;
+  if(warp_ddl_exists(data_dir)) {
+    warp_ddl_scope ddl(current_thd, table_name);
+    if(!warp_ddl_drop(ddl.log, data_dir)) {
+      ddl.ok = false;
+      rc = HA_ERR_INTERNAL_ERROR;
+    }
+  }
   forget_partitions(table_name);
-  data_lock.reset();
-  warp_forget_table_locks(data_dir);
   ha_statistic_increment(&System_status_var::ha_delete_count);
-  DBUG_RETURN(rc != 0);
+  DBUG_RETURN(rc);
 
 }
 
@@ -3095,10 +3115,19 @@ int ha_warp::create(const char *name, TABLE *table_arg,
   char errbuf[MYSYS_STRERROR_SIZE];
   DBUG_PRINT("ha_warp::create",
              ("creating table data directory=%s", share->data_dir_name));
-  if(file_exists(share->data_dir_name)) {
-    delete_table(name, NULL);
+  /* The directory of the table is created (warp_ddl.h): it is removed if
+     the transaction of the statement is rolled back.  A directory that is
+     there already is the table that TRUNCATE TABLE creates again (or one
+     that no table has): it is dropped, and back after a rollback. */
+  warp_ddl_scope ddl(ha_thd(), name);
+  if((file_exists(share->data_dir_name) && !warp_ddl_drop(ddl.log, share->data_dir_name)) ||
+     !warp_ddl_create(ddl.log, share->data_dir_name)) {
+    ddl.ok = false;
+    my_error(ER_INTERNAL_ERROR, MYF(0), "WARP: could not write the DDL log");
+    DBUG_RETURN(-1);
   }
   if(mkdir(share->data_dir_name, S_IRWXU | S_IXOTH) == -1) {
+    ddl.ok = false;
     my_error(ER_INTERNAL_ERROR, MYF(0),
              my_strerror(errbuf, sizeof(errbuf), errno));
     DBUG_RETURN(-1);
@@ -3115,6 +3144,7 @@ int ha_warp::create(const char *name, TABLE *table_arg,
     }
     rc = -1;
   }
+  if(rc != 0) ddl.ok = false;
   /* CREATE TABLE ... AUTO_INCREMENT = n, and the next value of a table that
      ALTER TABLE copies */
   if(rc == 0 && create_info != NULL && create_info->auto_increment_value > 1) {
@@ -9375,7 +9405,20 @@ warp_trx* warp_get_trx(handlerton* hton, THD* thd) {
    to the commit log.  Read-only transaction don't need
    to do this work.
 */
+static int warp_commit_rows(handlerton* hton, THD *thd, bool commit_trx);
+
+/* The rows first, then the DDL statement of the transaction (warp_ddl.h):
+   the directories that it dropped are removed. */
 int warp_commit(handlerton* hton, THD *thd, bool commit_trx) {
+  const int rc = warp_commit_rows(hton, thd, commit_trx);
+  warp_ddl_session *ddl = warp_ddl_find(thd);
+  if(ddl != nullptr && warp_ddl_is_end(ddl, commit_trx)) {
+    warp_ddl_end_session(thd, true);
+  }
+  return rc;
+}
+
+static int warp_commit_rows(handlerton* hton, THD *thd, bool commit_trx) {
   auto current_trx = warp_get_trx(hton, thd);
   /* nothing to commit: the transaction has ended already */
   if(current_trx == NULL) return 0;
@@ -9413,7 +9456,20 @@ int warp_commit(handlerton* hton, THD *thd, bool commit_trx) {
     in multi-statement transaction, then only the changes in that 
     statement are rolled back.
 */
+static int warp_rollback_rows(handlerton* hton, THD *thd, bool rollback_trx);
+
+/* The rows first, then the DDL statement (warp_ddl.h) is undone.  A DDL
+   statement that fails is rolled back as a statement and as a transaction:
+   it is undone by the first of the two. */
 int warp_rollback(handlerton* hton, THD *thd, bool rollback_trx) {
+  const int rc = warp_rollback_rows(hton, thd, rollback_trx);
+  if(warp_ddl_find(thd) != nullptr) {
+    warp_ddl_end_session(thd, false);
+  }
+  return rc;
+}
+
+static int warp_rollback_rows(handlerton* hton, THD *thd, bool rollback_trx) {
   warp_trx* current_trx = warp_get_trx(hton, thd);
   if(current_trx == NULL) return 0;
   //if a statement failed, we need to rollback the insertions
@@ -9633,8 +9689,6 @@ static void remove_stale_trx_logs() {
     if(!is_trx_log_name(ent->d_name)) {
       continue;
     }
-    /* the log of an ALTER TABLE that did not end: it is undone or finished */
-    warp_alter_recover_log(ent->d_name);
     if(unlink(ent->d_name) != 0 && errno != ENOENT) {
       sql_print_error("Could not remove transaction log %s", ent->d_name);
     }
@@ -9674,6 +9728,8 @@ warp_global_data::warp_global_data() {
      automatically when the bitmaps are opened (the logs of the bitmaps have
      other names and are used for that). */
   remove_stale_trx_logs();
+  /* the DDL statements that did not end are finished or undone */
+  warp_ddl_recover();
 
   if(!shutdown_ok) {
     if(!repair_tables()) {
