@@ -91,6 +91,11 @@ static int warp_prepare(handlerton *, THD *thd, bool all);
 static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *);
 static xa_status_code warp_commit_by_xid(handlerton *, XID *xid);
 static xa_status_code warp_rollback_by_xid(handlerton *, XID *xid);
+static void warp_replace_native_transaction_in_thd(THD *thd, void *new_trx, void **ptr_trx);
+static int warp_close_connection(handlerton *hton, THD *thd);
+static int warp_set_prepared_in_tc(handlerton *hton, THD *thd);
+static xa_status_code warp_set_prepared_in_tc_by_xid(handlerton *, XID *xid);
+static int warp_recover_prepared_in_tc(handlerton *, Xa_state_list &xa_list);
 static std::string warp_autoinc_file(const char *data_dir);
 // Stuff for shares */
 mysql_mutex_t warp_mutex;
@@ -585,6 +590,12 @@ static int warp_init_func(void *p) {
     warp_hton->recover = warp_recover;
     warp_hton->commit_by_xid = warp_commit_by_xid;
     warp_hton->rollback_by_xid = warp_rollback_by_xid;
+    /* XA START ... XA PREPARE ... XA COMMIT (warp_xa.h) */
+    warp_hton->replace_native_transaction_in_thd = warp_replace_native_transaction_in_thd;
+    warp_hton->close_connection = warp_close_connection;
+    warp_hton->set_prepared_in_tc = warp_set_prepared_in_tc;
+    warp_hton->set_prepared_in_tc_by_xid = warp_set_prepared_in_tc_by_xid;
+    warp_hton->recover_prepared_in_tc = warp_recover_prepared_in_tc;
   }
   /* ALTER TABLE ... SECONDARY_LOAD calls it when it has ended */
   warp_hton->post_ddl = warp_post_ddl;

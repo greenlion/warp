@@ -924,6 +924,11 @@ class warp_trx {
   /* the transaction is prepared (warp_xa.h), and its prepare is on disk */
   bool xa_prepared = false;
   bool xa_durable = false;
+  /* the transaction of XA START ... XA PREPARE, its XID and the flags of
+     its record in the prepare log */
+  bool xa_external = false;
+  uint8_t xa_flags = 0;
+  std::string xa_xid;
 
   //selected transaction isolation level.  Only SERIALIZABLE,
   //REPEATABLE-READ and READ-COMMITTED are actually supported
