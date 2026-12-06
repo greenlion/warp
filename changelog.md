@@ -1,6 +1,6 @@
 # WarpSQL changelog
 
-## Unreleased
+## WARP 2.0 beta 6 (2026-12-06)
 
 Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 11 commits on `trunk`,
 through `cf01372dd1c` (2026-12-05), and a merge of MySQL 26.10.0.1
