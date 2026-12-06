@@ -2,8 +2,8 @@
 
 ## WARP 2.0 beta 7 (2026-12-06)
 
-Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 3 commits on
-`trunk`, through `01847d1ce1e`. Every change is also on the `9.7` branch.
+Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 4 commits on
+`trunk`, through `3525387d13d`. Every change is also on the `9.7` branch.
 
 ### Highlights
 
@@ -16,6 +16,8 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 3 commits on
   rows.
 - **XA transactions**: `XA PREPARE`, `XA COMMIT` and `XA ROLLBACK` work with
   tables of WARP, from any session and after a restart of the server.
+- **Savepoints**: `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` work in a
+  transaction with tables of WARP.
 - **`CREATE TABLE ... SELECT` into a WARP table works with GTIDs.**
 
 ### Upgrade notes
@@ -95,6 +97,15 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 3 commits on
   - A DDL statement on a table of a prepared transaction that was found when
     the server started is not blocked.
   - Not tested: the XA transactions that a replica applies.
+- **Savepoints** (`3525387d13d`). `SAVEPOINT`, `ROLLBACK TO SAVEPOINT` and
+  `RELEASE SAVEPOINT` in a transaction with tables of WARP; `SAVEPOINT`
+  failed before ("SAVEPOINT is not implemented"). The rows that the
+  transaction inserted, updated and deleted after the savepoint are as they
+  were at the savepoint, the transaction goes on and can go back to the
+  savepoint again. With InnoDB tables in the transaction both engines go back
+  to the savepoint.
+  - The row locks that were taken after the savepoint stay until the
+    transaction ends, as they do in InnoDB.
 
 ### Tests
 
@@ -109,7 +120,10 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 3 commits on
 - `warp.xa_transactions`: XA transactions that are committed and rolled back
   by the session that prepared them and by another one, after the session is
   gone, after a restart and after the server was killed.
-- The suites: 119 tests of WARP and 16 of RAPID pass on `trunk` and `9.7`.
+- `warp.savepoints`: inserts, updates and deletes after a savepoint, several
+  savepoints, a savepoint before the first change of WARP, unique keys, the
+  binary log, a restart.
+- The suites: 120 tests of WARP and 16 of RAPID pass on `trunk` and `9.7`.
 
 ### New variables and status counters
 
