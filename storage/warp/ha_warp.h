@@ -195,7 +195,9 @@ static MYSQL_SYSVAR_ULONGLONG(
    table waits as long as this is set.  1: before WARP is prepared.  2: when
    WARP is prepared.  3: before the commit of WARP (the binary log has the
    statement).  4: when the commit is in the DDL log, before the directories
-   that were dropped are removed. */
+   that were dropped are removed.  And the commit of a transaction that
+   changed rows: 5: when its rows are prepared.  6: before the commit of
+   its rows (the binary log has the transaction). */
 static uint my_ddl_pause = 0;
 static MYSQL_SYSVAR_UINT(
   ddl_pause,
@@ -203,12 +205,14 @@ static MYSQL_SYSVAR_UINT(
   PLUGIN_VAR_RQCMDARG,
   "For tests: the commit of a DDL statement on a WARP table waits before "
   "WARP is prepared (1), when it is prepared (2), before it is committed "
-  "(3) or when its commit is logged (4), as long as this is set",
+  "(3) or when its commit is logged (4), and the commit of a transaction "
+  "waits when its rows are prepared (5) or before they are committed (6), "
+  "as long as this is set",
   NULL,
   NULL,
   0,
   0,
-  4,
+  6,
   0
 );
 
@@ -916,6 +920,10 @@ class warp_trx {
      transaction that deletes commits durably, see warp_trx::commit */
   bool wrote_relaxed = false;
   bool has_deletes = false;
+
+  /* the transaction is prepared (warp_xa.h), and its prepare is on disk */
+  bool xa_prepared = false;
+  bool xa_durable = false;
 
   //selected transaction isolation level.  Only SERIALIZABLE,
   //REPEATABLE-READ and READ-COMMITTED are actually supported

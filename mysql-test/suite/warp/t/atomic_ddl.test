@@ -50,7 +50,7 @@ CREATE TABLE t3 ENGINE=WARP
 --let $binlog_start = query_get_value(SHOW BINARY LOG STATUS, Position, 1)
 CREATE TABLE t3 ENGINE=WARP SELECT id, v * 2 AS twice FROM t1 WHERE id < 3;
 --replace_regex /xid=[0-9]+/xid=#/ /GTID_NEXT= '.*'/GTID_NEXT= #/ /table_id: [0-9]+/table_id: #/
---replace_column 2 # 5 #
+--replace_column 1 # 2 # 5 #
 --disable_query_log
 --eval SHOW BINLOG EVENTS IN '$binlog_file' FROM $binlog_start
 --enable_query_log
@@ -118,7 +118,7 @@ DROP TEMPORARY TABLE tmp1;
 --let $binlog_start = query_get_value(SHOW BINARY LOG STATUS, Position, 1)
 DROP TABLE t1, i1, t4;
 --replace_regex /xid=[0-9]+/xid=#/ /GTID_NEXT= '.*'/GTID_NEXT= #/
---replace_column 2 # 5 #
+--replace_column 1 # 2 # 5 #
 --disable_query_log
 --eval SHOW BINLOG EVENTS IN '$binlog_file' FROM $binlog_start
 --enable_query_log

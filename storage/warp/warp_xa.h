@@ -1,0 +1,427 @@
+/* Copyright (c) 2026 Justin Swanhart
+
+  This program is free software; you can redistribute it and/or modify
+  it under the terms of the GNU General Public License, version 2.0,
+  as published by the Free Software Foundation.
+
+  This program is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License, version 2.0, for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with this program; if not, write to the Free Software
+  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
+
+/*
+  Two-phase commit of the rows of WARP.
+
+  A transaction that changed rows of WARP and is committed together with
+  something else (the binary log, a table of InnoDB, the data dictionary: a
+  CREATE TABLE ... SELECT) is prepared before it is committed.  When the
+  server stops between the two, the transaction coordinator of the server
+  (the binary log, or tc.log) says what becomes of it when the server starts:
+  it is committed if the coordinator has it, and rolled back if not.  The
+  rows of WARP, the binary log and the other engine always agree.
+
+  What a transaction of WARP is on disk:
+    - the rows it inserted are in the column files, with its transaction
+      id.  They are visible when the bit of the transaction is set in the
+      commit bitmap.
+    - the rows it deleted are in its transaction log (<id>.txlog), they are
+      set in the delete bitmap when it commits.
+  So a prepared transaction is: its rows on disk, its transaction log on
+  disk if it deleted rows, and a record in the prepare log (warp_xa.log)
+  with its transaction id and the XID that the server knows it by.  It is
+  committed by setting the bits, and rolled back by doing nothing: its rows
+  are never visible and the purge removes them.
+
+  The prepare log starts with the boot id of the system.  Its records:
+    P  transaction id, flags, XID    the transaction is prepared
+    D  transaction id                it is committed or rolled back
+  P is on disk when the prepare returns (the transactions that are prepared
+  at the same time share the sync).  D is not synced: a transaction whose D
+  is lost is found committed in the commit bitmap, or is rolled back by the
+  server.  The log is emptied when no transaction is prepared.
+
+  warp_sync_commit = OFF: the rows of INSERT, UPDATE and LOAD DATA are
+  written without waiting for the disk, and the commit of a transaction that
+  only inserted is not durable at once.  Its prepare is not synced either:
+  it is good after a crash of the server (the system has the writes), and is
+  not used after a crash of the system (another boot id), where such a
+  transaction is lost, as it is without two phases.
+
+  When the server starts (warp_xa_read, warp_xa_recover): the transactions
+  with P and without D, and without their bit in the commit bitmap, are in
+  doubt.  They are open transactions (their rows are not purged) until the
+  server commits them or rolls them back (handlerton::recover,
+  commit_by_xid, rollback_by_xid, together with the DDL statements of
+  warp_ddl.h that are in doubt: a CREATE TABLE ... SELECT is both).
+*/
+
+#ifndef WARP_XA_H
+#define WARP_XA_H
+
+static const char warp_xa_log_name[] = "warp_xa.log";
+static const char WARP_XA_PREPARE = 'P';
+static const char WARP_XA_DONE = 'D';
+static const uint8_t WARP_XA_HAS_DELETES = 1;
+static const uint8_t WARP_XA_DURABLE = 2;
+static const size_t warp_xa_header_size = 36;
+static const size_t warp_xa_record_size = 1 + sizeof(uint64_t) + 1 + sizeof(XID) + sizeof(uint32_t);
+
+struct warp_xa_record {
+  uint64_t trx_id = 0;
+  uint8_t flags = 0;
+  std::string xid;
+};
+
+/* the log: appended to under warp_xa_mtx */
+static std::mutex warp_xa_mtx;
+static int warp_xa_fd = -1;
+/* the transactions that are prepared and not ended */
+static uint64_t warp_xa_outstanding = 0;
+/* bytes appended since the server started, and how many of them are on
+   disk: the prepares that wait for the disk share the syncs */
+static uint64_t warp_xa_written = 0;
+static uint64_t warp_xa_file_size = 0;
+static std::mutex warp_xa_sync_mtx;
+static std::condition_variable warp_xa_sync_cv;
+static uint64_t warp_xa_synced = 0;
+static bool warp_xa_syncing = false;
+
+/* the transactions that the log has when the server starts */
+static std::map<uint64_t, warp_xa_record> warp_xa_candidates;
+static bool warp_xa_same_boot = false;
+/* the ones that are in doubt, protected by warp_xa_mtx */
+static std::vector<warp_xa_record> warp_xa_in_doubt;
+
+static std::string warp_xa_boot_id() {
+  char id[64] = {0};
+  FILE *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+  if(f != NULL) {
+    if(fgets(id, sizeof(id), f) == NULL) id[0] = 0;
+    fclose(f);
+  }
+  std::string boot_id(id);
+  while(!boot_id.empty() && (boot_id.back() == '\n' || boot_id.back() == ' ')) {
+    boot_id.pop_back();
+  }
+  boot_id.resize(warp_xa_header_size, ' ');
+  return boot_id;
+}
+
+static std::string warp_xa_make_record(char type, uint64_t trx_id, uint8_t flags,
+                                       const std::string &xid) {
+  std::string record(1, type);
+  record.append((const char *)&trx_id, sizeof(trx_id));
+  record.append((const char *)&flags, 1);
+  std::string padded = xid;
+  padded.resize(sizeof(XID), '\0');
+  record.append(padded);
+  const uint32_t checksum = warp_ddl_checksum(type, record.substr(1));
+  record.append((const char *)&checksum, sizeof(checksum));
+  return record;
+}
+
+/* waits until the log is on disk up to this many bytes */
+static void warp_xa_sync_to(uint64_t end) {
+  std::unique_lock<std::mutex> lock(warp_xa_sync_mtx);
+  while(warp_xa_synced < end) {
+    if(!warp_xa_syncing) {
+      warp_xa_syncing = true;
+      lock.unlock();
+      uint64_t target;
+      {
+        std::lock_guard<std::mutex> guard(warp_xa_mtx);
+        target = warp_xa_written;
+      }
+      if(warp_xa_fd >= 0 && fdatasync(warp_xa_fd) != 0) {
+        sql_print_error("WARP: could not sync %s", warp_xa_log_name);
+      }
+      lock.lock();
+      if(target > warp_xa_synced) warp_xa_synced = target;
+      warp_xa_syncing = false;
+      warp_xa_sync_cv.notify_all();
+    } else {
+      warp_xa_sync_cv.wait(lock);
+    }
+  }
+}
+
+/* appends a record, returns the number of bytes that the log has then (0
+   if it could not be written) */
+static uint64_t warp_xa_append(char type, uint64_t trx_id, uint8_t flags,
+                               const std::string &xid) {
+  const std::string record = warp_xa_make_record(type, trx_id, flags, xid);
+  std::lock_guard<std::mutex> guard(warp_xa_mtx);
+  if(warp_xa_fd < 0) return 0;
+  if(type == WARP_XA_DONE) {
+    if(warp_xa_outstanding > 0) --warp_xa_outstanding;
+    /* nothing is prepared: the log is emptied, the records are not needed */
+    if(warp_xa_outstanding == 0 && warp_xa_in_doubt.empty()) {
+      if(warp_xa_file_size > warp_xa_header_size + (1U << 20)) {
+        if(ftruncate(warp_xa_fd, warp_xa_header_size) == 0) {
+          warp_xa_file_size = warp_xa_header_size;
+        }
+      }
+      if(warp_xa_file_size == warp_xa_header_size) return warp_xa_written;
+    }
+  } else {
+    ++warp_xa_outstanding;
+  }
+  if(::write(warp_xa_fd, record.data(), record.size()) != (ssize_t)record.size()) {
+    sql_print_error("WARP: could not write %s", warp_xa_log_name);
+    return 0;
+  }
+  warp_xa_file_size += record.size();
+  warp_xa_written += record.size();
+  return warp_xa_written;
+}
+
+/* The rows of the transaction are prepared.  with_ddl: the transaction has
+   a DDL statement of WARP, which is prepared durably. */
+static int warp_xa_prepare(warp_trx *trx, THD *thd, bool with_ddl) {
+  const bool relaxed = trx->wrote_relaxed && !trx->has_deletes && !with_ddl;
+  if(!relaxed) {
+    /* the rows that were written without waiting for the disk */
+    if(trx->wrote_relaxed && warp_state->has_pending()) {
+      warp_state->sync_round();
+    }
+    /* the rows that the transaction deleted */
+    if(trx->has_deletes && trx->log != NULL) {
+      if(fflush(trx->log) != 0 || fsync(fileno(trx->log)) != 0) {
+        sql_print_error("WARP: could not sync the transaction log %s",
+                        trx->log_filename.c_str());
+        return HA_ERR_INTERNAL_ERROR;
+      }
+      warp_ddl_sync_dir(".");
+    }
+  }
+  const XID *xid = thd->get_transaction()->xid_state()->get_xid();
+  const uint8_t flags = (trx->has_deletes ? WARP_XA_HAS_DELETES : 0) |
+                        (relaxed ? 0 : WARP_XA_DURABLE);
+  const uint64_t end = warp_xa_append(WARP_XA_PREPARE, trx->trx_id, flags,
+                                      std::string((const char *)xid, sizeof(XID)));
+  if(end == 0) return HA_ERR_INTERNAL_ERROR;
+  if(!relaxed) warp_xa_sync_to(end);
+  trx->xa_prepared = true;
+  trx->xa_durable = !relaxed;
+  return 0;
+}
+
+/* the prepared transaction is committed or rolled back */
+static void warp_xa_done(uint64_t trx_id) {
+  warp_xa_append(WARP_XA_DONE, trx_id, 0, std::string());
+}
+
+/* ---- the hooks of the handlerton ---- */
+
+static int warp_prepare(handlerton *hton, THD *thd, bool all) {
+  const int rc = warp_ddl_prepare(thd, all);
+  if(rc != 0) return rc;
+  warp_trx *trx = warp_get_trx(hton, thd);
+  if(trx == NULL || !trx->dirty || trx->xa_prepared) return 0;
+  if(!all && !trx->autocommit) return 0;
+  const warp_ddl_session *ddl = warp_ddl_find(thd);
+  const int prepared = warp_xa_prepare(trx, thd, ddl != nullptr && !ddl->log.ops.empty());
+  if(prepared == 0) warp_ddl_pause(thd, 5);
+  return prepared;
+}
+
+/* ---- recovery ---- */
+
+/* Called when the server starts, before the transaction logs are removed:
+   reads the prepare log.  The transactions with P and without D may be in
+   doubt, their transaction logs are kept. */
+static void warp_xa_read() {
+  warp_xa_candidates.clear();
+  FILE *file = fopen(warp_xa_log_name, "rb");
+  if(file == NULL) return;
+  char header[warp_xa_header_size];
+  if(fread(header, sizeof(header), 1, file) != 1) {
+    fclose(file);
+    return;
+  }
+  warp_xa_same_boot = warp_xa_boot_id().compare(0, warp_xa_header_size, header,
+                                                warp_xa_header_size) == 0;
+  std::string record(warp_xa_record_size, '\0');
+  while(fread(&record[0], warp_xa_record_size, 1, file) == 1) {
+    const char type = record[0];
+    uint32_t checksum = 0;
+    memcpy(&checksum, record.data() + warp_xa_record_size - sizeof(checksum), sizeof(checksum));
+    if(checksum != warp_ddl_checksum(type, record.substr(1, warp_xa_record_size - 1 -
+                                                              sizeof(checksum)))) {
+      /* a record that was not written whole: the end of the log */
+      break;
+    }
+    warp_xa_record rec;
+    memcpy(&rec.trx_id, record.data() + 1, sizeof(rec.trx_id));
+    rec.flags = (uint8_t)record[1 + sizeof(rec.trx_id)];
+    rec.xid.assign(record.data() + 2 + sizeof(rec.trx_id), sizeof(XID));
+    if(type == WARP_XA_PREPARE) {
+      warp_xa_candidates[rec.trx_id] = rec;
+    } else if(type == WARP_XA_DONE) {
+      warp_xa_candidates.erase(rec.trx_id);
+    }
+  }
+  fclose(file);
+}
+
+/* is this the transaction log of a transaction that may be in doubt? */
+static bool warp_xa_keeps_log(const char *log_name) {
+  const uint64_t trx_id = strtoull(log_name, NULL, 10);
+  return warp_xa_candidates.count(trx_id) != 0;
+}
+
+static std::string warp_xa_trx_log(uint64_t trx_id) {
+  return std::to_string(trx_id) + ".txlog";
+}
+
+/* Called when the server starts, when the bitmaps are open: the
+   transactions that are in doubt, and a new prepare log that has them. */
+static void warp_xa_recover(warp_global_data *state) {
+  std::lock_guard<std::mutex> guard(warp_xa_mtx);
+  warp_xa_in_doubt.clear();
+  for(const auto &candidate : warp_xa_candidates) {
+    const warp_xa_record &rec = candidate.second;
+    const bool committed = state->commit_bitmap->is_set(rec.trx_id);
+    /* a prepare that was not synced is not used after a crash of the system */
+    const bool usable = (rec.flags & WARP_XA_DURABLE) != 0 || warp_xa_same_boot;
+    if(committed || !usable) {
+      unlink(warp_xa_trx_log(rec.trx_id).c_str());
+      continue;
+    }
+    warp_xa_in_doubt.push_back(rec);
+    /* its rows are the rows of an open transaction: not visible, and not
+       removed by the purge */
+    state->register_open_trx(rec.trx_id);
+    sql_print_information("WARP: the transaction %llu is prepared, the server decides "
+                          "whether it is committed", (unsigned long long)rec.trx_id);
+  }
+  warp_xa_candidates.clear();
+
+  const std::string tmp_name = std::string(warp_xa_log_name) + ".new";
+  const int fd = ::open(tmp_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
+  std::string content = warp_xa_boot_id();
+  for(const warp_xa_record &rec : warp_xa_in_doubt) {
+    /* they were good when they were read: they are as good as synced now */
+    content += warp_xa_make_record(WARP_XA_PREPARE, rec.trx_id, rec.flags | WARP_XA_DURABLE,
+                                   rec.xid);
+  }
+  if(fd < 0 || ::write(fd, content.data(), content.size()) != (ssize_t)content.size() ||
+     fsync(fd) != 0 || rename(tmp_name.c_str(), warp_xa_log_name) != 0) {
+    sql_print_error("WARP: could not write %s", warp_xa_log_name);
+  }
+  if(fd >= 0) ::close(fd);
+  warp_ddl_sync_dir(".");
+  warp_xa_fd = ::open(warp_xa_log_name, O_WRONLY | O_APPEND | O_CLOEXEC);
+  if(warp_xa_fd < 0) {
+    sql_print_error("WARP: could not open %s", warp_xa_log_name);
+  }
+  warp_xa_file_size = content.size();
+  warp_xa_outstanding = 0;
+}
+
+/* The transaction that is in doubt is committed: the rows it deleted are
+   set in the delete bitmap, and its bit in the commit bitmap.  Or it is
+   rolled back: its rows stay invisible.  Returns 0 if the XID is not the
+   XID of a transaction that is in doubt, 1 when it is done, -1 if it
+   failed. */
+static int warp_xa_end_by_xid(XID *xid, bool commit) {
+  warp_xa_record rec;
+  {
+    std::lock_guard<std::mutex> guard(warp_xa_mtx);
+    auto it = warp_xa_in_doubt.begin();
+    for(; it != warp_xa_in_doubt.end(); ++it) {
+      if(memcmp(it->xid.data(), xid, sizeof(XID)) == 0) break;
+    }
+    if(it == warp_xa_in_doubt.end()) return 0;
+    rec = *it;
+    warp_xa_in_doubt.erase(it);
+    /* its D is counted against it */
+    ++warp_xa_outstanding;
+  }
+  const std::string log_name = warp_xa_trx_log(rec.trx_id);
+  bool ok = true;
+  commit_mtx.lock();
+  if(commit) {
+    if((rec.flags & WARP_XA_HAS_DELETES) != 0) {
+      FILE *log = fopen(log_name.c_str(), "rb");
+      if(log == NULL) {
+        sql_print_error("WARP: the transaction log %s of a prepared transaction is "
+                        "missing", log_name.c_str());
+        ok = false;
+      } else {
+        char marker;
+        uint64_t rowid = 0;
+        while(fread(&marker, sizeof(marker), 1, log) == 1) {
+          if(marker != insert_marker && marker != delete_marker) continue;
+          if(fread(&rowid, sizeof(rowid), 1, log) != 1) break;
+          if(marker == delete_marker) warp_state->delete_bitmap->set_bit(rowid);
+        }
+        fclose(log);
+        if(warp_state->delete_bitmap->commit() != 0) ok = false;
+      }
+    }
+    if(ok && (warp_state->commit_bitmap->set_bit_direct(rec.trx_id, false) != 0 ||
+              warp_state->commit_bitmap->sync_direct() != 0)) {
+      ok = false;
+    }
+  }
+  warp_state->open_trx.erase(rec.trx_id);
+  commit_mtx.unlock();
+  if(ok) {
+    unlink(log_name.c_str());
+    warp_xa_done(rec.trx_id);
+  }
+  sql_print_information("WARP: the transaction %llu that was prepared %s %s",
+                        (unsigned long long)rec.trx_id, ok ? "was" : "could not be",
+                        commit ? "committed" : "rolled back");
+  return ok ? 1 : -1;
+}
+
+/* the XIDs of the transactions and of the DDL statements that are in doubt:
+   a transaction that has both is one XID */
+static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *) {
+  std::vector<std::string> xids;
+  {
+    std::lock_guard<std::mutex> guard(warp_ddl_mtx);
+    for(const auto &log : warp_ddl_in_doubt) {
+      if(log->xid.size() == sizeof(XID)) xids.push_back(log->xid);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> guard(warp_xa_mtx);
+    for(const warp_xa_record &rec : warp_xa_in_doubt) {
+      if(std::find(xids.begin(), xids.end(), rec.xid) == xids.end()) xids.push_back(rec.xid);
+    }
+  }
+  /* The server commits or rolls back what it is given, and asks again when
+     the list was full: the ones that are left are given then. */
+  uint count = 0;
+  for(; count < xids.size() && count < len; ++count) {
+    memcpy(static_cast<void *>(&list[count].id), xids[count].data(), sizeof(XID));
+    list[count].mod_tables = nullptr;
+  }
+  return (int)count;
+}
+
+/* the rows first: the DDL statement removes directories */
+static xa_status_code warp_end_by_xid(XID *xid, bool commit) {
+  const int rows = warp_xa_end_by_xid(xid, commit);
+  const xa_status_code ddl = warp_ddl_end_by_xid(xid, commit);
+  if(rows < 0 || ddl == XAER_RMERR) return XAER_RMERR;
+  if(rows == 0 && ddl == XAER_NOTA) return XAER_NOTA;
+  return XA_OK;
+}
+
+static xa_status_code warp_commit_by_xid(handlerton *, XID *xid) {
+  return warp_end_by_xid(xid, true);
+}
+
+static xa_status_code warp_rollback_by_xid(handlerton *, XID *xid) {
+  return warp_end_by_xid(xid, false);
+}
+
+#endif /* WARP_XA_H */

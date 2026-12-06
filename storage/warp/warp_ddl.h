@@ -562,7 +562,6 @@ static void warp_ddl_end_session(THD *thd, bool commit) {
     session = it->second;
     warp_ddl_sessions.erase(it);
   }
-  if(commit && !session->log.ops.empty()) warp_ddl_pause(thd, 3);
   warp_ddl_finish(&session->log, commit);
   delete session;
 }
@@ -601,7 +600,7 @@ struct warp_ddl_scope {
 /* The transaction is prepared: its XID is in the log, and on disk.  From
    here on the DDL statement is undone or finished as the transaction
    coordinator of the server says. */
-static int warp_prepare(handlerton *, THD *thd, bool all) {
+static int warp_ddl_prepare(THD *thd, bool all) {
   warp_ddl_session *session = warp_ddl_find(thd);
   if(session == nullptr || !warp_ddl_is_end(session, all)) return 0;
   if(session->log.ops.empty() || session->log.prepared) return 0;
@@ -618,7 +617,6 @@ static int warp_prepare(handlerton *, THD *thd, bool all) {
 /* the transactions that were prepared and have no commit: the server says
    what becomes of them */
 static std::vector<std::unique_ptr<warp_ddl_log>> warp_ddl_in_doubt;
-static size_t warp_ddl_recover_pos = 0;
 
 static void warp_ddl_mark_altering(const warp_ddl_log &log, bool altering) {
   std::lock_guard<std::mutex> guard(warp_rewrite_mtx);
@@ -632,21 +630,6 @@ static void warp_ddl_mark_altering(const warp_ddl_log &log, bool altering) {
   }
 }
 
-static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *) {
-  std::lock_guard<std::mutex> guard(warp_ddl_mtx);
-  uint count = 0;
-  while(warp_ddl_recover_pos < warp_ddl_in_doubt.size() && count < len) {
-    const warp_ddl_log &log = *warp_ddl_in_doubt[warp_ddl_recover_pos++];
-    if(log.xid.size() != sizeof(XID)) continue;
-    memcpy(static_cast<void *>(&list[count].id), log.xid.data(), sizeof(XID));
-    list[count].mod_tables = nullptr;
-    ++count;
-  }
-  /* the server asks again when the list was full */
-  if(count < len) warp_ddl_recover_pos = 0;
-  return (int)count;
-}
-
 static xa_status_code warp_ddl_end_by_xid(XID *xid, bool commit) {
   std::unique_ptr<warp_ddl_log> log;
   {
@@ -656,7 +639,6 @@ static xa_status_code warp_ddl_end_by_xid(XID *xid, bool commit) {
          memcmp((*it)->xid.data(), xid, sizeof(XID)) == 0) {
         log = std::move(*it);
         warp_ddl_in_doubt.erase(it);
-        warp_ddl_recover_pos = 0;
         break;
       }
     }
@@ -668,14 +650,6 @@ static xa_status_code warp_ddl_end_by_xid(XID *xid, bool commit) {
                         name.c_str(), ok ? "was" : "could not be",
                         commit ? "committed" : "rolled back");
   return ok ? XA_OK : XAER_RMERR;
-}
-
-static xa_status_code warp_commit_by_xid(handlerton *, XID *xid) {
-  return warp_ddl_end_by_xid(xid, true);
-}
-
-static xa_status_code warp_rollback_by_xid(handlerton *, XID *xid) {
-  return warp_ddl_end_by_xid(xid, false);
 }
 
 /* ---- recovery ---- */
