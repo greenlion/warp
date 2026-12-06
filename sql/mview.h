@@ -204,6 +204,27 @@ struct Mview_def {
   /// that was made before this was recorded.
   bool time_zone_dependent{false};
 
+  /// The view is the table of a common table expression or of a derived
+  /// table of the view `owner` (in the same schema): it is made, refreshed
+  /// and dropped with its owner, and only by it.  Empty for a view of a
+  /// user.
+  std::string owner;
+  /// The hidden views of the common table expressions and the derived
+  /// tables of the definition (in the same schema), in the order in which
+  /// they are filled: a later one may read an earlier one.  The definition
+  /// reads them as tables (Mview_def::tables).
+  std::vector<std::string> hidden_views;
+  /// A view with hidden views: the SELECT of the statement that made it,
+  /// as it was written, and the default schema of the session then.  A
+  /// statement that is this query is answered by the view (the query
+  /// rewrite does not match a query with common table expressions and
+  /// derived tables to a view table by table).
+  std::string query_text;
+  std::string query_db;
+  /// The view was made and is not filled yet: a view with hidden views and
+  /// its hidden views are made first and then filled by one REFRESH.  The
+  /// view is not maintained and not used for queries until then.
+  bool unfilled{false};
   /// Table instances in FROM-clause order.
   std::vector<Mview_table> tables;
   /// Index into tables of the root instance (join views).

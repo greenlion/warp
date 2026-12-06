@@ -1733,6 +1733,128 @@ bool rewrite_parts(THD *thd, const Registry &registry, const Options &options,
 
 }  // namespace
 
+std::string normalize_query_text(const char *text, size_t length) {
+  std::string out;
+  out.reserve(length);
+  char quote_char = 0;
+  bool space = false;
+  for (size_t i = 0; i < length; i++) {
+    const char c = text[i];
+    if (quote_char != 0) {
+      out.push_back(c);
+      if (c == '\\' && quote_char != '`' && i + 1 < length) {
+        out.push_back(text[++i]);
+      } else if (c == quote_char) {
+        quote_char = 0;
+      }
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      space = true;
+      continue;
+    }
+    if (space && !out.empty()) out.push_back(' ');
+    space = false;
+    if (c == '\'' || c == '"' || c == '`') quote_char = c;
+    out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+  }
+  while (!out.empty() && (out.back() == ';' || out.back() == ' ')) out.pop_back();
+  return out;
+}
+
+namespace {
+
+/**
+  A statement that is the query of a view with common table expressions or
+  derived tables (Text_view), as it was written when the view was made, in
+  a session with the same default schema: it reads the view.  The columns
+  have the names that they have in the statement (the view may have other
+  names: a name that the select list has twice).
+*/
+bool rewrite_whole(THD *thd, const Registry &registry, const Options &options,
+                   std::string *sql, std::vector<std::string> *notes) {
+  if (registry.text_views.empty()) return false;
+  LEX *lex = thd->lex;
+  Query_block *qb = lex->query_block;
+  if (!lex->unit->is_simple() || qb == nullptr ||
+      qb->next_query_block() != nullptr)
+    return false;
+  const std::string statement =
+      normalize_query_text(thd->query().str, thd->query().length);
+  const std::string current_db =
+      thd->db().str != nullptr ? std::string(thd->db().str, thd->db().length)
+                               : std::string();
+  for (const Text_view &view : registry.text_views) {
+    const bool whole = statement == view.text;
+    const bool explained =
+        !whole && lex->is_explain() &&
+        statement.size() > view.text.size() + 1 &&
+        statement.compare(statement.size() - view.text.size(),
+                          view.text.size(), view.text) == 0 &&
+        statement[statement.size() - view.text.size() - 1] == ' ';
+    if (!whole && !explained) continue;
+    const std::string name = quote(view.db) + "." + quote(view.name);
+    auto note = [&](const std::string &why) {
+      if (options.trace) notes->push_back(name + ": " + why);
+    };
+    if (current_db != view.query_db) {
+      note("the statement is its query, in another default schema");
+      continue;
+    }
+    if (view.refresh_mode == Mview_refresh_mode::SYNCHRONOUS) {
+      if (!mview_is_maintained(view.db, view.name, view.epoch)) {
+        note("not maintained now (the WARP_MVIEW daemon does not keep it "
+             "current)");
+        continue;
+      }
+      if (!options.sync_current) {
+        note("the WARP_MVIEW daemon has not applied the last transaction of "
+             "this session yet");
+        continue;
+      }
+    } else if (!options.use_manual) {
+      note("REFRESH MANUAL (see mview_rewrite_use_manual_views)");
+      continue;
+    }
+    if (view.time_zone_dependent && !options.session_utc) {
+      note("it has TIMESTAMP values, which are computed in UTC, and the time "
+           "zone of the session is not UTC");
+      continue;
+    }
+    /* the names of the columns of the statement */
+    std::string list;
+    size_t position = 0;
+    bool usable = true;
+    for (Item *item : qb->visible_fields()) {
+      if (dynamic_cast<Item_asterisk *>(item) != nullptr ||
+          !item->item_name.is_set() || position >= view.columns.size()) {
+        usable = false;
+        break;
+      }
+      list += (position ? ", " : "") + quote(view.columns[position]) + " AS " +
+              quote(std::string(item->item_name.ptr(),
+                                item->item_name.length()));
+      position++;
+    }
+    if (!usable || position != view.columns.size()) {
+      note("the statement is its query, but its select list cannot be named "
+           "(SELECT *)");
+      continue;
+    }
+    if (!can_select(thd, view.db, view.name)) {
+      note("no SELECT privilege on the view");
+      continue;
+    }
+    *sql = (explained ? explain_prefix(lex) : std::string()) + "SELECT " +
+           list + " FROM " + name;
+    note("the statement is the query of the view");
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 bool rewrite_statement(THD *thd, const Registry &registry,
                        const Options &options, std::string *sql,
                        std::vector<std::string> *notes, Counters *counters) {
@@ -1741,6 +1863,7 @@ bool rewrite_statement(THD *thd, const Registry &registry,
     if (options.trace) notes->push_back("the query is not used: " + why);
     return false;
   }
+  if (rewrite_whole(thd, registry, options, sql, notes)) return true;
   if (thd->lex->unit->m_with_clause == nullptr) {
     if (!check_single_block(thd, &why)) {
       if (options.trace) notes->push_back("the query is not used: " + why);

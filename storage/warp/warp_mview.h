@@ -114,6 +114,10 @@ struct Row_change {
   /// Set by the reader: which transaction of the batch the row belongs to
   /// (the transaction's end position in the binary log is kept there).
   unsigned trx{0};
+  /// The row is not from the binary log: it is a row of the table of a
+  /// hidden view that the daemon changed itself (see "Hidden views" in
+  /// warp_mview_daemon.cc).
+  bool synthetic{false};
   std::vector<Cell> before;
   std::vector<Cell> after;
 };

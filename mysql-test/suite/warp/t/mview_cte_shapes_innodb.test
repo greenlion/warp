@@ -1,0 +1,9 @@
+--echo #
+--echo # SYNCHRONOUS materialized views with common table expressions and
+--echo # derived tables of many shapes: views in InnoDB over tables in InnoDB
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--let $view_engine = InnoDB
+--let $base_engine = InnoDB
+--source suite/warp/include/mview_cte_shapes.inc

@@ -396,9 +396,34 @@ class Filter_tree {
 /* ------------------------------------------------------------------ */
 
 /** The analysed views of one version of the registry of the server. */
+/**
+  A view with common table expressions or derived tables (hidden views):
+  it is not matched table by table.  A statement that is the query of the
+  view, as it was written, is answered by the view.
+*/
+struct Text_view {
+  std::string db;
+  std::string name;
+  uint64_t epoch{0};
+  Mview_refresh_mode refresh_mode{Mview_refresh_mode::MANUAL};
+  bool time_zone_dependent{false};
+  /// The default schema of the session that made the view, and the query
+  /// (normalize_query_text()).
+  std::string query_db;
+  std::string text;
+  /// The columns of the view, in the order of the select list.
+  std::vector<std::string> columns;
+};
+
+/** The text of a query without what does not matter when it is compared:
+    white space is one space, letters outside of quotes are lower case, no
+    semicolon at the end. */
+std::string normalize_query_text(const char *text, size_t length);
+
 struct Registry {
   uint64_t version{0};
   std::vector<View> views;
+  std::vector<Text_view> text_views;
   Filter_tree tree;
   std::map<std::string, int> strings;  ///< interned keys
   /// The collation the definitions were parsed with: string literals of

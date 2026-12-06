@@ -33,6 +33,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <map>
+#include <set>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -71,6 +73,7 @@
 #include "sql/dd/types/column.h"
 #include "sql/statement/protocol_local.h"
 #include "sql/nested_join.h"
+#include "sql/parse_tree_nodes.h"
 #include "sql/query_options.h"
 #include "sql/sql_base.h"
 #include "sql/sql_class.h"
@@ -108,6 +111,58 @@ bool is_warp(const std::string &engine) {
 bool has_internal_prefix(const char *name) {
   return native_strncasecmp(name, MVIEW_INTERNAL_PREFIX,
                             strlen(MVIEW_INTERNAL_PREFIX)) == 0;
+}
+
+/**
+  Hidden views.
+
+  A common table expression or a derived table of the definition of a
+  materialized view is a materialized view itself, a hidden one (its name
+  begins with mv$d): CREATE MATERIALIZED VIEW makes it with a statement of
+  its own, and then makes the view of the user from the definition in
+  which the table of the hidden view is in the place of the common table
+  expression or the derived table.  So every view, hidden or not, is one
+  query block of tables: a join view or an aggregate view, as before.  A
+  hidden view can have hidden views in turn.  The maintenance daemon
+  changes a hidden view from the binary log as any other view, and gives
+  the rows that it changed to the views that read it.
+
+  What a statement of a view tells the statements that it runs for its
+  hidden views (CREATE, REFRESH, ALTER, DROP MATERIALIZED VIEW), which run
+  in the same session: the statement that follows takes it.
+*/
+struct Mview_internal_context {
+  /// The view of the statement is a hidden view of this one.
+  std::string owner;
+  /// The hidden views that the definition was made to read: they become
+  /// Mview_def::hidden_views.
+  std::vector<std::string> hidden_views;
+  /// The common table expressions of the views above that are hidden
+  /// views already: name (lower case) -> hidden view.  The definition may
+  /// read them.
+  std::map<std::string, std::string> ctes;
+  /// The view is not filled: REFRESH of the view of the user fills its
+  /// hidden views and then itself, while the base tables do not change.
+  bool no_populate{false};
+  /// The view of the user: Mview_def::query_text and query_db.
+  std::string query_text;
+  std::string query_db;
+};
+
+thread_local Mview_internal_context *mview_internal_context = nullptr;
+
+/** The context of this statement, if another statement of a materialized
+    view runs it. */
+Mview_internal_context *take_internal_context() {
+  Mview_internal_context *context = mview_internal_context;
+  mview_internal_context = nullptr;
+  return context;
+}
+
+std::string lower_name(const char *name, size_t length) {
+  std::string out(name, length);
+  for (char &c : out) c = static_cast<char>(my_tolower(system_charset_info, c));
+  return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -540,7 +595,19 @@ bool check_parsed_query(LEX *lex) {
 }
 
 /** The tables as they were opened: only permanent user base tables. */
-bool check_opened_tables(LEX *lex) {
+bool check_opened_tables(LEX *lex, const char *view_db,
+                         const Mview_internal_context *context) {
+  /* the hidden views that the definition was made to read */
+  auto hidden_view = [&](const Table_ref *tr) {
+    if (context == nullptr || tr->db == nullptr || tr->table_name == nullptr ||
+        my_strcasecmp(table_alias_charset, tr->db, view_db) != 0)
+      return false;
+    for (const std::string &name : context->hidden_views)
+      if (name == tr->table_name) return true;
+    for (const auto &cte : context->ctes)
+      if (cte.second == tr->table_name) return true;
+    return false;
+  };
   for (Table_ref *tr = lex->query_tables; tr != nullptr; tr = tr->next_global) {
     if (tr->is_view()) return unsupported_table(tr, "it is a view");
     if (tr->schema_table != nullptr || tr->table == nullptr)
@@ -548,7 +615,8 @@ bool check_opened_tables(LEX *lex) {
     const TABLE_SHARE *share = tr->table->s;
     if (share->tmp_table != NO_TMP_TABLE)
       return unsupported_table(tr, "it is a temporary table");
-    if (share->mview_kind != MVIEW_NOT_A_MVIEW)
+    if (share->mview_kind != MVIEW_NOT_A_MVIEW &&
+        !(share->mview_kind == MVIEW_VIEW_TABLE && hidden_view(tr)))
       return unsupported_table(tr, "it is a materialized view");
     if (share->table_category != TABLE_CATEGORY_USER ||
         is_infoschema_db(tr->db) || is_perfschema_db(tr->db) ||
@@ -615,6 +683,42 @@ void choose_row_key(const TABLE *table, bool aggregate, Mview_key_kind *kind,
   *kind = Mview_key_kind::COLUMNS;
   for (uint f = 0; f < share->fields; f++)
     if (row_key_column(table->field[f])) fields->push_back(table->field[f]);
+}
+
+/**
+  The row key of a table instance of the definition.  A hidden view that
+  is an aggregate view has one row per group: its group columns are its
+  row key (they are INVISIBLE columns of its table, which has no PRIMARY
+  KEY).  Every other table: choose_row_key().
+*/
+void instance_row_key(THD *thd, const Table_ref *tr, bool aggregate,
+                      Mview_key_kind *kind,
+                      std::vector<const Field *> *fields) {
+  const TABLE *table = tr->table;
+  if (!aggregate && table->s->mview_kind == MVIEW_VIEW_TABLE) {
+    Mview_def hidden;
+    std::vector<std::string> columns;
+    bool exists = false, is_mview = false;
+    if (!load_definition(thd, tr->db, tr->table_name, &exists, &is_mview,
+                         &hidden, &columns) &&
+        is_mview && hidden.is_aggregate &&
+        !hidden.view_group_columns.empty()) {
+      fields->clear();
+      bool usable = true;
+      for (const std::string &name : hidden.view_group_columns) {
+        const Field *found = nullptr;
+        for (uint f = 0; f < table->s->fields; f++)
+          if (name == table->field[f]->field_name) found = table->field[f];
+        if (found == nullptr || !row_key_column(found)) usable = false;
+        fields->push_back(found);
+      }
+      if (usable) {
+        *kind = Mview_key_kind::COLUMNS;
+        return;
+      }
+    }
+  }
+  choose_row_key(table, aggregate, kind, fields);
 }
 
 /**
@@ -915,12 +1019,43 @@ bool user_column_names(Table_ref *view, Query_block *qb,
       my_error(ER_WRONG_COLUMN_NAME, MYF(0), name.c_str());
       return true;
     }
-    for (const std::string &other : *names) {
-      if (my_strcasecmp(system_charset_info, other.c_str(), name.c_str()) ==
-          0) {
+    auto taken = [&](const std::string &candidate) {
+      for (const std::string &other : *names)
+        if (my_strcasecmp(system_charset_info, other.c_str(),
+                          candidate.c_str()) == 0)
+          return true;
+      return false;
+    };
+    if (taken(name)) {
+      /* A name that the user gave twice (a list of columns), or a column
+         of a common table expression or a derived table, which the
+         definition reads by its name: an error, as in a view. */
+      if (list != nullptr || has_internal_prefix(view->table_name)) {
         my_error(ER_DUP_FIELDNAME, MYF(0), name.c_str());
         return true;
       }
+      /* The select list of a query may have a name twice (two instances
+         of a table, for example): the later columns get a number, a.k,
+         b.k is k, k_2. */
+      const std::string base = name.substr(0, NAME_CHAR_LEN - 12);
+      /* not a name that a later column has */
+      auto later = [&](const std::string &candidate) {
+        for (Item *other : qb->visible_fields())
+          if (other->item_name.is_set() &&
+              my_strcasecmp(system_charset_info, other->item_name.ptr(),
+                            candidate.c_str()) == 0)
+            return true;
+        return false;
+      };
+      for (unsigned n = 2;; n++) {
+        name = base + "_" + std::to_string(n);
+        if (!taken(name) && !later(name)) break;
+      }
+      push_warning_printf(current_thd, Sql_condition::SL_NOTE,
+                          ER_DUP_FIELDNAME,
+                          "Column %u of the materialized view is named '%s': "
+                          "its name is the name of an earlier column.",
+                          static_cast<unsigned>(pos + 1), name.c_str());
     }
     names->push_back(std::move(name));
     pos++;
@@ -968,7 +1103,7 @@ bool build_tables(THD *thd, Query_block *qb,
       root_found = true;
     }
     std::vector<const Field *> key_fields;
-    choose_row_key(tr->table, aggregate, &mt.key_kind, &key_fields);
+    instance_row_key(thd, tr, aggregate, &mt.key_kind, &key_fields);
     for (const Field *field : key_fields) {
       mt.pk_columns.emplace_back(field->field_name);
       mt.pk_ordinals.push_back(0);  // see mview_fill_pk_ordinals()
@@ -1112,7 +1247,7 @@ bool build_join_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
     const TABLE *table = tr->table;
     Mview_key_kind kind;
     std::vector<const Field *> key_fields;
-    choose_row_key(table, false, &kind, &key_fields);
+    instance_row_key(thd, tr, false, &kind, &key_fields);
     assert(kind == mt.key_kind && key_fields.size() == mt.pk_columns.size());
     std::vector<std::string> index_columns;
     for (size_t part = 0; part < key_fields.size(); part++) {
@@ -1899,7 +2034,8 @@ namespace {
   metadata.  The tables are closed again when this returns.
 */
 bool analyse_definition(THD *thd, Table_ref *view, bool warp, Mview_def *def,
-                        Mview_build *build) {
+                        Mview_build *build,
+                        const Mview_internal_context *context) {
   LEX *const lex = thd->lex;
   Query_block *const qb = lex->query_block;
 
@@ -1916,7 +2052,7 @@ bool analyse_definition(THD *thd, Table_ref *view, bool warp, Mview_def *def,
   if (open_temporary_tables(thd, lex->query_tables) ||
       open_tables_for_query(thd, lex->query_tables, 0))
     goto end;
-  if (check_opened_tables(lex)) goto end;
+  if (check_opened_tables(lex, view->db, context)) goto end;
   for (Table_ref *tr = lex->query_tables; tr != nullptr; tr = tr->next_global) {
     if (check_single_table_access(thd, SELECT_ACL, tr, false)) goto end;
   }
@@ -1951,7 +2087,408 @@ end:
   return res || thd->is_error();
 }
 
-bool create_mview(THD *thd, Table_ref *view) {
+/* ------------------------------------------------------------------ */
+/* Hidden views: common table expressions and derived tables           */
+/* ------------------------------------------------------------------ */
+
+/** A common table expression or a derived table of the definition, and
+    the hidden view that it becomes. */
+struct Hidden_source {
+  /// The SELECT, as a statement can have it after AS.
+  std::string text;
+  /// Parsed with the SQL mode of the user (the text of a common table
+  /// expression as it was written), not with the one of printed SQL.
+  bool raw{false};
+  /// The name of the common table expression, lower case; empty for a
+  /// derived table.
+  std::string cte;
+  /// The hidden view; made by this statement unless `inherited`.
+  std::string view;
+  bool inherited{false};
+};
+
+/** The statements of the hidden views: they run in the session of the
+    statement of the user, with a context (see Mview_internal_context). */
+bool run_internal(Internal_session *session, Mview_internal_context *context,
+                  const std::string &sql, sql_mode_t sql_mode = 0) {
+  THD *thd = session->thd();
+  const sql_mode_t saved = thd->variables.sql_mode;
+  thd->variables.sql_mode = sql_mode;
+  mview_internal_context = context;
+  const bool failed = session->run(sql);
+  mview_internal_context = nullptr;
+  thd->variables.sql_mode = saved;
+  return failed;
+}
+
+void drop_hidden_views(THD *thd, const std::string &db,
+                       const std::vector<std::string> &views) {
+  if (views.empty()) return;
+  /* Keep the error of the statement while the views are dropped. */
+  Diagnostics_area cleanup_da(false);
+  thd->push_diagnostics_area(&cleanup_da);
+  const THD::killed_state killed = thd->killed.load();
+  thd->killed = THD::NOT_KILLED;
+  {
+    Internal_session session(thd);
+    for (auto it = views.rbegin(); it != views.rend(); ++it) {
+      Mview_internal_context context;
+      run_internal(&session, &context,
+                   "DROP MATERIALIZED VIEW IF EXISTS " + qualified(db, *it));
+    }
+  }
+  if (killed != THD::NOT_KILLED) thd->killed = killed;
+  thd->pop_diagnostics_area();
+}
+
+/** A name for a hidden view that no table of the schema has. */
+bool hidden_view_name(THD *thd, const char *db, std::string *name) {
+  static std::atomic<uint64_t> counter{0};
+  for (int attempt = 0; attempt < 100; attempt++) {
+    char buffer[64];
+    const uint64_t value =
+        (my_micro_time() + (counter.fetch_add(1) << 20)) & 0xffffffffffffULL;
+    snprintf(buffer, sizeof(buffer), "%sd%012llx", MVIEW_INTERNAL_PREFIX,
+             static_cast<unsigned long long>(value));
+    const dd::cache::Dictionary_client::Auto_releaser releaser(
+        thd->dd_client());
+    MDL_request request;
+    MDL_REQUEST_INIT(&request, MDL_key::TABLE, db, buffer, MDL_SHARED,
+                     MDL_TRANSACTION);
+    if (thd->mdl_context.acquire_lock(&request,
+                                      thd->variables.lock_wait_timeout))
+      return true;
+    const dd::Abstract_table *existing = nullptr;
+    if (thd->dd_client()->acquire(db, buffer, &existing)) return true;
+    if (existing == nullptr) {
+      *name = buffer;
+      return false;
+    }
+  }
+  return unsupported("no name for the table of a common table expression");
+}
+
+/** The user may read the tables of the hidden views of a view (the
+    statements that make them do not check: they are internal). */
+bool check_hidden_access(THD *thd, const std::string &db,
+                         const std::vector<std::string> &views) {
+  for (const std::string &view : views) {
+    Mview_def def;
+    std::vector<std::string> columns;
+    bool exists = false, is_mview = false;
+    {
+      MDL_request request;
+      MDL_REQUEST_INIT(&request, MDL_key::TABLE, db.c_str(), view.c_str(),
+                       MDL_SHARED, MDL_TRANSACTION);
+      if (thd->mdl_context.acquire_lock(&request,
+                                        thd->variables.lock_wait_timeout))
+        return true;
+    }
+    if (load_definition(thd, db.c_str(), view.c_str(), &exists, &is_mview,
+                        &def, &columns))
+      return true;
+    if (!is_mview) continue;
+    for (const Mview_table &mt : def.tables) {
+      /* a hidden view: its own tables are checked */
+      if (has_internal_prefix(mt.table.c_str()) &&
+          my_strcasecmp(table_alias_charset, mt.db.c_str(), db.c_str()) == 0)
+        continue;
+      Table_ref tr(mt.db.c_str(), mt.table.c_str(), TL_READ);
+      if (check_single_table_access(thd, SELECT_ACL, &tr, false)) return true;
+    }
+    if (check_hidden_access(thd, db, def.hidden_views)) return true;
+  }
+  return false;
+}
+
+/**
+  The common table expressions and the derived tables of the definition
+  that become hidden views, and the table references that read them.
+
+  @param[out] sources     what has to be made (or is inherited)
+  @param[out] references  (table reference, index in sources)
+  @retval true error (reported)
+*/
+bool find_hidden_sources(THD *thd, const Mview_internal_context *context,
+                         std::vector<Hidden_source> *sources,
+                         std::vector<std::pair<Table_ref *, size_t>> *references) {
+  LEX *const lex = thd->lex;
+  Query_expression *const unit = lex->unit;
+  Query_block *const qb = lex->query_block;
+  if (!unit->is_simple() || qb->next_query_block() != nullptr)
+    return unsupported("set operations (UNION, INTERSECT, EXCEPT)");
+
+  /* every common table expression of the statement, in its order: a later
+     one may read an earlier one */
+  if (unit->m_with_clause != nullptr) {
+    if (unit->m_with_clause->recursive())
+      return unsupported("recursive common table expressions");
+    for (PT_common_table_expr *cte : unit->m_with_clause->elements()) {
+      if (cte->has_column_names())
+        return unsupported("column lists of common table expressions");
+      const POS &pos = cte->subquery_pos();
+      std::string text(pos.raw.start, pos.raw.end);
+      /* without the parentheses */
+      size_t begin = 0, end = text.size();
+      while (begin < end && my_isspace(&my_charset_latin1, text[begin])) begin++;
+      while (end > begin && my_isspace(&my_charset_latin1, text[end - 1])) end--;
+      if (end - begin >= 2 && text[begin] == '(' && text[end - 1] == ')') {
+        begin++;
+        end--;
+      }
+      Hidden_source source;
+      source.text = text.substr(begin, end - begin);
+      source.raw = true;
+      source.cte = lower_name(cte->name().str, cte->name().length);
+      for (const Hidden_source &other : *sources)
+        if (other.cte == source.cte)
+          return unsupported("two common table expressions of one name");
+      sources->push_back(std::move(source));
+    }
+  }
+
+  for (Table_ref *tr = qb->get_table_list(); tr != nullptr;
+       tr = tr->next_local) {
+    if (tr->is_table_function()) return unsupported("table functions");
+    if (tr->is_derived() || tr->derived_query_expression() != nullptr) {
+      StringBuffer<1024> buffer(sql_text_charset);
+      tr->derived_query_expression()->print(thd, &buffer,
+                                            QT_TO_ARGUMENT_CHARSET);
+      if (tr->common_table_expr() != nullptr) {
+        /* a reference to a common table expression of the statement: the
+           parser has put its query expression here.  It is printed, as a
+           derived table is: the text that was written depends on the SQL
+           mode. */
+        const std::string name =
+            lower_name(tr->table_name, tr->table_name_length);
+        size_t found = sources->size();
+        for (size_t i = 0; i < sources->size(); i++)
+          if ((*sources)[i].cte == name) found = i;
+        if (found == sources->size())
+          return unsupported("a common table expression of another query");
+        if ((*sources)[found].raw) {
+          (*sources)[found].text.assign(buffer.ptr(), buffer.length());
+          (*sources)[found].raw = false;
+        }
+        references->emplace_back(tr, found);
+        continue;
+      }
+      if (tr->derived_column_names() != nullptr &&
+          tr->derived_column_names()->size() != 0)
+        return unsupported("column lists of derived tables");
+      Hidden_source source;
+      source.text.assign(buffer.ptr(), buffer.length());
+      references->emplace_back(tr, sources->size());
+      sources->push_back(std::move(source));
+      continue;
+    }
+    if (tr->is_fqtn || tr->table_name == nullptr) continue;
+    const std::string name = lower_name(tr->table_name, tr->table_name_length);
+    bool found = false;
+    for (size_t i = 0; i < sources->size() && !found; i++) {
+      if ((*sources)[i].cte == name) {
+        references->emplace_back(tr, i);
+        found = true;
+      }
+    }
+    if (found || context == nullptr) continue;
+    const auto inherited = context->ctes.find(name);
+    if (inherited == context->ctes.end()) continue;
+    Hidden_source source;
+    source.cte = name;
+    source.view = inherited->second;
+    source.inherited = true;
+    references->emplace_back(tr, sources->size());
+    sources->push_back(std::move(source));
+  }
+  return false;
+}
+
+bool create_mview(THD *thd, Table_ref *view,
+                  Mview_internal_context *context);
+
+/**
+  CREATE MATERIALIZED VIEW of a definition with common table expressions or
+  derived tables:
+
+    make a hidden view of each of them, not filled (they read each other
+    through the context, in the order of the statement);
+    print the definition with the tables of the hidden views in their
+    place, and make the view from that, not filled;
+    a view of a user: REFRESH MATERIALIZED VIEW fills the hidden views and
+    the view, while the base tables of all of them do not change.
+
+  @retval true error (reported); nothing is left behind
+*/
+bool create_with_hidden_views(THD *thd, Table_ref *view,
+                              Mview_internal_context *context,
+                              const std::string &engine,
+                              Mview_refresh_mode refresh_mode,
+                              std::vector<Hidden_source> *sources,
+                              const std::vector<std::pair<Table_ref *, size_t>>
+                                  &references) {
+  LEX *const lex = thd->lex;
+  const std::string db = view->db;
+  const std::string name = view->table_name;
+  const sql_mode_t user_sql_mode = thd->variables.sql_mode;
+  const bool if_not_exists =
+      (lex->create_info->options & HA_LEX_CREATE_IF_NOT_EXISTS) != 0;
+
+  /* The name is checked before anything is made.  The lock is not kept:
+     the statements that make and fill the view take it themselves, and
+     the sessions that fill the view write to its table. */
+  {
+    Mview_locks locks(thd);
+    {
+      std::vector<Lock_request> requests;
+      add_once(&requests, db.c_str(), name.c_str(), MDL_EXCLUSIVE);
+      const std::string state_name = state_table_name(name);
+      if (!state_name.empty())
+        add_once(&requests, db.c_str(), state_name.c_str(), MDL_EXCLUSIVE);
+      if (locks.lock(requests)) return true;
+    }
+    bool schema_exists = false;
+    if (dd::schema_exists(thd, db.c_str(), &schema_exists)) return true;
+    if (!schema_exists) {
+      my_error(ER_BAD_DB_ERROR, MYF(0), db.c_str());
+      return true;
+    }
+    {
+      const dd::Abstract_table *existing = nullptr;
+      if (thd->dd_client()->acquire(db.c_str(), name.c_str(), &existing))
+        return true;
+      if (existing != nullptr) {
+        if (!if_not_exists) {
+          my_error(ER_TABLE_EXISTS_ERROR, MYF(0), name.c_str());
+          return true;
+        }
+        push_warning_printf(thd, Sql_condition::SL_NOTE, ER_TABLE_EXISTS_ERROR,
+                            ER_THD(thd, ER_TABLE_EXISTS_ERROR), name.c_str());
+        if (binlog_and_commit(thd)) return true;
+        my_ok(thd);
+        return false;
+      }
+    }
+  }
+
+  /* the tables that the definition reads itself */
+  for (Table_ref *tr = lex->query_block->get_table_list(); tr != nullptr;
+       tr = tr->next_local) {
+    bool replaced = false;
+    for (const auto &reference : references)
+      replaced = replaced || reference.first == tr;
+    if (replaced || tr->is_table_function()) continue;
+    if (check_single_table_access(thd, SELECT_ACL, tr, false)) return true;
+  }
+
+  const std::string head_options =
+      " ENGINE=" + engine + " REFRESH " +
+      (refresh_mode == Mview_refresh_mode::SYNCHRONOUS ? "SYNCHRONOUS"
+                                                       : "MANUAL") +
+      " AS ";
+  std::vector<std::string> made;
+  std::map<std::string, std::string> ctes;
+  if (context != nullptr) ctes = context->ctes;
+  bool failed = false;
+  {
+    Internal_session session(thd);
+    for (Hidden_source &source : *sources) {
+      if (source.inherited) continue;
+      if (hidden_view_name(thd, db.c_str(), &source.view)) {
+        failed = true;
+        break;
+      }
+      Mview_internal_context child;
+      child.owner = name;
+      child.ctes = ctes;
+      child.no_populate = true;
+      /* in the list before it is made: a statement that fails half way
+         may have made it */
+      made.push_back(source.view);
+      if (run_internal(&session, &child,
+                       "CREATE MATERIALIZED VIEW " +
+                           qualified(db, source.view) + head_options +
+                           source.text,
+                       source.raw ? user_sql_mode : 0)) {
+        failed = true;
+        break;
+      }
+      if (!source.cte.empty()) ctes[source.cte] = source.view;
+    }
+  }
+  if (!failed) failed = check_hidden_access(thd, db, made);
+
+  /* the definition with the tables of the hidden views */
+  std::string definition;
+  if (!failed) {
+    lex->unit->m_with_clause = nullptr;
+    for (const auto &reference : references) {
+      Table_ref *tr = reference.first;
+      const std::string &hidden = (*sources)[reference.second].view;
+      tr->set_derived_query_expression(nullptr);
+      tr->db = thd->strmake(db.data(), db.size());
+      tr->db_length = db.size();
+      tr->table_name = thd->strmake(hidden.data(), hidden.size());
+      tr->table_name_length = hidden.size();
+      tr->is_fqtn = true;
+    }
+    StringBuffer<1024> buffer(sql_text_charset);
+    lex->unit->print(thd, &buffer, QT_TO_ARGUMENT_CHARSET);
+    definition.assign(buffer.ptr(), buffer.length());
+  }
+  if (!failed) {
+    Mview_internal_context final_context;
+    if (context != nullptr) {
+      final_context.owner = context->owner;
+      final_context.ctes = context->ctes;
+    }
+    final_context.hidden_views = made;
+    final_context.no_populate = true;
+    if (context == nullptr && lex->create_view_query_block.str != nullptr) {
+      /* the query of the user, for the statements that are this query */
+      final_context.query_text.assign(lex->create_view_query_block.str,
+                                      lex->create_view_query_block.length);
+      if (thd->db().str != nullptr)
+        final_context.query_db.assign(thd->db().str, thd->db().length);
+    }
+    Internal_session session(thd);
+    /* the names that the user gave the columns */
+    std::string column_list;
+    if (view->derived_column_names() != nullptr &&
+        view->derived_column_names()->size() != 0) {
+      for (const LEX_CSTRING &column : *view->derived_column_names())
+        column_list += (column_list.empty() ? " (" : ", ") +
+                       quote(std::string(column.str, column.length));
+      column_list += ")";
+    }
+    failed = run_internal(&session, &final_context,
+                          "CREATE MATERIALIZED VIEW " + qualified(db, name) +
+                              column_list + head_options + definition);
+    if (!failed) made.clear(); /* they belong to the view now */
+    /* A view of a user is filled now, with its hidden views.  A hidden
+       view is filled by the REFRESH of the view of the user. */
+    if (!failed && context == nullptr) {
+      Mview_internal_context refresh_context;
+      if (run_internal(&session, &refresh_context,
+                       "REFRESH MATERIALIZED VIEW " + qualified(db, name))) {
+        failed = true;
+        made.push_back(name);
+      }
+    }
+  }
+  if (!failed) failed = binlog_and_commit(thd);
+  if (failed) {
+    commit_or_rollback(thd, true);
+    drop_hidden_views(thd, db, made);
+    return true;
+  }
+  mview_registry_changed();
+  my_ok(thd);
+  return false;
+}
+
+bool create_mview(THD *thd, Table_ref *view,
+                  Mview_internal_context *context) {
   const dd::cache::Dictionary_client::Auto_releaser releaser(thd->dd_client());
   LEX *const lex = thd->lex;
   const char *db = view->db;
@@ -1972,8 +2509,6 @@ bool create_mview(THD *thd, Table_ref *view) {
                    &view->grant.m_internal, false, false) ||
       check_grant(thd, CREATE_ACL, view, false, 1, false))
     return true;
-
-  if (check_parsed_query(lex)) return true;
 
   /* The engine: ENGINE=, or the default engine, as for CREATE TABLE. */
   handlerton *hton;
@@ -1996,6 +2531,25 @@ bool create_mview(THD *thd, Table_ref *view) {
   def.refresh_mode = lex->mview_refresh_mode == 0
                          ? Mview_refresh_mode::MANUAL
                          : Mview_refresh_mode::SYNCHRONOUS;
+
+  /* Common table expressions and derived tables become hidden views, and
+     the view is made from a definition that reads their tables. */
+  {
+    std::vector<Hidden_source> sources;
+    std::vector<std::pair<Table_ref *, size_t>> references;
+    if (find_hidden_sources(thd, context, &sources, &references)) return true;
+    if (!sources.empty())
+      return create_with_hidden_views(thd, view, context, def.engine,
+                                      def.refresh_mode, &sources, references);
+  }
+  if (check_parsed_query(lex)) return true;
+  if (context != nullptr) {
+    def.owner = context->owner;
+    def.hidden_views = context->hidden_views;
+    def.unfilled = context->no_populate;
+    def.query_text = context->query_text;
+    def.query_db = context->query_db;
+  }
   def.epoch = next_epoch(0);
   const bool warp = is_warp(def.engine);
   const std::string state_name = state_table_name(name);
@@ -2038,7 +2592,31 @@ bool create_mview(THD *thd, Table_ref *view) {
     }
   }
 
-  if (analyse_definition(thd, view, warp, &def, &build)) return true;
+  if (analyse_definition(thd, view, warp, &def, &build, context)) return true;
+
+  /* The definition as the user wrote it, more or less: the definitions of
+     the hidden views in the place of their tables. */
+  if (context != nullptr) {
+    std::vector<std::string> hidden = context->hidden_views;
+    for (const auto &cte : context->ctes) hidden.push_back(cte.second);
+    for (const std::string &hidden_name : hidden) {
+      const std::string token = qualified(db, hidden_name);
+      if (def.definition.find(token) == std::string::npos) continue;
+      Mview_def hidden_def;
+      std::vector<std::string> columns;
+      bool exists = false, is_mview = false;
+      if (load_definition(thd, db, hidden_name.c_str(), &exists, &is_mview,
+                          &hidden_def, &columns))
+        return true;
+      if (!is_mview) continue;
+      const std::string text = "(" + hidden_def.definition + ")";
+      size_t at = 0;
+      while ((at = def.definition.find(token, at)) != std::string::npos) {
+        def.definition.replace(at, token.size(), text);
+        at += text.size();
+      }
+    }
+  }
 
   if (def.is_aggregate) {
     const dd::Abstract_table *existing = nullptr;
@@ -2096,7 +2674,8 @@ bool create_mview(THD *thd, Table_ref *view) {
     if (def.is_aggregate)
       tdc_remove_table(thd, TDC_RT_REMOVE_ALL, db, def.state_name.c_str(),
                        false);
-    if (!failed) failed = populate(&session, def, true, &locks);
+    if (!failed && !(context != nullptr && context->no_populate))
+      failed = populate(&session, def, true, &locks);
   }
   if (!failed) failed = binlog_and_commit(thd);
   if (failed) {
@@ -2127,7 +2706,7 @@ bool Sql_cmd_create_mview::execute(THD *thd) {
   bool link_to_local;
   /* The first table of the statement is the view. */
   Table_ref *view = lex->unlink_first_table(&link_to_local);
-  const bool res = create_mview(thd, view);
+  const bool res = create_mview(thd, view, take_internal_context());
   lex->link_first_table_back(view, link_to_local);
   return res;
 }
@@ -2136,8 +2715,61 @@ bool Sql_cmd_create_mview::execute(THD *thd) {
 /* DROP MATERIALIZED VIEW                                              */
 /* ------------------------------------------------------------------ */
 
+namespace {
+
+/** A hidden view is refreshed, altered and dropped by its owner only. */
+bool is_internal(const Mview_def &def, const Mview_internal_context *context) {
+  if (def.owner.empty() || context != nullptr) return false;
+  my_error(ER_MVIEW_IS_INTERNAL, MYF(0), def.db.c_str(), def.name.c_str(),
+           def.owner.c_str());
+  return true;
+}
+
+/**
+  Shared read-only locks on the base tables of the hidden views of a view,
+  and of theirs: they do not change while the hidden views and the view
+  are filled, one after the other.
+*/
+bool add_hidden_base_tables(THD *thd, Mview_locks *locks,
+                            const Mview_def &def) {
+  for (const std::string &hidden : def.hidden_views) {
+    Mview_def hidden_def;
+    std::vector<std::string> columns;
+    bool exists = false, is_mview = false;
+    {
+      /* The table of the hidden view is locked only to read its
+         definition: the statement that fills it writes to it, with
+         several sessions. */
+      Mview_locks read_lock(thd);
+      if (read_lock.lock({{def.db, hidden, MDL_SHARED_READ_ONLY}})) return true;
+      if (load_definition(thd, def.db.c_str(), hidden.c_str(), &exists,
+                          &is_mview, &hidden_def, &columns))
+        return true;
+    }
+    if (!is_mview) continue;
+    std::vector<Lock_request> requests;
+    for (const Mview_table &mt : hidden_def.tables) {
+      /* not the tables of hidden views: they are filled meanwhile */
+      if (has_internal_prefix(mt.table.c_str()) &&
+          my_strcasecmp(table_alias_charset, mt.db.c_str(), def.db.c_str()) ==
+              0)
+        continue;
+      add_once(&requests, mt.db.c_str(), mt.table.c_str(),
+               MDL_SHARED_READ_ONLY);
+    }
+    if (locks->lock(requests)) return true;
+    if (add_hidden_base_tables(thd, locks, hidden_def)) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 bool Sql_cmd_drop_mview::execute(THD *thd) {
   Table_ref *const tables = thd->lex->query_tables;
+  Mview_internal_context *const context = take_internal_context();
+  /* the hidden views of the views, dropped after them */
+  std::vector<std::pair<std::string, std::string>> hidden_views;
 
   if (check_statement(thd)) return true;
   if (check_table_access(thd, DROP_ACL, tables, false, UINT_MAX, false))
@@ -2171,6 +2803,17 @@ bool Sql_cmd_drop_mview::execute(THD *thd) {
     }
     if (mview_kind_from_dd(*table) != MVIEW_VIEW_TABLE)
       return not_a_mview(tr->db, tr->table_name);
+    {
+      Mview_def def;
+      std::vector<std::string> columns;
+      std::string reason;
+      /* a view whose metadata cannot be read is dropped all the same */
+      if (!mview_def_from_dd(tr->db, *table, &def, &columns, &reason)) {
+        if (is_internal(def, context)) return true;
+        for (const std::string &hidden : def.hidden_views)
+          hidden_views.emplace_back(tr->db, hidden);
+      }
+    }
     const std::string name = qualified(tr->db, tr->table_name);
     if (std::find(drop_tables.begin(), drop_tables.end(), name) !=
         drop_tables.end())
@@ -2195,6 +2838,13 @@ bool Sql_cmd_drop_mview::execute(THD *thd) {
     }
     Internal_session session(thd);
     if (session.run("DROP TABLE " + drop_list)) return true;
+    for (auto it = hidden_views.rbegin(); it != hidden_views.rend(); ++it) {
+      Mview_internal_context child;
+      if (run_internal(&session, &child,
+                       "DROP MATERIALIZED VIEW IF EXISTS " +
+                           qualified(it->first, it->second)))
+        return true;
+    }
   }
   mview_registry_changed();
   if (binlog_and_commit(thd)) return true;
@@ -2209,6 +2859,7 @@ bool Sql_cmd_drop_mview::execute(THD *thd) {
 bool Sql_cmd_refresh_mview::execute(THD *thd) {
   const dd::cache::Dictionary_client::Auto_releaser releaser(thd->dd_client());
   Table_ref *const view = thd->lex->query_tables;
+  Mview_internal_context *const context = take_internal_context();
   const char *db = view->db;
   const char *name = view->table_name;
 
@@ -2232,6 +2883,21 @@ bool Sql_cmd_refresh_mview::execute(THD *thd) {
   if (load_definition(thd, db, name, &exists, &is_mview, &def, &user_columns))
     return true;
   if (!is_mview) return not_a_mview(db, name);
+  if (is_internal(def, context)) return true;
+
+  /* The hidden views first, in their order: the view reads them.  The
+     base tables of all of them do not change meanwhile. */
+  if (!def.hidden_views.empty()) {
+    if (add_hidden_base_tables(thd, &locks, def)) return true;
+    Internal_session session(thd);
+    for (const std::string &hidden : def.hidden_views) {
+      Mview_internal_context child;
+      child.owner = def.name;
+      if (run_internal(&session, &child,
+                       "REFRESH MATERIALIZED VIEW " + qualified(db, hidden)))
+        return true;
+    }
+  }
 
   /* The base tables do not change while the view is filled. */
   {
@@ -2241,6 +2907,7 @@ bool Sql_cmd_refresh_mview::execute(THD *thd) {
   }
 
   def.epoch = next_epoch(def.epoch);
+  def.unfilled = false;
   bool failed;
   {
     Internal_session session(thd);
@@ -2265,6 +2932,7 @@ bool Sql_cmd_refresh_mview::execute(THD *thd) {
 bool Sql_cmd_alter_mview::execute(THD *thd) {
   const dd::cache::Dictionary_client::Auto_releaser releaser(thd->dd_client());
   Table_ref *const view = thd->lex->query_tables;
+  Mview_internal_context *const context = take_internal_context();
   const char *db = view->db;
   const char *name = view->table_name;
 
@@ -2281,12 +2949,29 @@ bool Sql_cmd_alter_mview::execute(THD *thd) {
   if (load_definition(thd, db, name, &exists, &is_mview, &def, &user_columns))
     return true;
   if (!is_mview) return not_a_mview(db, name);
+  if (is_internal(def, context)) return true;
 
   def.refresh_mode = m_mode;
   def.epoch = next_epoch(def.epoch);
   if (store_definition(thd, def, user_columns)) {
     commit_or_rollback(thd, true);
     return true;
+  }
+  /* the hidden views are maintained the way the view is */
+  if (!def.hidden_views.empty()) {
+    if (commit_or_rollback(thd, false)) return true;
+    Internal_session session(thd);
+    for (const std::string &hidden : def.hidden_views) {
+      Mview_internal_context child;
+      child.owner = def.name;
+      if (run_internal(&session, &child,
+                       "ALTER MATERIALIZED VIEW " + qualified(db, hidden) +
+                           " REFRESH " +
+                           (m_mode == Mview_refresh_mode::SYNCHRONOUS
+                                ? "SYNCHRONOUS"
+                                : "MANUAL")))
+        return true;
+    }
   }
   if (binlog_and_commit(thd)) return true;
 

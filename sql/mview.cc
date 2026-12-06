@@ -249,6 +249,16 @@ std::string mview_def_to_json(const Mview_def &def,
   w.Bool(def.is_aggregate);
   w.Key("time_zone_dependent");
   w.Bool(def.time_zone_dependent);
+  if (!def.owner.empty()) put(&w, "owner", def.owner);
+  if (!def.hidden_views.empty()) put(&w, "hidden_views", def.hidden_views);
+  if (def.unfilled) {
+    w.Key("unfilled");
+    w.Bool(true);
+  }
+  if (!def.query_text.empty()) {
+    put(&w, "query_text", def.query_text);
+    put(&w, "query_db", def.query_db);
+  }
   if (!def.is_aggregate) {
     put(&w, "detail_columns", def.detail_columns);
     put(&w, "detail_select", def.detail_select);
@@ -330,6 +340,12 @@ bool mview_def_from_dd(const char *db, const dd::Abstract_table &table,
   /* not in the metadata of the views of earlier versions */
   def->time_zone_dependent = false;
   (void)get(doc, "time_zone_dependent", &def->time_zone_dependent);
+  /* a view with common table expressions or derived tables */
+  (void)get(doc, "owner", &def->owner);
+  (void)get(doc, "hidden_views", &def->hidden_views);
+  (void)get(doc, "unfilled", &def->unfilled);
+  (void)get(doc, "query_text", &def->query_text);
+  (void)get(doc, "query_db", &def->query_db);
   def->refresh_mode = refresh == "SYNCHRONOUS" ? Mview_refresh_mode::SYNCHRONOUS
                                                : Mview_refresh_mode::MANUAL;
   for (const auto &t : tables->value.GetArray()) {

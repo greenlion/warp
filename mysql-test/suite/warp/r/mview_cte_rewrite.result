@@ -1,0 +1,78 @@
+#
+# MVIEW_REWRITE and views with common table expressions and derived
+# tables.  A statement that is the query of such a view reads the view.
+# The query of a common table expression or a derived table of another
+# statement reads the hidden view of the same query.  Every statement is
+# run with and without the plugin and must give the same rows.
+#
+CREATE TABLE sales (id INT PRIMARY KEY, item INT NOT NULL, store INT NOT NULL, qty INT NOT NULL, price DECIMAL(10,2) NOT NULL);
+INSERT INTO sales
+WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 300)
+SELECT k, k % 17, k % 5, 1 + k % 7, (k * 13 % 90) + 0.50 FROM s;
+SET SESSION mview_rewrite_use_manual_views = ON;
+CREATE MATERIALIZED VIEW mv_pairs REFRESH MANUAL AS WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+SHOW COLUMNS FROM mv_pairs;
+Field	Type	Null	Key	Default	Extra
+item	int	YES		NULL	
+total	decimal(32,0)	YES		NULL	
+item_2	int	YES		NULL	
+n	bigint	YES		NULL	
+mv$pk0_0	int	YES	MUL	NULL	INVISIBLE
+mv$pk1_0	int	YES	MUL	NULL	INVISIBLE
+mv$row_id	bigint unsigned	NO	PRI	NULL	auto_increment INVISIBLE
+#
+# The statement is the query of the view: it reads the view, and its
+# columns have the names of the statement
+#
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+# rewritten
+SELECT `item` AS `item`, `total` AS `total`, `item_2` AS `item`, `n` AS `n` FROM `test`.`mv_pairs`
+# written another way: white space, letter case of the keywords, a semicolon
+with q as (select item,   SUM(qty) as total, COUNT(*) AS n  from sales group by item)   SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2   WHERE q1.item = q2.item + 1 AND q1.total > 60;
+# rewritten
+SELECT `item` AS `item`, `total` AS `total`, `item_2` AS `item`, `n` AS `n` FROM `test`.`mv_pairs`
+# EXPLAIN shows the view
+EXPLAIN FORMAT=TRADITIONAL WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	mv_pairs	NULL	ALL	NULL	NULL	NULL	NULL	#	#	NULL
+Warnings:
+Note	1105	Query 'EXPLAIN FORMAT=TRADITIONAL WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60' rewritten to 'EXPLAIN FORMAT=TRADITIONAL SELECT `item` AS `item`, `total` AS `total`, `item_2` AS `item`, `n` AS `n` FROM `test`.`mv_pairs`' by a query rewrite plugin
+Note	1003	/* select#1 */ select `test`.`mv_pairs`.`item` AS `item`,`test`.`mv_pairs`.`total` AS `total`,`test`.`mv_pairs`.`item_2` AS `item`,`test`.`mv_pairs`.`n` AS `n` from `test`.`mv_pairs`
+# not the same query: another constant, another column
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 61;
+# rewritten
+WITH q AS (SELECT `mv$d#`.`mv$g0` AS `item`, `mv$d#`.`mv$s1` AS `total`, `mv$d#`.`mv$count` AS `n` FROM `test`.`mv$d#` `mv$d#`) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 61
+#
+# The query of the common table expression is the query of the hidden
+# view, in other statements too: as a common table expression, as a
+# derived table, with other columns and coarser groups
+#
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT item, total FROM q WHERE n > 17 ORDER BY item;
+# rewritten
+WITH q AS (SELECT `mv$d#`.`mv$g0` AS `item`, `mv$d#`.`mv$s1` AS `total`, `mv$d#`.`mv$count` AS `n` FROM `test`.`mv$d#` `mv$d#`) SELECT item, total FROM q WHERE n > 17 ORDER BY item
+SELECT d.item, d.total / d.n AS average FROM (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) d WHERE d.item < 6 ORDER BY 1;
+# rewritten
+SELECT d.item, d.total / d.n AS average FROM (SELECT `mv$d#`.`mv$g0` AS `item`, `mv$d#`.`mv$s1` AS `total`, `mv$d#`.`mv$count` AS `n` FROM `test`.`mv$d#` `mv$d#`) d WHERE d.item < 6 ORDER BY 1
+SELECT item, COUNT(*) AS n FROM sales WHERE item IN (1, 2, 3) GROUP BY item ORDER BY item;
+# rewritten
+SELECT `mv$d#`.`mv$g0` AS `item`, `mv$d#`.`mv$count` AS `n` FROM `test`.`mv$d#` `mv$d#` WHERE ((`mv$d#`.`mv$g0` in (1,2,3))) ORDER BY `mv$d#`.`mv$g0`
+#
+# Another default schema: the names of the statement are other tables
+#
+CREATE DATABASE other_db;
+USE other_db;
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM test.sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+# rewritten
+WITH q AS (SELECT `mv$d#`.`mv$g0` AS `item`, `mv$d#`.`mv$s1` AS `total`, `mv$d#`.`mv$count` AS `n` FROM `test`.`mv$d#` `mv$d#`) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60
+USE test;
+DROP DATABASE other_db;
+#
+# The view is not current: REFRESH MANUAL views are not used without
+# mview_rewrite_use_manual_views
+#
+SET SESSION mview_rewrite_use_manual_views = OFF;
+WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
+# not rewritten
+SET SESSION mview_rewrite_use_manual_views = ON;
+DROP MATERIALIZED VIEW mv_pairs;
+DROP TABLE sales;

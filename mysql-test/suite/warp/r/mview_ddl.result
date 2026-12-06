@@ -180,11 +180,15 @@ ERROR HY000: The definition of the materialized view is not supported: subquerie
 CREATE MATERIALIZED VIEW mv7 AS
 SELECT t1.id FROM t1 JOIN t2 ON t2.t1_id = t1.id AND EXISTS (SELECT 1 FROM t2);
 ERROR HY000: The definition of the materialized view is not supported: subqueries.
-CREATE MATERIALIZED VIEW mv7 AS SELECT d.id FROM (SELECT id FROM t1) AS d;
-ERROR HY000: The definition of the materialized view is not supported: derived tables.
+# derived tables and common table expressions: see mview_cte.test
+CREATE MATERIALIZED VIEW mv7 AS SELECT d.x FROM (SELECT id FROM t1) AS d (x);
+ERROR HY000: The definition of the materialized view is not supported: column lists of derived tables.
 CREATE MATERIALIZED VIEW mv7 AS
-WITH c AS (SELECT id FROM t1) SELECT id FROM c;
-ERROR HY000: The definition of the materialized view is not supported: common table expressions.
+WITH c (x) AS (SELECT id FROM t1) SELECT x FROM c;
+ERROR HY000: The definition of the materialized view is not supported: column lists of common table expressions.
+CREATE MATERIALIZED VIEW mv7 AS
+WITH RECURSIVE c AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT t1.id FROM t1, c;
+ERROR HY000: The definition of the materialized view is not supported: recursive common table expressions.
 CREATE MATERIALIZED VIEW mv7 AS
 SELECT j.x FROM t1, JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS j;
 ERROR HY000: The definition of the materialized view is not supported: table functions.
@@ -264,8 +268,15 @@ CREATE MATERIALIZED VIEW mv7 (`MV$y`) AS SELECT id FROM t1;
 ERROR 42000: Incorrect column name 'MV$y'
 CREATE MATERIALIZED VIEW mv7 (x) AS SELECT id, a FROM t1;
 ERROR HY000: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
-CREATE MATERIALIZED VIEW mv7 AS SELECT id, id FROM t1;
-ERROR 42S21: Duplicate column name 'id'
+# a name that the select list has twice: the later column gets a number
+CREATE MATERIALIZED VIEW mv7 AS SELECT id, id, a AS id_2 FROM t1;
+Warnings:
+Note	1060	Column 2 of the materialized view is named 'id_3': its name is the name of an earlier column.
+SHOW CREATE VIEW mv7;
+View	Create View	character_set_client	collation_connection
+mv7	CREATE MATERIALIZED VIEW `mv7` (`id`, `id_3`, `id_2`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`id` AS `id`,`test`.`t1`.`a` AS `id_2` from `test`.`t1`	utf8mb4	utf8mb4_0900_ai_ci
+DROP MATERIALIZED VIEW mv7;
+# not the names of a list of columns
 CREATE MATERIALIZED VIEW mv7 (x, X) AS SELECT id, a FROM t1;
 ERROR 42S21: Duplicate column name 'X'
 # Nothing is left of a statement that failed

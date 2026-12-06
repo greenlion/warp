@@ -1,0 +1,68 @@
+--echo #
+--echo # MVIEW_REWRITE and views with common table expressions and derived
+--echo # tables.  A statement that is the query of such a view reads the view.
+--echo # The query of a common table expression or a derived table of another
+--echo # statement reads the hidden view of the same query.  Every statement is
+--echo # run with and without the plugin and must give the same rows.
+--echo #
+--let $q_check = suite/warp/include/mview_rewrite_check.inc
+
+CREATE TABLE sales (id INT PRIMARY KEY, item INT NOT NULL, store INT NOT NULL, qty INT NOT NULL, price DECIMAL(10,2) NOT NULL);
+INSERT INTO sales
+  WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 300)
+  SELECT k, k % 17, k % 5, 1 + k % 7, (k * 13 % 90) + 0.50 FROM s;
+SET SESSION mview_rewrite_use_manual_views = ON;
+
+--let $view_query = WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60
+eval CREATE MATERIALIZED VIEW mv_pairs REFRESH MANUAL AS $view_query;
+SHOW COLUMNS FROM mv_pairs;
+
+--echo #
+--echo # The statement is the query of the view: it reads the view, and its
+--echo # columns have the names of the statement
+--echo #
+--let $mvr_query = $view_query
+--source $q_check
+--echo # written another way: white space, letter case of the keywords, a semicolon
+--let $mvr_query = with q as (select item,   SUM(qty) as total, COUNT(*) AS n  from sales group by item)   SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2   WHERE q1.item = q2.item + 1 AND q1.total > 60
+--source $q_check
+--echo # EXPLAIN shows the view
+--replace_column 10 # 11 #
+eval EXPLAIN FORMAT=TRADITIONAL $view_query;
+--echo # not the same query: another constant, another column
+--let $mvr_query = WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 61
+--source $q_check
+
+--echo #
+--echo # The query of the common table expression is the query of the hidden
+--echo # view, in other statements too: as a common table expression, as a
+--echo # derived table, with other columns and coarser groups
+--echo #
+--let $mvr_query = WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT item, total FROM q WHERE n > 17 ORDER BY item
+--source $q_check
+--let $mvr_query = SELECT d.item, d.total / d.n AS average FROM (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) d WHERE d.item < 6 ORDER BY 1
+--source $q_check
+--let $mvr_query = SELECT item, COUNT(*) AS n FROM sales WHERE item IN (1, 2, 3) GROUP BY item ORDER BY item
+--source $q_check
+
+--echo #
+--echo # Another default schema: the names of the statement are other tables
+--echo #
+CREATE DATABASE other_db;
+USE other_db;
+--let $mvr_query = WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM test.sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60
+--source $q_check
+USE test;
+DROP DATABASE other_db;
+
+--echo #
+--echo # The view is not current: REFRESH MANUAL views are not used without
+--echo # mview_rewrite_use_manual_views
+--echo #
+SET SESSION mview_rewrite_use_manual_views = OFF;
+--let $mvr_query = $view_query
+--source $q_check
+SET SESSION mview_rewrite_use_manual_views = ON;
+
+DROP MATERIALIZED VIEW mv_pairs;
+DROP TABLE sales;

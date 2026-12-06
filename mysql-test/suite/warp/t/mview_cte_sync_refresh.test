@@ -1,0 +1,135 @@
+--echo #
+--echo # SYNCHRONOUS materialized views with common table expressions and
+--echo # derived tables when the daemon cannot apply the changes row by row,
+--echo # when it is not followed for a while, and when the server is
+--echo # restarted or killed: the view of the user is refreshed with its
+--echo # hidden views, and is maintained again.
+--echo #
+--source include/not_valgrind.inc
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP_MVIEW");
+
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, grp INT, v INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, grp INT, w INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 3, 50);
+INSERT INTO t2 VALUES (1, 1, 100), (2, 2, 200), (3, 3, 300), (4, 4, 400);
+--let $q1 = SELECT t2.id, t2.w, d.total, d.n FROM t2 JOIN (SELECT grp, SUM(v) AS total, COUNT(*) AS n FROM t1 GROUP BY grp) d ON d.grp = t2.grp
+--let $q2 = WITH a AS (SELECT grp, SUM(v) AS s FROM t1 GROUP BY grp) SELECT COUNT(*) AS c, SUM(s) AS total FROM a
+eval CREATE MATERIALIZED VIEW v1 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q1;
+eval CREATE MATERIALIZED VIEW v2 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q2;
+--let $refreshes = SELECT VARIABLE_VALUE + 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'
+--let $refreshes_start = `$refreshes`
+
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = v2
+--let $mview_select = $q2
+--source suite/warp/include/mview_sync_check.inc
+INSERT INTO t1 VALUES (6, 4, 60);
+UPDATE t1 SET v = v + 1 WHERE grp = 1;
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = v2
+--let $mview_select = $q2
+--source suite/warp/include/mview_sync_check.inc
+--let $refreshes_now = `$refreshes`
+--disable_query_log
+eval SELECT $refreshes_now - $refreshes_start AS full_refreshes_so_far;
+--enable_query_log
+
+--echo #
+--echo # A statement without row events (TRUNCATE TABLE): the views are refreshed
+--echo #
+TRUNCATE TABLE t1;
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = v2
+--let $mview_select = $q2
+--source suite/warp/include/mview_sync_check.inc
+INSERT INTO t1 VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 3, 50);
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = v2
+--let $mview_select = $q2
+--source suite/warp/include/mview_sync_check.inc
+--let $refreshes_now = `$refreshes`
+--disable_query_log
+eval SELECT $refreshes_now - $refreshes_start > 0 AS views_were_refreshed;
+--enable_query_log
+
+--echo #
+--echo # REFRESH MANUAL for a while, then SYNCHRONOUS again
+--echo #
+ALTER MATERIALIZED VIEW v1 REFRESH MANUAL;
+UPDATE t1 SET v = v * 2;
+DELETE FROM t2 WHERE id = 4;
+--source suite/warp/include/mview_sync_wait.inc
+SELECT * FROM v1 ORDER BY id;
+ALTER MATERIALIZED VIEW v1 REFRESH SYNCHRONOUS;
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = v2
+--let $mview_select = $q2
+--source suite/warp/include/mview_sync_check.inc
+UPDATE t1 SET grp = 3 WHERE id = 1;
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+
+--echo #
+--echo # REFRESH MATERIALIZED VIEW by the user while the view is maintained
+--echo #
+REFRESH MATERIALIZED VIEW v1;
+INSERT INTO t1 VALUES (7, 1, 70), (8, 5, 80);
+INSERT INTO t2 VALUES (5, 5, 500);
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = v2
+--let $mview_select = $q2
+--source suite/warp/include/mview_sync_check.inc
+
+--echo #
+--echo # The server is restarted, and killed
+--echo #
+UPDATE t1 SET v = v + 5 WHERE id < 4;
+--source include/restart_mysqld.inc
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = v2
+--let $mview_select = $q2
+--source suite/warp/include/mview_sync_check.inc
+DELETE FROM t1 WHERE id = 2;
+INSERT INTO t1 VALUES (9, 2, 90);
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+UPDATE t1 SET v = v + 100 WHERE grp IN (2, 3);
+INSERT INTO t2 VALUES (6, 2, 600);
+--source include/kill_and_restart_mysqld.inc
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = v2
+--let $mview_select = $q2
+--source suite/warp/include/mview_sync_check.inc
+UPDATE t1 SET v = 1;
+DELETE FROM t2 WHERE id = 1;
+--let $mview = v1
+--let $mview_select = $q1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = v2
+--let $mview_select = $q2
+--source suite/warp/include/mview_sync_check.inc
+SELECT VARIABLE_VALUE AS stale_views FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views';
+
+DROP MATERIALIZED VIEW v1, v2;
+SELECT COUNT(*) AS tables_left FROM information_schema.tables WHERE table_schema = 'test' AND table_name NOT IN ('t1', 't2');
+DROP TABLE t1, t2;
