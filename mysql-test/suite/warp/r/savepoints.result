@@ -1,0 +1,230 @@
+#
+# SAVEPOINT, ROLLBACK TO SAVEPOINT and RELEASE SAVEPOINT with tables of
+# WARP: the rows that the transaction inserted, updated and deleted after
+# the savepoint are as they were at the savepoint.
+#
+SELECT engine, transactions, savepoints FROM information_schema.engines WHERE engine = 'WARP';
+engine	transactions	savepoints
+WARP	YES	YES
+CREATE TABLE t1 (id INT NOT NULL, v INT, s VARCHAR(20), PRIMARY KEY (id))
+ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE t2 (id INT NOT NULL, w INT) ENGINE=WARP;
+CREATE TABLE i1 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three');
+INSERT INTO t2 VALUES (1, 1), (2, 2);
+INSERT INTO i1 VALUES (1, 1);
+#
+# Inserts, updates and deletes after a savepoint are undone
+#
+BEGIN;
+INSERT INTO t1 VALUES (4, 40, 'four');
+UPDATE t1 SET v = 11 WHERE id = 1;
+SAVEPOINT a;
+INSERT INTO t1 VALUES (5, 50, 'five'), (6, 60, 'six');
+UPDATE t1 SET v = v + 1000 WHERE id <= 4;
+DELETE FROM t1 WHERE id = 2;
+DELETE FROM t2;
+SELECT * FROM t1 ORDER BY id;
+id	v	s
+1	1011	one
+3	1030	three
+4	1040	four
+5	50	five
+6	60	six
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+0
+ROLLBACK TO SAVEPOINT a;
+SELECT * FROM t1 ORDER BY id;
+id	v	s
+1	11	one
+2	20	two
+3	30	three
+4	40	four
+SELECT * FROM t2 ORDER BY id;
+id	w
+1	1
+2	2
+# the transaction goes on, and the savepoint is still there
+INSERT INTO t1 VALUES (7, 70, 'seven');
+DELETE FROM t1 WHERE id = 3;
+ROLLBACK TO SAVEPOINT a;
+SELECT * FROM t1 ORDER BY id;
+id	v	s
+1	11	one
+2	20	two
+3	30	three
+4	40	four
+INSERT INTO t1 VALUES (8, 80, 'eight');
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+id	v	s
+1	11	one
+2	20	two
+3	30	three
+4	40	four
+8	80	eight
+SELECT * FROM t2 ORDER BY id;
+id	w
+1	1
+2	2
+#
+# Several savepoints, RELEASE SAVEPOINT, and a savepoint that is set again
+#
+BEGIN;
+SAVEPOINT s1;
+INSERT INTO t2 VALUES (3, 3);
+SAVEPOINT s2;
+INSERT INTO t2 VALUES (4, 4);
+SAVEPOINT s3;
+INSERT INTO t2 VALUES (5, 5);
+ROLLBACK TO SAVEPOINT s2;
+SELECT id FROM t2 ORDER BY id;
+id
+1
+2
+3
+ROLLBACK TO SAVEPOINT s3;
+ERROR 42000: SAVEPOINT s3 does not exist
+INSERT INTO t2 VALUES (6, 6);
+SAVEPOINT s2;
+INSERT INTO t2 VALUES (7, 7);
+ROLLBACK TO SAVEPOINT s2;
+SELECT id FROM t2 ORDER BY id;
+id
+1
+2
+3
+6
+RELEASE SAVEPOINT s2;
+ROLLBACK TO SAVEPOINT s2;
+ERROR 42000: SAVEPOINT s2 does not exist
+ROLLBACK TO SAVEPOINT s1;
+SELECT id FROM t2 ORDER BY id;
+id
+1
+2
+INSERT INTO t2 VALUES (9, 9);
+COMMIT;
+SELECT id FROM t2 ORDER BY id;
+id
+1
+2
+9
+#
+# A savepoint before the first change of WARP, with InnoDB in the
+# transaction, and a transaction that is rolled back after all
+#
+BEGIN;
+INSERT INTO i1 VALUES (2, 2);
+SAVEPOINT b;
+INSERT INTO t1 VALUES (9, 90, 'nine');
+INSERT INTO i1 VALUES (3, 3);
+DELETE FROM t1 WHERE id = 1;
+ROLLBACK TO SAVEPOINT b;
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+3
+4
+8
+SELECT id FROM i1 ORDER BY id;
+id
+1
+2
+INSERT INTO t1 VALUES (10, 100, 'ten');
+COMMIT;
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+3
+4
+8
+10
+SELECT id FROM i1 ORDER BY id;
+id
+1
+2
+BEGIN;
+INSERT INTO t1 VALUES (11, 110, 'eleven');
+SAVEPOINT c;
+DELETE FROM t1 WHERE id = 10;
+ROLLBACK TO SAVEPOINT c;
+ROLLBACK;
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+3
+4
+8
+10
+#
+# A statement that fails after a savepoint, and unique keys: a value
+# that was inserted after the savepoint can be inserted again
+#
+BEGIN;
+SAVEPOINT d;
+INSERT INTO t1 VALUES (12, 120, 'twelve');
+INSERT INTO t1 VALUES (13, 130, 'x'), (12, 0, 'dup');
+ERROR 23000: Duplicate entry '12' for key 't1.PRIMARY'
+ROLLBACK TO SAVEPOINT d;
+INSERT INTO t1 VALUES (12, 121, 'again');
+COMMIT;
+SELECT id, v, s FROM t1 WHERE id >= 10 ORDER BY id;
+id	v	s
+10	100	ten
+12	121	again
+#
+# Other sessions see the rows of the transaction when it commits, without
+# the ones that were rolled back, and the binary log has what was kept
+#
+BEGIN;
+INSERT INTO t2 VALUES (20, 20);
+SAVEPOINT e;
+INSERT INTO t2 VALUES (21, 21);
+SELECT id FROM t2 WHERE id >= 20 ORDER BY id;
+id
+ROLLBACK TO SAVEPOINT e;
+INSERT INTO t2 VALUES (22, 22);
+COMMIT;
+SELECT id FROM t2 WHERE id >= 20 ORDER BY id;
+id
+20
+22
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+#	#	Gtid	1	#	SET @@SESSION.GTID_NEXT= #
+#	#	Query	1	#	BEGIN
+#	#	Table_map	1	#	table_id: # (test.t2)
+#	#	Write_rows	1	#	table_id: # flags: STMT_END_F USE_SQL_FOREIGN_KEY_F
+#	#	Query	1	#	SAVEPOINT `e`
+#	#	Table_map	1	#	table_id: # (test.t2)
+#	#	Write_rows	1	#	table_id: # flags: STMT_END_F USE_SQL_FOREIGN_KEY_F
+#	#	Xid	1	#	COMMIT /* xid=# */
+# after a restart
+# restart
+SELECT * FROM t1 ORDER BY id;
+id	v	s
+1	11	one
+2	20	two
+3	30	three
+4	40	four
+8	80	eight
+10	100	ten
+12	121	again
+SELECT * FROM t2 ORDER BY id;
+id	w
+1	1
+2	2
+9	9
+20	20
+22	22
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	status	OK
+SELECT COUNT(*), SUM(id) FROM t1;
+COUNT(*)	SUM(id)
+7	40
+DROP TABLE t1, t2, i1;
