@@ -1,0 +1,11 @@
+--echo #
+--echo # SYNCHRONOUS materialized views with common table expressions and
+--echo # derived tables: views in InnoDB over tables in InnoDB
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--let $view_engine = InnoDB
+--let $base_engine = InnoDB
+--source suite/warp/include/mview_cte_sync.inc
+DROP MATERIALIZED VIEW mv_inv;
+DROP TABLE inventory, item, warehouse, date_dim;

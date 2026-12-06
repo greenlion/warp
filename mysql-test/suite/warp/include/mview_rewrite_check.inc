@@ -26,6 +26,9 @@ if ($mvr_after != $mvr_before)
   --eval $mvr_query
   --enable_result_log
   # the server shows the rewritten statement as the text of the statement
+  # (the name of the table of a common table expression or a derived table
+  # of a view is made when the view is)
+  --replace_regex /mv\$d[0-9a-f]+/mv$d#/
   SELECT SQL_TEXT AS `# rewritten` FROM performance_schema.events_statements_history
   WHERE THREAD_ID = PS_CURRENT_THREAD_ID() ORDER BY EVENT_ID DESC LIMIT 1;
 }

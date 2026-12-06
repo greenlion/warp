@@ -11127,6 +11127,9 @@ ER_MVIEW_USE_DROP_MVIEW
 ER_MVIEW_BAD_METADATA
   eng "The metadata of materialized view '%-.192s.%-.192s' cannot be read: %s."
 
+ER_MVIEW_IS_INTERNAL
+  eng "'%-.192s.%-.192s' is the table of a common table expression or a derived table of materialized view '%-.192s'; it is refreshed, altered and dropped with that view."
+
 #
 #  End of "9.7 cal-ver compatibility lineage (starts from 26.7)" error messages (server-to-client).
 #

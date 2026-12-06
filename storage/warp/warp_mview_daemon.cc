@@ -79,6 +79,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -742,6 +743,42 @@ struct Known_view {
   uint64_t epoch{0};
   uint64_t signature{0};
   bool stale{false};
+  /// A hidden view of the view was changed and the views that read it may
+  /// not have its changes: when the daemon starts with this, the view is
+  /// refreshed.
+  bool cascade{false};
+};
+
+/**
+  Hidden views.
+
+  A view with common table expressions or derived tables is a tree of
+  views: every one of them is a hidden view (Mview_def::owner), whose table
+  the view above it reads as a base table.  The binary log has no rows of
+  the tables of hidden views (the daemon does not log what it writes), so:
+
+    - the views of a tree are applied in the order in which they read each
+      other, the hidden views first;
+    - when the daemon changes a hidden view, it reads the rows of the
+      groups (or root keys) that it changes, before and after, and puts
+      them in the batch as rows that were deleted and inserted
+      (Row_change::synthetic).  The views that read the table get them the
+      way they get the rows of the binary log: as row keys, or as the rows
+      of delta tables;
+    - an aggregate view waits when a hidden view that it reads waits (for
+      a pin): it applies the changes of its tables in one step, up to the
+      end of the batch;
+    - the tables of hidden views are not locked for a pin: only the daemon
+      changes them;
+    - a hidden view is not refreshed alone: REFRESH MATERIALIZED VIEW of
+      the view of the user (the root of the tree) fills all of them.
+*/
+struct Cascade_column {
+  std::string name;
+  /// how the literal of a value is made, see Daemon::cascade_literal()
+  enum Kind { NUMBER, ORDINAL, QUOTED, CHARSET_HEX, HEX } kind{NUMBER};
+  std::string charset;
+  bool exact{true};
 };
 
 /** A view of the registry and what is needed to maintain it. */
@@ -784,6 +821,31 @@ struct View_rt {
   bool snapshot_class{false};
   /// The snapshot way failed: apply with the tables locked the next time.
   bool no_snapshot{false};
+
+  /* hidden views (see "Hidden views") */
+  /// The view above (Mview_def::owner), -1 for a view of a user; the view
+  /// of the user that the tree belongs to (the view itself for one).
+  int owner{-1};
+  size_t root{0};
+  /// The tree has hidden views.
+  bool in_tree{false};
+  /// Some views of the tree are SYNCHRONOUS and some are not.
+  bool mixed_modes{false};
+  /// The views whose tables this view reads.
+  std::vector<size_t> deps;
+  /// A maintained view reads the table of this view: its changes are put
+  /// in the batch.  The columns that are read, as they are tracked.
+  bool cascade_source{false};
+  std::vector<Cascade_column> cascade_columns;
+  /// A column has a type without a literal: the views that read the table
+  /// are refreshed when it changes.
+  bool cascade_bad{false};
+  /// The rows of the attempt that is running; in the batch when it commits.
+  std::vector<Row_change> cascade_pending;
+  bool cascade_changed{false};
+  /// Join views: how many rows of the table of a hidden view (by table
+  /// key) the view has applied.
+  std::map<std::string, size_t> consumed;
 };
 
 struct Sql_error {
@@ -888,7 +950,22 @@ class Daemon {
   bool insert_null_keys(const std::string &head, const std::string &lhs,
                         const std::unordered_set<std::string> &keys,
                         Sql_error *error);
-  void make_key_sets(std::map<std::string, Key_sets> *keys, unsigned from_trx);
+  void make_key_sets(std::map<std::string, Key_sets> *keys, unsigned from_trx,
+                     int consumer = -1);
+  /* hidden views */
+  void build_trees();
+  bool load_cascade_columns(size_t view);
+  std::string cascade_select(size_t view, const std::string &alias) const;
+  bool cascade_capture(size_t view, bool before, const std::string &alias,
+                       const std::string &from, Sql_error *error);
+  bool cascade_before_commit(size_t view);
+  void cascade_publish(size_t view);
+  bool is_hidden_table(const std::string &key) const {
+    return view_tables.count(key) != 0;
+  }
+  bool waits_for(size_t view, const std::set<size_t> &waiting) const;
+  bool has_new_synthetic(size_t view) const;
+  void note_consumed(size_t view);
   /* Join views with a WHERE read their base tables to map old rows to
      root keys, so they are applied only with the base tables locked, all
      transactions of the batch since their last pinned apply at once. */
@@ -972,6 +1049,10 @@ class Daemon {
   uint64_t registry_version{0};
   std::vector<Mview_def> views;
   std::vector<View_rt> rt;
+  /* hidden views: the views by the key of their table, and the order in
+     which the views are applied (a view after the views it reads) */
+  std::map<std::string, size_t> view_tables;
+  std::vector<size_t> apply_order;
   std::unordered_map<std::string, Tracked_table> tracked;
   std::set<std::string> logged_once;
   /* the views of the registry before the last load: were they SYNCHRONOUS */
@@ -1446,7 +1527,8 @@ void Daemon::load_state() {
       std::string db, name;
       if (!from_hex(a, &db) && !from_hex(b, &name)) {
         Known_view view;
-        view.stale = flag != 0;
+        view.stale = (flag & 1) != 0;
+        view.cascade = (flag & 2) != 0;
         view.epoch = n1;
         view.signature = n2;
         const std::string key = qname(db, name);
@@ -1481,7 +1563,10 @@ bool Daemon::save_state() {
   for (const auto &entry : known) {
     auto names = known_names.find(entry.first);
     if (names == known_names.end()) continue;
-    text += "view " + std::string(entry.second.stale ? "1" : "0") + " " +
+    text += "view " +
+            std::to_string((entry.second.stale ? 1 : 0) |
+                           (entry.second.cascade ? 2 : 0)) +
+            " " +
             std::to_string(entry.second.epoch) + " " +
             std::to_string(entry.second.signature) + " " +
             to_hex(names->second.first) + " " + to_hex(names->second.second) +
@@ -1741,6 +1826,31 @@ void Daemon::mark_stale(size_t view, const char *reason) {
           "materialized view %s is STALE and no longer maintained: %s. Run "
           "REFRESH MATERIALIZED VIEW to make it current.",
           rt[view].name.c_str(), reason);
+  /* a tree of hidden views is maintained as a whole */
+  if (view < rt.size() && rt[view].in_tree && view_tables.size() == rt.size()) {
+    const size_t root = rt[view].root;
+    for (size_t m = 0; m < rt.size(); m++) {
+      if (rt[m].root != root) continue;
+      rt[m].maintained = false;
+      rt[m].needs_refresh = false;
+    }
+    if (root != view) {
+      Known_view &top = known[rt[root].name];
+      if (!top.stale) {
+        top.epoch = views[root].epoch;
+        top.signature = rt[root].signature;
+        top.stale = true;
+        known_names[rt[root].name] =
+            std::make_pair(views[root].db, views[root].name);
+        wmv_log(ERROR_LEVEL,
+                "materialized view %s is STALE and no longer maintained: "
+                "the table of one of its common table expressions or "
+                "derived tables (%s) cannot be maintained. Run REFRESH "
+                "MATERIALIZED VIEW to make it current.",
+                rt[root].name.c_str(), rt[view].name.c_str());
+      }
+    }
+  }
   publish_stale();
 }
 
@@ -1788,18 +1898,33 @@ bool Daemon::load_registry() {
   thd->clear_error();
   exec(failed ? "ROLLBACK" : "COMMIT");
   if (failed) {
-    if (!should_stop())
+    /* A deadlock or a lock wait with a statement that makes or drops a
+       view (several tables, for a view with hidden views) goes away: it is
+       only reported when it stays. */
+    static unsigned transient_failures = 0;
+    const bool transient = is_transient(code);
+    transient_failures = transient ? transient_failures + 1 : 0;
+    if (!should_stop() && (!transient || transient_failures >= 10))
       wmv_log(ERROR_LEVEL, "cannot load the materialized views: %u %s", code,
               message.c_str());
     return true;
   }
+  
 
   drop_tmp_tables();
   registry_loaded = false; /* until the end of this function */
   previous_views.clear();
-  for (const Mview_def &def : views)
+  for (size_t i = 0; i < views.size(); i++) {
+    const Mview_def &def = views[i];
+    /* A view of a tree whose views were not all SYNCHRONOUS (ALTER
+       MATERIALIZED VIEW changes them one after the other) was not
+       followed. */
+    /* And a view that waits for its refresh is not followed yet: the
+       registry may be loaded again before the refresh is done. */
     previous_views[qname(def.db, def.name)] =
-        def.refresh_mode == Mview_refresh_mode::SYNCHRONOUS;
+        def.refresh_mode == Mview_refresh_mode::SYNCHRONOUS &&
+        !(i < rt.size() && (rt[i].mixed_modes || rt[i].needs_refresh));
+  }
   views = std::move(loaded);
   rt.assign(views.size(), View_rt());
   tracked.clear();
@@ -1828,6 +1953,12 @@ bool Daemon::load_registry() {
       continue;
     }
     known_names[view.name] = std::make_pair(def.db, def.name);
+    if (def.unfilled) {
+      /* made and not filled yet (a view with hidden views): the REFRESH
+         that fills it changes the registry */
+      view.valid = false;
+      continue;
+    }
     view.valid = definition_usable(def, &view.why_invalid);
     auto entry = known.find(view.name);
     if (!view.valid) {
@@ -1989,7 +2120,13 @@ bool Daemon::load_registry() {
       prepared.second.remap(entry.first, entry.second.columns);
   }
   refresh_all_pending = false;
-
+  /* the trees of the views with hidden views */
+  build_trees();
+  for (size_t i = 0; i < views.size(); i++)
+    if (rt[i].maintained || rt[i].needs_refresh)
+      for (size_t dep : rt[i].deps) rt[dep].cascade_source = true;
+  for (size_t i = 0; i < views.size(); i++)
+    if (rt[i].cascade_source && load_cascade_columns(i)) return true;
   /* Views that were followed and are not in the registry any more: dropped,
      or they cannot be loaded (e.g. a base table was dropped). */
   for (auto it = known.begin(); it != known.end();) {
@@ -2604,14 +2741,21 @@ bool Daemon::join_where_needs_pin(size_t view) const {
     auto changes = batch.changes.tables.find(
         table_key(def.tables[t].db, def.tables[t].table));
     if (changes == batch.changes.tables.end()) continue;
-    for (const Row_change &row : changes->second.rows)
-      if (row.trx >= start) return true;
+    size_t applied = 0;
+    {
+      auto done = v.consumed.find(changes->first);
+      if (done != v.consumed.end()) applied = done->second;
+    }
+    for (size_t at = 0; at < changes->second.rows.size(); at++) {
+      const Row_change &row = changes->second.rows[at];
+      if (row.synthetic ? at >= applied : row.trx >= start) return true;
+    }
   }
   return false;
 }
 
 void Daemon::make_key_sets(std::map<std::string, Key_sets> *keys,
-                           unsigned from_trx) {
+                           unsigned from_trx, int consumer) {
   /* the row keys of the instances of the join views (key_set_id()) */
   std::map<std::string, const Mview_table *> instances;
   for (size_t i = 0; i < views.size(); i++) {
@@ -2649,9 +2793,21 @@ void Daemon::make_key_sets(std::map<std::string, Key_sets> *keys,
     const bool single = slots.size() == 1;
     std::string old_key, new_key;
 
-    for (const Row_change &row : entry.second.rows) {
+    /* The rows of the table of a hidden view: for the view that asks,
+       the ones that it has not applied (see "Hidden views"). */
+    size_t applied = 0;
+    if (consumer >= 0) {
+      auto done = rt[consumer].consumed.find(tkey);
+      if (done != rt[consumer].consumed.end()) applied = done->second;
+    }
+    for (size_t at = 0; at < entry.second.rows.size(); at++) {
+      const Row_change &row = entry.second.rows[at];
       if (sets.bad) break;
-      if (row.trx < from_trx) continue;
+      if (row.synthetic) {
+        if (consumer < 0 || at < applied) continue;
+      } else if (row.trx < from_trx) {
+        continue;
+      }
       old_key.clear();
       new_key.clear();
       bool old_null = false, new_null = false;
@@ -2854,6 +3010,8 @@ bool Daemon::apply_view_once(size_t view,
   View_rt &v = rt[view];
   const Mview_table &root = def.tables[def.root];
   const bool root_single = root.pk_columns.size() == 1;
+  v.cascade_pending.clear();
+  v.cascade_changed = false;
 
   mview_set_maintenance_mode(thd, true);
   /* a multi-table DELETE resolves its target alias in the current schema */
@@ -3010,6 +3168,12 @@ bool Daemon::apply_view_once(size_t view,
             (root.key_nullable ? " <=> `warp_mvk`." : " = `warp_mvk`.") +
             v.key_cols[k];
     }
+    /* the rows that are replaced, for the views that read this one */
+    const std::string cascade_from = "FROM " + v.name +
+                                     " AS `warp_mvd` JOIN " + v.key_table +
+                                     " AS `warp_mvk` ON " + on;
+    if (cascade_capture(view, true, "`warp_mvd`", cascade_from, error))
+      return true;
     if (exec("DELETE `warp_mvd` FROM " + v.name + " AS `warp_mvd` JOIN " +
                  v.key_table + " AS `warp_mvk` ON " + on,
              error))
@@ -3037,6 +3201,8 @@ bool Daemon::apply_view_once(size_t view,
              " AS `warp_mvk`)";
     }
     if (exec(sql, error)) return true;
+    if (cascade_capture(view, false, "`warp_mvd`", cascade_from, error))
+      return true;
   }
 
   /* -- [record position] --
@@ -3044,7 +3210,9 @@ bool Daemon::apply_view_once(size_t view,
      record theirs here, see apply_agg_once().) */
 
   /* -- commit -- */
+  if (cascade_before_commit(view)) return true;
   if (exec("COMMIT", error)) return true;
+  cascade_publish(view);
   st_keys.fetch_add(static_cast<unsigned long long>(root_keys));
   return false;
 }
@@ -3093,6 +3261,28 @@ Apply_result Daemon::after_error(const Sql_error &error, unsigned *attempt,
 
 Apply_result Daemon::refresh_view(size_t view, const char *reason) {
   View_rt &v = rt[view];
+  if (!views[view].owner.empty()) {
+    /* A hidden view is filled by the REFRESH of the view of the user,
+       which comes after it. */
+    v.maintained = false;
+    v.needs_refresh = false;
+    const size_t root = v.root;
+    if (root != view && views[root].owner.empty() &&
+        views[root].refresh_mode == Mview_refresh_mode::SYNCHRONOUS &&
+        rt[root].valid) {
+      auto stale = known.find(rt[root].name);
+      if (stale == known.end() || !stale->second.stale) {
+        wmv_log(INFORMATION_LEVEL,
+                "materialized view %s is refreshed because %s, the table "
+                "of one of its common table expressions or derived tables, "
+                "has to be: %s",
+                rt[root].name.c_str(), v.name.c_str(), reason);
+        rt[root].needs_refresh = true;
+        refreshed.erase(rt[root].name);
+      }
+    }
+    return Apply_result::OK;
+  }
   wmv_log(INFORMATION_LEVEL, "refreshing materialized view %s: %s",
           v.name.c_str(), reason);
   /* REFRESH locks the base tables itself and may wait for writers that
@@ -3127,6 +3317,14 @@ Apply_result Daemon::refresh_view(size_t view, const char *reason) {
       }
       mark_in_sync(view);
       refreshed[v.name] = depends_mark();
+      /* its hidden views were filled too: they are looked at again when
+         the registry is loaded, which the REFRESH has asked for */
+      if (v.in_tree)
+        for (size_t m = 0; m < rt.size(); m++)
+          if (m != view && rt[m].root == view) {
+            rt[m].maintained = false;
+            rt[m].needs_refresh = false;
+          }
       return was_pinned ? Apply_result::REPIN : Apply_result::OK;
     }
     bool give_up = false;
@@ -3287,9 +3485,16 @@ bool Daemon::view_is_pinned(size_t view) const {
       std::find(snapshot_views.begin(), snapshot_views.end(), view) !=
           snapshot_views.end())
     return true;
-  if (!pin_held) return false;
+  /* the tables of hidden views are as the daemon left them */
+  bool base_tables = false;
   for (const Mview_table &table : views[view].tables)
-    if (!pinned_tables.count(table_key(table.db, table.table))) return false;
+    if (!is_hidden_table(table_key(table.db, table.table))) base_tables = true;
+  if (!base_tables) return true;
+  if (!pin_held) return false;
+  for (const Mview_table &table : views[view].tables) {
+    const std::string key = table_key(table.db, table.table);
+    if (!is_hidden_table(key) && !pinned_tables.count(key)) return false;
+  }
   return true;
 }
 
@@ -3301,16 +3506,21 @@ void Daemon::views_needing_pin(std::set<std::string> *tables) {
   for (const auto &end : batch.trx_ends)
     trx_ordinals.push_back(file_ordinal(end.first));
   for (size_t i = 0; i < views.size(); i++) {
+    /* not the tables of hidden views: only the daemon changes them */
+    auto add = [&](size_t view) {
+      for (const Mview_table &table : views[view].tables) {
+        const std::string key = table_key(table.db, table.table);
+        if (!is_hidden_table(key)) tables->insert(key);
+      }
+    };
     if (join_where_needs_pin(i)) {
-      for (const Mview_table &table : views[i].tables)
-        tables->insert(table_key(table.db, table.table));
+      add(i);
       continue;
     }
     if (!views[i].is_aggregate || !rt[i].maintained || rt[i].needs_refresh)
       continue;
     if (!reads_base_tables(i) || rows_after_position(i) == 0) continue;
-    for (const Mview_table &table : views[i].tables)
-      tables->insert(table_key(table.db, table.table));
+    add(i);
   }
 }
 
@@ -3598,6 +3808,326 @@ void Daemon::wait_deferred(unsigned long milliseconds) {
 }
 
 /* Identifies the requests of the batch to refresh views completely */
+/* ------------------------------------------------------------------ */
+/* Hidden views                                                        */
+/* ------------------------------------------------------------------ */
+
+/* The trees of the views that read each other, the order in which they
+   are applied, and what a tree does as a whole.  Called when the registry
+   is loaded and every view has its own state. */
+void Daemon::build_trees() {
+  const size_t n = views.size();
+  view_tables.clear();
+  for (size_t i = 0; i < n; i++)
+    view_tables[table_key(views[i].db, views[i].name)] = i;
+  for (size_t i = 0; i < n; i++) {
+    View_rt &v = rt[i];
+    const Mview_def &def = views[i];
+    v.owner = -1;
+    v.root = i;
+    v.deps.clear();
+    for (const Mview_table &table : def.tables) {
+      auto it = view_tables.find(table_key(table.db, table.table));
+      if (it != view_tables.end() && it->second != i &&
+          std::find(v.deps.begin(), v.deps.end(), it->second) == v.deps.end())
+        v.deps.push_back(it->second);
+    }
+    if (!def.owner.empty()) {
+      auto it = view_tables.find(table_key(def.db, def.owner));
+      if (it != view_tables.end() && it->second != i)
+        v.owner = static_cast<int>(it->second);
+    }
+  }
+  for (size_t i = 0; i < n; i++) {
+    size_t root = i;
+    for (size_t steps = 0; rt[root].owner >= 0 && steps < n; steps++)
+      root = static_cast<size_t>(rt[root].owner);
+    rt[i].root = root;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (rt[i].root != i || !views[i].owner.empty() ||
+        !views[i].hidden_views.empty()) {
+      rt[i].in_tree = true;
+      rt[rt[i].root].in_tree = true;
+    }
+  }
+  /* a view after the views whose tables it reads */
+  apply_order.clear();
+  std::vector<char> placed(n, 0);
+  std::function<void(size_t)> place = [&](size_t i) {
+    if (placed[i]) return;
+    placed[i] = 1;
+    for (size_t dep : rt[i].deps) place(dep);
+    apply_order.push_back(i);
+  };
+  for (size_t i = 0; i < n; i++) place(i);
+
+  /* A tree is maintained as a whole, or not at all. */
+  for (size_t root = 0; root < n; root++) {
+    if (rt[root].root != root || !rt[root].in_tree) continue;
+    std::vector<size_t> members;
+    for (size_t m = 0; m < n; m++)
+      if (rt[m].root == root) members.push_back(m);
+    for (size_t m : members) rt[m].snapshot_class = false;
+    const bool has_owner = views[root].owner.empty();
+    bool all_synchronous = true, usable = true, refresh = false;
+    std::string broken;
+    for (size_t m : members) {
+      if (views[m].refresh_mode != Mview_refresh_mode::SYNCHRONOUS) {
+        all_synchronous = false;
+        continue;
+      }
+      if (!rt[m].valid) {
+        usable = false;
+        if (!rt[m].why_invalid.empty())
+          broken = rt[m].name + ": " + rt[m].why_invalid;
+      } else if (!rt[m].maintained && !rt[m].needs_refresh) {
+        usable = false; /* stale */
+      }
+      if (rt[m].needs_refresh) refresh = true;
+    }
+    /* the changes of a hidden view did not reach the views that read it
+       when the daemon stopped */
+    if (!ever_loaded && has_owner) {
+      auto entry = known.find(rt[root].name);
+      if (entry != known.end() && entry->second.cascade && !entry->second.stale)
+        refresh = true;
+    }
+    if (!all_synchronous)
+      for (size_t m : members) rt[m].mixed_modes = true;
+    if (!has_owner || !all_synchronous || !usable) {
+      /* a hidden view without the view of the user (it is being made or
+         dropped), a view that is not followed, a view that is stale */
+      for (size_t m : members) {
+        rt[m].maintained = false;
+        rt[m].needs_refresh = false;
+      }
+      if (has_owner && all_synchronous && !broken.empty()) {
+        auto entry = known.find(rt[root].name);
+        if (entry == known.end() || !entry->second.stale)
+          mark_stale(root, broken.c_str());
+      }
+      continue;
+    }
+    if (refresh) {
+      for (size_t m : members) {
+        rt[m].maintained = false;
+        rt[m].needs_refresh = false;
+      }
+      rt[root].needs_refresh = true;
+      known.erase(rt[root].name);
+    }
+  }
+}
+
+/* How the literals of the columns of the table of a view are made: the
+   columns that are tracked, in their order. */
+bool Daemon::load_cascade_columns(size_t view) {
+  View_rt &v = rt[view];
+  const Mview_def &def = views[view];
+  v.cascade_columns.clear();
+  v.cascade_bad = false;
+  auto table = tracked.find(table_key(def.db, def.name));
+  if (table == tracked.end()) return false;
+  std::vector<Result_row> rows;
+  Sql_error error;
+  if (exec_rows("SELECT CAST(ORDINAL_POSITION AS CHAR), COLUMN_NAME, "
+                "DATA_TYPE, CHARACTER_SET_NAME FROM information_schema.columns "
+                "WHERE table_schema = CONVERT(_utf8mb4 X'" + to_hex(def.db) +
+                    "' USING utf8mb3) AND table_name = CONVERT(_utf8mb4 X'" +
+                    to_hex(def.name) + "' USING utf8mb3)",
+                &error, &rows)) {
+    exec("ROLLBACK");
+    return true;
+  }
+  exec("COMMIT");
+  for (unsigned ordinal : table->second.columns) {
+    const Result_row *found = nullptr;
+    for (const Result_row &row : rows)
+      if (row.size() >= 4 && !row[0].first &&
+          strtoul(row[0].second.c_str(), nullptr, 10) == ordinal + 1)
+        found = &row;
+    Cascade_column column;
+    if (found == nullptr) {
+      v.cascade_bad = true;
+      v.cascade_columns.push_back(column);
+      continue;
+    }
+    column.name = (*found)[1].second;
+    std::string type = (*found)[2].second;
+    for (char &c : type) c = static_cast<char>(tolower(c));
+    if (type == "tinyint" || type == "smallint" || type == "mediumint" ||
+        type == "int" || type == "bigint" || type == "decimal" ||
+        type == "year" || type == "double") {
+      column.kind = Cascade_column::NUMBER;
+    } else if (type == "float") {
+      column.kind = Cascade_column::NUMBER;
+      column.exact = false;
+    } else if (type == "bit" || type == "enum" || type == "set") {
+      column.kind = Cascade_column::ORDINAL;
+    } else if (type == "date" || type == "time" || type == "datetime" ||
+               type == "timestamp") {
+      column.kind = Cascade_column::QUOTED;
+    } else if (type == "char" || type == "varchar" || type == "tinytext" ||
+               type == "text" || type == "mediumtext" || type == "longtext") {
+      if ((*found)[3].first || (*found)[3].second.empty()) {
+        v.cascade_bad = true;
+      } else {
+        column.kind = Cascade_column::CHARSET_HEX;
+        column.charset = (*found)[3].second;
+      }
+    } else if (type == "binary" || type == "varbinary" || type == "tinyblob" ||
+               type == "blob" || type == "mediumblob" || type == "longblob") {
+      column.kind = Cascade_column::HEX;
+    } else {
+      v.cascade_bad = true; /* JSON, spatial, VECTOR */
+    }
+    v.cascade_columns.push_back(column);
+  }
+  return false;
+}
+
+/* The select list of the literals of the tracked columns of a row of the
+   table of a view (the literals of warp_mview_rows.cc). */
+std::string Daemon::cascade_select(size_t view, const std::string &alias) const {
+  const View_rt &v = rt[view];
+  std::string out;
+  for (const Cascade_column &column : v.cascade_columns) {
+    if (!out.empty()) out += ", ";
+    const std::string name = alias + "." + qi(column.name);
+    switch (column.kind) {
+      case Cascade_column::NUMBER:
+        out += "CAST(" + name + " AS CHAR)";
+        break;
+      case Cascade_column::ORDINAL:
+        out += "CAST(" + name + " + 0 AS CHAR)";
+        break;
+      case Cascade_column::QUOTED:
+        out += "CONCAT('''', CAST(" + name + " AS CHAR), '''')";
+        break;
+      case Cascade_column::CHARSET_HEX:
+        out += "CONCAT('_" + column.charset + " X''', HEX(" + name + "), '''')";
+        break;
+      case Cascade_column::HEX:
+        out += "CONCAT('X''', HEX(" + name + "), '''')";
+        break;
+    }
+  }
+  if (out.empty()) out = "'1'";
+  return out;
+}
+
+/* The rows of the table of a hidden view that an attempt replaces (before)
+   or has put in their place: they are rows that were deleted and inserted,
+   for the views that read the table. */
+bool Daemon::cascade_capture(size_t view, bool before, const std::string &alias,
+                             const std::string &from, Sql_error *error) {
+  View_rt &v = rt[view];
+  if (!v.cascade_source) return false;
+  if (v.cascade_bad) {
+    v.cascade_changed = true;
+    return false;
+  }
+  std::vector<Result_row> rows;
+  if (exec_rows("SELECT " + cascade_select(view, alias) + " " + from, error,
+                &rows))
+    return true;
+  for (const Result_row &row : rows) {
+    Row_change change;
+    change.kind = before ? Row_change::DELETE : Row_change::INSERT;
+    change.synthetic = true;
+    std::vector<Cell> cells(v.cascade_columns.size());
+    for (size_t k = 0; k < cells.size() && k < row.size(); k++) {
+      if (row[k].first) {
+        cells[k].state = Cell_state::SQL_NULL;
+        cells[k].literal = "NULL";
+      } else {
+        cells[k].state = Cell_state::VALUE;
+        cells[k].literal = row[k].second;
+        cells[k].exact = v.cascade_columns[k].exact;
+      }
+    }
+    (before ? change.before : change.after) = std::move(cells);
+    v.cascade_pending.push_back(std::move(change));
+  }
+  return false;
+}
+
+/* Before the commit of an attempt that changed a hidden view: the state
+   file says that the views that read it do not have the change.  When the
+   daemon starts with that, the view of the user is refreshed (the rows of
+   the batch are lost with the daemon). */
+bool Daemon::cascade_before_commit(size_t view) {
+  View_rt &v = rt[view];
+  if (v.cascade_pending.empty() && !v.cascade_changed) return false;
+  auto entry = known.find(rt[v.root].name);
+  if (entry == known.end() || entry->second.cascade) return false;
+  entry->second.cascade = true;
+  return save_state();
+}
+
+/* The attempt is committed: its rows are rows of the batch. */
+void Daemon::cascade_publish(size_t view) {
+  View_rt &v = rt[view];
+  if (v.cascade_pending.empty() && !v.cascade_changed) return;
+  const std::string key = table_key(views[view].db, views[view].name);
+  if (v.cascade_changed) batch.changes.refresh_tables.insert(key);
+  if (!v.cascade_pending.empty()) {
+    /* Every row counts, also one whose tracked columns are the same
+       before and after: another column of it may have changed, and the
+       views that read the table have to compute their rows again. */
+    std::vector<Row_change> &kept = v.cascade_pending;
+    if (!kept.empty()) {
+      Table_changes &changes = batch.changes.tables[key];
+      auto table = tracked.find(key);
+      if (changes.rows.empty() && table != tracked.end())
+        changes.columns = table->second.columns;
+      const unsigned trx =
+          batch.trx_ends.empty()
+              ? 0
+              : static_cast<unsigned>(batch.trx_ends.size() - 1);
+      for (Row_change &row : kept) {
+        row.trx = trx;
+        changes.rows.push_back(std::move(row));
+      }
+    }
+  }
+  v.cascade_pending.clear();
+  v.cascade_changed = false;
+}
+
+/* Does the view read, directly or not, a view that waits in this pass? */
+bool Daemon::waits_for(size_t view, const std::set<size_t> &waiting) const {
+  if (waiting.empty()) return false;
+  for (size_t dep : rt[view].deps)
+    if (waiting.count(dep) || waits_for(dep, waiting)) return true;
+  return false;
+}
+
+/* Has the table of a hidden view rows that the join view has not applied? */
+bool Daemon::has_new_synthetic(size_t view) const {
+  for (size_t dep : rt[view].deps) {
+    const std::string key = table_key(views[dep].db, views[dep].name);
+    auto changes = batch.changes.tables.find(key);
+    if (changes == batch.changes.tables.end()) continue;
+    auto done = rt[view].consumed.find(key);
+    if (changes->second.rows.size() >
+        (done == rt[view].consumed.end() ? 0 : done->second))
+      return true;
+  }
+  return false;
+}
+
+/* The join view has applied the rows of the tables of its hidden views. */
+void Daemon::note_consumed(size_t view) {
+  for (size_t dep : rt[view].deps) {
+    const std::string key = table_key(views[dep].db, views[dep].name);
+    auto changes = batch.changes.tables.find(key);
+    rt[view].consumed[key] =
+        changes == batch.changes.tables.end() ? 0 : changes->second.rows.size();
+  }
+}
+
 std::string Daemon::depends_mark() const {
   return std::to_string(batch.id) + ":" +
          std::to_string(batch.changes.refresh_tables.size()) +
@@ -3898,7 +4428,9 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
   size_t pending = 0;
   for (size_t at = begin; at < end; at++) {
     const Row_change &row = all[at];
-    if (row.trx < from_trx || !row_is_after(row, ordinal, pos)) continue;
+    if ((row.trx < from_trx && !row.synthetic) ||
+        !row_is_after(row, ordinal, pos))
+      continue;
     const bool has_old = row.kind != Row_change::INSERT;
     const bool has_new = row.kind != Row_change::DELETE && !old_only;
     if (has_old && row.kind == Row_change::UPDATE) {
@@ -4311,6 +4843,10 @@ bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
            match + ")";
   if (exec(existing, error) || exec(fresh, error)) return true;
 
+  /* the rows of the groups that change, for the views that read this one */
+  const std::string cascade_from =
+      "FROM " + v.name + " AS `mvv` JOIN " + gs + " AS `mvd` ON " + match;
+  if (cascade_capture(view, true, "`mvv`", cascade_from, error)) return true;
   if (exec("DELETE `mvv` FROM " + v.name + " AS `mvv` JOIN " + gs +
                " AS `mvd` ON " + match,
            error))
@@ -4322,6 +4858,7 @@ bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
            error))
     return true;
   if (lost_groups > 0 && recompute_groups(view, error)) return true;
+  if (cascade_capture(view, false, "`mvv`", cascade_from, error)) return true;
   return false;
 }
 
@@ -4344,8 +4881,11 @@ bool Daemon::apply_recompute(size_t view, const std::vector<size_t> &changed,
   const std::string &rg = v.tmp_tables[n + 3];
 
   if (def.group_exprs.empty()) {
+    const std::string all = "FROM " + v.name + " AS `mvv`";
+    if (cascade_capture(view, true, "`mvv`", all, error)) return true;
     if (exec("DELETE FROM " + v.name, error)) return true;
-    return recompute_groups(view, error);
+    if (recompute_groups(view, error)) return true;
+    return cascade_capture(view, false, "`mvv`", all, error);
   }
 
   /* the choices of every instance */
@@ -4397,11 +4937,16 @@ bool Daemon::apply_recompute(size_t view, const std::vector<size_t> &changed,
   for (size_t k = 0; k < def.group_exprs.size(); k++)
     match += std::string(k ? " AND " : "") + "`mvv`." +
              qi(def.view_group_columns[k]) + " <=> `mvd`." + group_alias(k);
+  const std::string cascade_from = "FROM " + v.name +
+                                   " AS `mvv` JOIN (SELECT DISTINCT * FROM " +
+                                   rg + ") AS `mvd` ON " + match;
+  if (cascade_capture(view, true, "`mvv`", cascade_from, error)) return true;
   if (exec("DELETE `mvv` FROM " + v.name + " AS `mvv` JOIN (SELECT DISTINCT * "
            "FROM " + rg + ") AS `mvd` ON " + match,
            error))
     return true;
-  return recompute_groups(view, error);
+  if (recompute_groups(view, error)) return true;
+  return cascade_capture(view, false, "`mvv`", cascade_from, error);
 }
 
 /**
@@ -4428,6 +4973,8 @@ bool Daemon::apply_agg_once(size_t view, Sql_error *error,
   const size_t n = def.tables.size();
   *outcome = Agg_outcome::DONE;
   *advanced = false;
+  v.cascade_pending.clear();
+  v.cascade_changed = false;
 
   mview_set_maintenance_mode(thd, true);
   /* a multi-table DELETE resolves its target alias in the current schema */
@@ -4517,7 +5064,9 @@ bool Daemon::apply_agg_once(size_t view, Sql_error *error,
   st_keys.fetch_add(images);
   if (!commit) return false; /* the caller commits and notes the position */
   /* -- commit -- */
+  if (cascade_before_commit(view)) return true;
   if (exec("COMMIT", error)) return true;
+  cascade_publish(view);
   v.pos_file = base_name(batch.end_file);
   v.pos = batch.end_pos;
   v.pos_valid = true;
@@ -4631,6 +5180,25 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
     if (std::find(order.begin(), order.begin() + locked_views, i) ==
         order.begin() + locked_views)
       order.push_back(i);
+  /* A view after the views whose tables it reads (see "Hidden views"):
+     they are applied with it, under the lock if it is. */
+  {
+    std::vector<size_t> sorted;
+    std::vector<char> placed(views.size(), 0);
+    std::function<void(size_t)> place = [&](size_t i) {
+      if (placed[i]) return;
+      placed[i] = 1;
+      for (size_t dep : rt[i].deps) place(dep);
+      sorted.push_back(i);
+    };
+    for (size_t n = 0; n < locked_views; n++) place(order[n]);
+    const size_t locked_sorted = sorted.size();
+    for (size_t n = locked_views; n < order.size(); n++) place(order[n]);
+    order = std::move(sorted);
+    locked_views = locked_sorted;
+  }
+  /* the views that wait in this pass */
+  std::set<size_t> waiting;
 
   bool view_work = false;
   bool deferred = false;
@@ -4673,6 +5241,14 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
           i, "a base table was changed in a way that has no row events");
     } else if (def.is_aggregate) {
       if (!batch.has_end) continue;
+      if (waits_for(i, waiting)) {
+        /* a hidden view that it reads waits: its rows come later, and
+           the view applies the changes of all its tables in one step */
+        if (!allow_defer) return Apply_result::REPIN;
+        deferred = true;
+        waiting.insert(i);
+        continue;
+      }
       if (!position_usable(i)) {
         result = refresh_view(
             i, "its recorded binary log position is not in the binary log");
@@ -4687,11 +5263,13 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
         if (allow_defer && rows > 0 && reads_base_tables(i) &&
                    !view_is_pinned(i)) {
           deferred = true; /* waits for the base tables to be locked */
+          waiting.insert(i);
           continue;
         } else {
           result = apply_agg_view(i);
           if (result == Apply_result::REPIN && allow_defer) {
             deferred = true; /* a MIN or MAX has to be computed again */
+            waiting.insert(i);
             continue;
           }
         }
@@ -4699,7 +5277,8 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
     } else if (v.join_where) {
       /* its own part of the batch, see join_where_start() */
       std::map<std::string, Key_sets> own_keys;
-      make_key_sets(&own_keys, join_where_start(i));
+      make_key_sets(&own_keys, join_where_start(i),
+                    v.deps.empty() ? -1 : static_cast<int>(i));
       bad_keys = false;
       key_count = 0;
       for (const Mview_table &table : def.tables) {
@@ -4719,13 +5298,42 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
       } else if (join_where_needs_pin(i) && !view_is_pinned(i)) {
         if (!allow_defer) return Apply_result::REPIN;
         deferred = true; /* waits for the base tables to be locked */
+        waiting.insert(i);
         continue;
       } else {
         join_from_trx = join_where_start(i);
         result = apply_view(i, own_keys);
         join_from_trx = batch.join_applied_trx;
       }
-      if (result == Apply_result::OK) join_where_done(i);
+      if (result == Apply_result::OK) {
+        join_where_done(i);
+        note_consumed(i);
+      }
+    } else if (!v.deps.empty()) {
+      /* a join view that reads hidden views: also the rows of their
+         tables that it has not applied */
+      std::map<std::string, Key_sets> own_keys;
+      make_key_sets(&own_keys, batch.join_applied_trx, static_cast<int>(i));
+      bad_keys = false;
+      key_count = 0;
+      for (const Mview_table &table : def.tables) {
+        auto sets = own_keys.find(key_set_id(table));
+        if (sets == own_keys.end()) continue;
+        if (sets->second.bad) bad_keys = true;
+        key_count += sets->second.size();
+      }
+      if (key_count > 0 && def.tables[def.root].pk_columns.empty())
+        bad_keys = true;
+      if (bad_keys) {
+        result = refresh_view(i, "the row keys of changed rows cannot be "
+                                 "used");
+      } else if (key_count == 0) {
+        note_consumed(i);
+        continue;
+      } else {
+        result = apply_view(i, own_keys);
+        if (result == Apply_result::OK) note_consumed(i);
+      }
     } else if (bad_keys) {
       result = refresh_view(i, "the row keys of changed rows cannot be "
                                "used");
@@ -4749,7 +5357,14 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
     return Apply_result::OK;
   }
   batch_deferred = false;
-
+  /* the views that read hidden views have their changes */
+  for (View_rt &view : rt) view.consumed.clear();
+  for (auto &entry : known) {
+    if (entry.second.cascade) {
+      entry.second.cascade = false;
+      view_work = true;
+    }
+  }
   /* Everything up to the end of the batch is in the views: the reader
      restarts from here.  (Aggregate views that are ahead of it skip what
      they have, join views are recomputed again, which is harmless.) */

@@ -1,0 +1,84 @@
+#
+# SYNCHRONOUS materialized views with common table expressions and
+# derived tables when the daemon cannot apply the changes row by row,
+# when it is not followed for a while, and when the server is
+# restarted or killed: the view of the user is refreshed with its
+# hidden views, and is maintained again.
+#
+call mtr.add_suppression("WARP_MVIEW");
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, grp INT, v INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, grp INT, w INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 3, 50);
+INSERT INTO t2 VALUES (1, 1, 100), (2, 2, 200), (3, 3, 300), (4, 4, 400);
+CREATE MATERIALIZED VIEW v1 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT t2.id, t2.w, d.total, d.n FROM t2 JOIN (SELECT grp, SUM(v) AS total, COUNT(*) AS n FROM t1 GROUP BY grp) d ON d.grp = t2.grp;
+CREATE MATERIALIZED VIEW v2 ENGINE=InnoDB REFRESH SYNCHRONOUS AS WITH a AS (SELECT grp, SUM(v) AS s FROM t1 GROUP BY grp) SELECT COUNT(*) AS c, SUM(s) AS total FROM a;
+v1: 3 rows, 0 missing, 0 extra
+v2: 1 rows, 0 missing, 0 extra
+INSERT INTO t1 VALUES (6, 4, 60);
+UPDATE t1 SET v = v + 1 WHERE grp = 1;
+v1: 4 rows, 0 missing, 0 extra
+v2: 1 rows, 0 missing, 0 extra
+full_refreshes_so_far
+0
+#
+# A statement without row events (TRUNCATE TABLE): the views are refreshed
+#
+TRUNCATE TABLE t1;
+v1: 0 rows, 0 missing, 0 extra
+v2: 1 rows, 0 missing, 0 extra
+INSERT INTO t1 VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 40), (5, 3, 50);
+v1: 3 rows, 0 missing, 0 extra
+v2: 1 rows, 0 missing, 0 extra
+views_were_refreshed
+1
+#
+# REFRESH MANUAL for a while, then SYNCHRONOUS again
+#
+ALTER MATERIALIZED VIEW v1 REFRESH MANUAL;
+UPDATE t1 SET v = v * 2;
+DELETE FROM t2 WHERE id = 4;
+SELECT * FROM v1 ORDER BY id;
+id	w	total	n
+1	100	30	2
+2	200	70	2
+3	300	50	1
+ALTER MATERIALIZED VIEW v1 REFRESH SYNCHRONOUS;
+v1: 3 rows, 0 missing, 0 extra
+v2: 1 rows, 0 missing, 0 extra
+UPDATE t1 SET grp = 3 WHERE id = 1;
+v1: 3 rows, 0 missing, 0 extra
+#
+# REFRESH MATERIALIZED VIEW by the user while the view is maintained
+#
+REFRESH MATERIALIZED VIEW v1;
+INSERT INTO t1 VALUES (7, 1, 70), (8, 5, 80);
+INSERT INTO t2 VALUES (5, 5, 500);
+v1: 4 rows, 0 missing, 0 extra
+v2: 1 rows, 0 missing, 0 extra
+#
+# The server is restarted, and killed
+#
+UPDATE t1 SET v = v + 5 WHERE id < 4;
+# restart
+v1: 4 rows, 0 missing, 0 extra
+v2: 1 rows, 0 missing, 0 extra
+DELETE FROM t1 WHERE id = 2;
+INSERT INTO t1 VALUES (9, 2, 90);
+v1: 4 rows, 0 missing, 0 extra
+UPDATE t1 SET v = v + 100 WHERE grp IN (2, 3);
+INSERT INTO t2 VALUES (6, 2, 600);
+# Kill and restart
+v1: 5 rows, 0 missing, 0 extra
+v2: 1 rows, 0 missing, 0 extra
+UPDATE t1 SET v = 1;
+DELETE FROM t2 WHERE id = 1;
+v1: 4 rows, 0 missing, 0 extra
+v2: 1 rows, 0 missing, 0 extra
+SELECT VARIABLE_VALUE AS stale_views FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views';
+stale_views
+0
+DROP MATERIALIZED VIEW v1, v2;
+SELECT COUNT(*) AS tables_left FROM information_schema.tables WHERE table_schema = 'test' AND table_name NOT IN ('t1', 't2');
+tables_left
+0
+DROP TABLE t1, t2;

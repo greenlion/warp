@@ -1,0 +1,152 @@
+--echo #
+--echo # Materialized views with common table expressions and derived tables:
+--echo # each of them is a hidden materialized view, the view reads their
+--echo # tables.  CREATE, REFRESH, ALTER and DROP MATERIALIZED VIEW.
+--echo #
+--let $base_engine = InnoDB
+--source suite/warp/include/mview_cte_setup.inc
+--let $hidden_views = SELECT COUNT(*) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\$d%' AND table_name NOT LIKE '%\$mv\_state'
+
+--echo # the inventory query (TPC-DS q39): a common table expression that is
+--echo # read twice, over a derived table that is an aggregation of a join
+eval CREATE MATERIALIZED VIEW mv_inv ENGINE=InnoDB REFRESH MANUAL AS $inv_query;
+--let $inv_columns = c1, c2, c3, ROUND(c4, 3), ROUND(c5, 6), c6, c7, c8, ROUND(c9, 3), ROUND(c10, 6)
+--let $mview = mv_inv
+--let $mview_select = $inv_query
+--let $mview_columns = $inv_columns
+--let $mview_column_names = (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)
+--source suite/warp/include/mview_cte_check.inc
+--echo # the hidden views: the derived table and the common table expression
+--eval $hidden_views
+--echo # the definition has the queries of the hidden views
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/
+SHOW CREATE VIEW mv_inv;
+
+--echo #
+--echo # REFRESH MATERIALIZED VIEW fills the hidden views and the view
+--echo #
+UPDATE inventory SET inv_quantity_on_hand = inv_quantity_on_hand + 300 WHERE inv_item_sk < 10;
+DELETE FROM inventory WHERE inv_item_sk = 20;
+SELECT COUNT(*) AS rows_before_refresh FROM mv_inv;
+REFRESH MATERIALIZED VIEW mv_inv;
+--source suite/warp/include/mview_cte_check.inc
+
+--echo #
+--echo # A hidden view is refreshed, altered and dropped with its view only,
+--echo # and its table is read only
+--echo #
+--let $hidden = query_get_value(SELECT table_name AS t FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv\$d%' AND table_name NOT LIKE '%\$mv\_state' ORDER BY table_name, t, 1)
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/
+--error ER_MVIEW_IS_INTERNAL
+eval REFRESH MATERIALIZED VIEW `$hidden`;
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/
+--error ER_MVIEW_IS_INTERNAL
+eval ALTER MATERIALIZED VIEW `$hidden` REFRESH SYNCHRONOUS;
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/
+--error ER_MVIEW_IS_INTERNAL
+eval DROP MATERIALIZED VIEW `$hidden`;
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/
+--error ER_MVIEW_IS_READ_ONLY
+eval DELETE FROM `$hidden`;
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/
+--error ER_MVIEW_IS_READ_ONLY
+eval DROP TABLE `$hidden`;
+--echo # another view cannot read it
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/
+--error ER_MVIEW_UNSUPPORTED_TABLE
+eval CREATE MATERIALIZED VIEW mv_other AS SELECT COUNT(*) AS c FROM `$hidden`;
+
+--echo #
+--echo # ALTER MATERIALIZED VIEW changes the hidden views too
+--echo #
+ALTER MATERIALIZED VIEW mv_inv REFRESH SYNCHRONOUS;
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/ / AS .*//
+eval SHOW CREATE VIEW `$hidden`;
+ALTER MATERIALIZED VIEW mv_inv REFRESH MANUAL;
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/ / AS .*//
+eval SHOW CREATE VIEW `$hidden`;
+
+--echo #
+--echo # CREATE that does nothing, and CREATE that fails, leave nothing behind
+--echo #
+eval CREATE MATERIALIZED VIEW IF NOT EXISTS mv_inv AS $inv_query;
+--error ER_TABLE_EXISTS_ERROR
+eval CREATE MATERIALIZED VIEW mv_inv AS $inv_query;
+--echo # the query of the view is not supported
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item) d ORDER BY d.i_item_sk;
+--echo # the query of a derived table, and of a common table expression
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item LIMIT 3) d;
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+CREATE MATERIALIZED VIEW mv_bad AS
+  WITH a AS (SELECT i_item_sk FROM item), b AS (SELECT i_item_sk FROM a UNION SELECT w_warehouse_sk FROM warehouse)
+  SELECT a.i_item_sk FROM a JOIN b ON a.i_item_sk = b.i_item_sk;
+--echo # a column that the derived table does not have
+--error ER_BAD_FIELD_ERROR
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.nope FROM (SELECT i_item_sk FROM item) d;
+--echo # a subquery that is not a table of the FROM clause
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+CREATE MATERIALIZED VIEW mv_bad AS
+  SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item) d WHERE d.i_item_sk IN (SELECT inv_item_sk FROM inventory);
+--echo # a derived table that reads the tables before it
+--error ER_BAD_FIELD_ERROR
+CREATE MATERIALIZED VIEW mv_bad AS
+  SELECT item.i_item_sk, d.q FROM item, LATERAL (SELECT SUM(inv_quantity_on_hand) AS q FROM inventory WHERE inv_item_sk = item.i_item_sk) d;
+--eval $hidden_views
+
+--echo #
+--echo # The names of the columns: a name that the select list has twice (the
+--echo # columns of two references to a common table expression), and a list
+--echo # of columns.  Not in a common table expression or a derived table.
+--echo #
+CREATE MATERIALIZED VIEW mv_names AS
+  WITH q AS (SELECT i_item_sk, COUNT(*) AS n FROM inventory, item WHERE inv_item_sk = i_item_sk GROUP BY i_item_sk)
+  SELECT q1.i_item_sk, q1.n, q2.i_item_sk, q2.n FROM q q1, q q2 WHERE q1.i_item_sk = q2.i_item_sk + 1 AND q1.i_item_sk < 5;
+SELECT * FROM mv_names ORDER BY i_item_sk;
+--replace_regex /mv\$d[0-9a-f]+/mv$d#/ / AS .*//
+SHOW CREATE VIEW mv_names;
+DROP MATERIALIZED VIEW mv_names;
+CREATE MATERIALIZED VIEW mv_names (item, items, next_item, next_items) AS
+  WITH q AS (SELECT i_item_sk, COUNT(*) AS n FROM inventory, item WHERE inv_item_sk = i_item_sk GROUP BY i_item_sk)
+  SELECT q1.i_item_sk, q1.n, q2.i_item_sk, q2.n FROM q q1, q q2 WHERE q1.i_item_sk = q2.i_item_sk + 1 AND q1.i_item_sk < 5;
+SELECT * FROM mv_names ORDER BY item;
+DROP MATERIALIZED VIEW mv_names;
+--error ER_DUP_FIELDNAME
+CREATE MATERIALIZED VIEW mv_names AS
+  SELECT d.a FROM (SELECT i_item_sk AS a, i_item_sk AS a FROM item) d;
+--eval $hidden_views
+
+--echo #
+--echo # The user has to be allowed to read the tables of the common table
+--echo # expressions and derived tables
+--echo #
+CREATE USER mv_user@localhost;
+GRANT CREATE, DROP, ALTER ON test.* TO mv_user@localhost;
+GRANT SELECT ON test.item TO mv_user@localhost;
+connect (limited, localhost, mv_user,,test);
+--error ER_TABLEACCESS_DENIED_ERROR
+CREATE MATERIALIZED VIEW mv_user1 AS
+  WITH q AS (SELECT inv_item_sk, SUM(inv_quantity_on_hand) AS s FROM inventory GROUP BY inv_item_sk)
+  SELECT item.i_item_sk, q.s FROM item JOIN q ON q.inv_item_sk = item.i_item_sk;
+--error ER_TABLEACCESS_DENIED_ERROR
+CREATE MATERIALIZED VIEW mv_user1 AS
+  SELECT d.w_warehouse_sk FROM (SELECT w_warehouse_sk FROM warehouse) d;
+CREATE MATERIALIZED VIEW mv_user1 AS
+  SELECT d.i_item_sk, d.n FROM (SELECT i_item_sk, COUNT(*) AS n FROM item GROUP BY i_item_sk) d WHERE d.i_item_sk < 5;
+connection default;
+SELECT * FROM mv_user1 ORDER BY i_item_sk;
+connection limited;
+DROP MATERIALIZED VIEW mv_user1;
+connection default;
+disconnect limited;
+DROP USER mv_user@localhost;
+--eval $hidden_views
+
+--echo #
+--echo # DROP MATERIALIZED VIEW drops the hidden views
+--echo #
+DROP MATERIALIZED VIEW mv_inv;
+--eval $hidden_views
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'test' ORDER BY table_name;
+DROP TABLE inventory, item, warehouse, date_dim;

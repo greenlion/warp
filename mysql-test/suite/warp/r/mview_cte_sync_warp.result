@@ -1,0 +1,61 @@
+#
+# SYNCHRONOUS materialized views with common table expressions and
+# derived tables: views in WARP over tables in WARP
+#
+# the inventory query (TPC-DS q39)
+mv_inv: 313 rows, 0 missing, 0 extra
+# rows of a group change: its deviation and its mean
+UPDATE inventory SET inv_quantity_on_hand = inv_quantity_on_hand + 500 WHERE inv_item_sk = 3 AND inv_warehouse_sk = 1;
+mv_inv: 309 rows, 0 missing, 0 extra
+# groups that pass the condition of the common table expression, and stop passing it
+UPDATE inventory SET inv_quantity_on_hand = 100 WHERE inv_item_sk IN (5, 6, 7) AND inv_warehouse_sk = 2;
+mv_inv: 297 rows, 0 missing, 0 extra
+UPDATE inventory SET inv_quantity_on_hand = IF(inv_date_sk MOD 3 = 0, 5000, 0) WHERE inv_item_sk IN (5, 6) AND inv_warehouse_sk = 2;
+mv_inv: 305 rows, 0 missing, 0 extra
+# rows are deleted: groups go away
+DELETE FROM inventory WHERE inv_item_sk = 9;
+mv_inv: 293 rows, 0 missing, 0 extra
+DELETE FROM inventory WHERE inv_warehouse_sk = 3 AND inv_item_sk BETWEEN 10 AND 20 AND inv_date_sk < 1012;
+mv_inv: 251 rows, 0 missing, 0 extra
+# rows are inserted: new groups, and more rows of groups
+INSERT INTO item VALUES (31, 'item31'), (32, 'item32');
+INSERT INTO inventory SELECT d_date_sk, i_item_sk, w_warehouse_sk, IF(d_dom = 2, 3000, d_dom)
+FROM date_dim, item, warehouse WHERE i_item_sk IN (9, 31, 32) AND d_year = 2001;
+mv_inv: 287 rows, 0 missing, 0 extra
+# the dimension tables change: the name of a warehouse (a group column),
+# the month and the year of dates, an item goes away
+UPDATE warehouse SET w_warehouse_name = 'north-2' WHERE w_warehouse_sk = 1;
+mv_inv: 287 rows, 0 missing, 0 extra
+UPDATE date_dim SET d_moy = 1 WHERE d_date_sk IN (1006, 1007);
+mv_inv: 267 rows, 0 missing, 0 extra
+UPDATE date_dim SET d_year = 2001 WHERE d_date_sk BETWEEN 1024 AND 1030;
+mv_inv: 325 rows, 0 missing, 0 extra
+DELETE FROM item WHERE i_item_sk = 12;
+mv_inv: 318 rows, 0 missing, 0 extra
+# several tables in one transaction, and a transaction that is rolled back
+BEGIN;
+UPDATE inventory SET inv_quantity_on_hand = 7 WHERE inv_item_sk = 15;
+UPDATE date_dim SET d_moy = 2 WHERE d_date_sk = 1001;
+DELETE FROM warehouse WHERE w_warehouse_sk = 2;
+INSERT INTO warehouse VALUES (2, 'south-2');
+COMMIT;
+mv_inv: 314 rows, 0 missing, 0 extra
+BEGIN;
+DELETE FROM inventory WHERE inv_item_sk < 10;
+ROLLBACK;
+INSERT INTO inventory VALUES (1006, 1, 1, 4000);
+mv_inv: 314 rows, 0 missing, 0 extra
+# many changes
+UPDATE inventory SET inv_quantity_on_hand = (inv_quantity_on_hand * 7 + inv_item_sk) MOD 1000;
+mv_inv: 259 rows, 0 missing, 0 extra
+DELETE FROM inventory WHERE inv_date_sk MOD 2 = 0;
+mv_inv: 128 rows, 0 missing, 0 extra
+# the daemon did not refresh the view completely, and nothing is stale
+SELECT VARIABLE_VALUE AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+full_refreshes
+0
+SELECT VARIABLE_VALUE AS stale_views FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views';
+stale_views
+0
+DROP MATERIALIZED VIEW mv_inv;
+DROP TABLE inventory, item, warehouse, date_dim;

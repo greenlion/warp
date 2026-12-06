@@ -1,0 +1,160 @@
+#
+# Materialized views with common table expressions and derived tables:
+# each of them is a hidden materialized view, the view reads their
+# tables.  CREATE, REFRESH, ALTER and DROP MATERIALIZED VIEW.
+#
+# the inventory query (TPC-DS q39): a common table expression that is
+# read twice, over a derived table that is an aggregation of a join
+CREATE MATERIALIZED VIEW mv_inv ENGINE=InnoDB REFRESH MANUAL AS with inv as (select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stdev,mean, case mean when 0 then null else stdev/mean end cov from(select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stddev_samp(inv_quantity_on_hand) stdev,avg(inv_quantity_on_hand) mean from inventory ,item ,warehouse ,date_dim where inv_item_sk = i_item_sk and inv_warehouse_sk = w_warehouse_sk and inv_date_sk = d_date_sk and d_year =2001 group by w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy) foo where case mean when 0 then 0 else stdev/mean end > 1) select inv1.w_warehouse_sk,inv1.i_item_sk,inv1.d_moy,inv1.mean, inv1.cov ,inv2.w_warehouse_sk,inv2.i_item_sk,inv2.d_moy,inv2.mean, inv2.cov from inv inv1,inv inv2 where inv1.i_item_sk = inv2.i_item_sk and inv1.w_warehouse_sk =  inv2.w_warehouse_sk and inv1.d_moy=1;
+mv_inv: 313 rows, 0 missing, 0 extra
+# the hidden views: the derived table and the common table expression
+SELECT COUNT(*) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv$d%' AND table_name NOT LIKE '%$mv\_state';
+hidden_views
+2
+# the definition has the queries of the hidden views
+SHOW CREATE VIEW mv_inv;
+View	Create View	character_set_client	collation_connection
+mv_inv	CREATE MATERIALIZED VIEW `mv_inv` (`w_warehouse_sk`, `i_item_sk`, `d_moy`, `mean`, `cov`, `w_warehouse_sk_2`, `i_item_sk_2`, `d_moy_2`, `mean_2`, `cov_2`) ENGINE=InnoDB REFRESH MANUAL AS select `inv1`.`w_warehouse_sk` AS `w_warehouse_sk`,`inv1`.`i_item_sk` AS `i_item_sk`,`inv1`.`d_moy` AS `d_moy`,`inv1`.`mean` AS `mean`,`inv1`.`cov` AS `cov`,`inv2`.`w_warehouse_sk` AS `w_warehouse_sk`,`inv2`.`i_item_sk` AS `i_item_sk`,`inv2`.`d_moy` AS `d_moy`,`inv2`.`mean` AS `mean`,`inv2`.`cov` AS `cov` from ((select `foo`.`w_warehouse_name` AS `w_warehouse_name`,`foo`.`w_warehouse_sk` AS `w_warehouse_sk`,`foo`.`i_item_sk` AS `i_item_sk`,`foo`.`d_moy` AS `d_moy`,`foo`.`stdev` AS `stdev`,`foo`.`mean` AS `mean`,(case `foo`.`mean` when 0 then NULL else (`foo`.`stdev` / `foo`.`mean`) end) AS `cov` from (select `test`.`warehouse`.`w_warehouse_name` AS `w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk` AS `w_warehouse_sk`,`test`.`item`.`i_item_sk` AS `i_item_sk`,`test`.`date_dim`.`d_moy` AS `d_moy`,stddev_samp(`test`.`inventory`.`inv_quantity_on_hand`) AS `stdev`,avg(`test`.`inventory`.`inv_quantity_on_hand`) AS `mean` from (((`test`.`inventory` join `test`.`item`) join `test`.`warehouse`) join `test`.`date_dim`) where ((`test`.`inventory`.`inv_item_sk` = `test`.`item`.`i_item_sk`) and (`test`.`inventory`.`inv_warehouse_sk` = `test`.`warehouse`.`w_warehouse_sk`) and (`test`.`inventory`.`inv_date_sk` = `test`.`date_dim`.`d_date_sk`) and (`test`.`date_dim`.`d_year` = 2001)) group by `test`.`warehouse`.`w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk`,`test`.`item`.`i_item_sk`,`test`.`date_dim`.`d_moy`) `foo` where ((case `foo`.`mean` when 0 then 0 else (`foo`.`stdev` / `foo`.`mean`) end) > 1)) `inv1` join (select `foo`.`w_warehouse_name` AS `w_warehouse_name`,`foo`.`w_warehouse_sk` AS `w_warehouse_sk`,`foo`.`i_item_sk` AS `i_item_sk`,`foo`.`d_moy` AS `d_moy`,`foo`.`stdev` AS `stdev`,`foo`.`mean` AS `mean`,(case `foo`.`mean` when 0 then NULL else (`foo`.`stdev` / `foo`.`mean`) end) AS `cov` from (select `test`.`warehouse`.`w_warehouse_name` AS `w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk` AS `w_warehouse_sk`,`test`.`item`.`i_item_sk` AS `i_item_sk`,`test`.`date_dim`.`d_moy` AS `d_moy`,stddev_samp(`test`.`inventory`.`inv_quantity_on_hand`) AS `stdev`,avg(`test`.`inventory`.`inv_quantity_on_hand`) AS `mean` from (((`test`.`inventory` join `test`.`item`) join `test`.`warehouse`) join `test`.`date_dim`) where ((`test`.`inventory`.`inv_item_sk` = `test`.`item`.`i_item_sk`) and (`test`.`inventory`.`inv_warehouse_sk` = `test`.`warehouse`.`w_warehouse_sk`) and (`test`.`inventory`.`inv_date_sk` = `test`.`date_dim`.`d_date_sk`) and (`test`.`date_dim`.`d_year` = 2001)) group by `test`.`warehouse`.`w_warehouse_name`,`test`.`warehouse`.`w_warehouse_sk`,`test`.`item`.`i_item_sk`,`test`.`date_dim`.`d_moy`) `foo` where ((case `foo`.`mean` when 0 then 0 else (`foo`.`stdev` / `foo`.`mean`) end) > 1)) `inv2`) where ((`inv1`.`i_item_sk` = `inv2`.`i_item_sk`) and (`inv1`.`w_warehouse_sk` = `inv2`.`w_warehouse_sk`) and (`inv1`.`d_moy` = 1))	utf8mb4	utf8mb4_0900_ai_ci
+#
+# REFRESH MATERIALIZED VIEW fills the hidden views and the view
+#
+UPDATE inventory SET inv_quantity_on_hand = inv_quantity_on_hand + 300 WHERE inv_item_sk < 10;
+DELETE FROM inventory WHERE inv_item_sk = 20;
+SELECT COUNT(*) AS rows_before_refresh FROM mv_inv;
+rows_before_refresh
+313
+REFRESH MATERIALIZED VIEW mv_inv;
+mv_inv: 210 rows, 0 missing, 0 extra
+#
+# A hidden view is refreshed, altered and dropped with its view only,
+# and its table is read only
+#
+REFRESH MATERIALIZED VIEW `mv$d#`;
+ERROR HY000: 'test.mv$d#' is the table of a common table expression or a derived table of materialized view 'mv_inv'; it is refreshed, altered and dropped with that view.
+ALTER MATERIALIZED VIEW `mv$d#` REFRESH SYNCHRONOUS;
+ERROR HY000: 'test.mv$d#' is the table of a common table expression or a derived table of materialized view 'mv_inv'; it is refreshed, altered and dropped with that view.
+DROP MATERIALIZED VIEW `mv$d#`;
+ERROR HY000: 'test.mv$d#' is the table of a common table expression or a derived table of materialized view 'mv_inv'; it is refreshed, altered and dropped with that view.
+DELETE FROM `mv$d#`;
+ERROR HY000: Table 'test.mv$d#' is the storage of a materialized view and cannot be modified directly.
+DROP TABLE `mv$d#`;
+ERROR HY000: Table 'test.mv$d#' is the storage of a materialized view and cannot be modified directly.
+# another view cannot read it
+CREATE MATERIALIZED VIEW mv_other AS SELECT COUNT(*) AS c FROM `mv$d#`;
+ERROR HY000: Table 'test.mv$d#' cannot be used in a materialized view: it is a materialized view.
+#
+# ALTER MATERIALIZED VIEW changes the hidden views too
+#
+ALTER MATERIALIZED VIEW mv_inv REFRESH SYNCHRONOUS;
+SHOW CREATE VIEW `mv$d#`;
+View	Create View	character_set_client	collation_connection
+mv$d#	CREATE MATERIALIZED VIEW `mv$d#` (`w_warehouse_name`, `w_warehouse_sk`, `i_item_sk`, `d_moy`, `stdev`, `mean`, `cov`) ENGINE=InnoDB REFRESH SYNCHRONOUS	utf8mb4	utf8mb4_0900_ai_ci
+ALTER MATERIALIZED VIEW mv_inv REFRESH MANUAL;
+SHOW CREATE VIEW `mv$d#`;
+View	Create View	character_set_client	collation_connection
+mv$d#	CREATE MATERIALIZED VIEW `mv$d#` (`w_warehouse_name`, `w_warehouse_sk`, `i_item_sk`, `d_moy`, `stdev`, `mean`, `cov`) ENGINE=InnoDB REFRESH MANUAL	utf8mb4	utf8mb4_0900_ai_ci
+#
+# CREATE that does nothing, and CREATE that fails, leave nothing behind
+#
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_inv AS with inv as (select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stdev,mean, case mean when 0 then null else stdev/mean end cov from(select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stddev_samp(inv_quantity_on_hand) stdev,avg(inv_quantity_on_hand) mean from inventory ,item ,warehouse ,date_dim where inv_item_sk = i_item_sk and inv_warehouse_sk = w_warehouse_sk and inv_date_sk = d_date_sk and d_year =2001 group by w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy) foo where case mean when 0 then 0 else stdev/mean end > 1) select inv1.w_warehouse_sk,inv1.i_item_sk,inv1.d_moy,inv1.mean, inv1.cov ,inv2.w_warehouse_sk,inv2.i_item_sk,inv2.d_moy,inv2.mean, inv2.cov from inv inv1,inv inv2 where inv1.i_item_sk = inv2.i_item_sk and inv1.w_warehouse_sk =  inv2.w_warehouse_sk and inv1.d_moy=1;
+Warnings:
+Note	1050	Table 'mv_inv' already exists
+CREATE MATERIALIZED VIEW mv_inv AS with inv as (select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stdev,mean, case mean when 0 then null else stdev/mean end cov from(select w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy ,stddev_samp(inv_quantity_on_hand) stdev,avg(inv_quantity_on_hand) mean from inventory ,item ,warehouse ,date_dim where inv_item_sk = i_item_sk and inv_warehouse_sk = w_warehouse_sk and inv_date_sk = d_date_sk and d_year =2001 group by w_warehouse_name,w_warehouse_sk,i_item_sk,d_moy) foo where case mean when 0 then 0 else stdev/mean end > 1) select inv1.w_warehouse_sk,inv1.i_item_sk,inv1.d_moy,inv1.mean, inv1.cov ,inv2.w_warehouse_sk,inv2.i_item_sk,inv2.d_moy,inv2.mean, inv2.cov from inv inv1,inv inv2 where inv1.i_item_sk = inv2.i_item_sk and inv1.w_warehouse_sk =  inv2.w_warehouse_sk and inv1.d_moy=1;
+ERROR 42S01: Table 'mv_inv' already exists
+# the query of the view is not supported
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item) d ORDER BY d.i_item_sk;
+ERROR HY000: The definition of the materialized view is not supported: ORDER BY.
+# the query of a derived table, and of a common table expression
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item LIMIT 3) d;
+ERROR HY000: The definition of the materialized view is not supported: LIMIT.
+CREATE MATERIALIZED VIEW mv_bad AS
+WITH a AS (SELECT i_item_sk FROM item), b AS (SELECT i_item_sk FROM a UNION SELECT w_warehouse_sk FROM warehouse)
+SELECT a.i_item_sk FROM a JOIN b ON a.i_item_sk = b.i_item_sk;
+ERROR HY000: The definition of the materialized view is not supported: set operations (UNION, INTERSECT, EXCEPT).
+# a column that the derived table does not have
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.nope FROM (SELECT i_item_sk FROM item) d;
+ERROR 42S22: Unknown column 'd.nope' in 'field list'
+# a subquery that is not a table of the FROM clause
+CREATE MATERIALIZED VIEW mv_bad AS
+SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item) d WHERE d.i_item_sk IN (SELECT inv_item_sk FROM inventory);
+ERROR HY000: The definition of the materialized view is not supported: subqueries.
+# a derived table that reads the tables before it
+CREATE MATERIALIZED VIEW mv_bad AS
+SELECT item.i_item_sk, d.q FROM item, LATERAL (SELECT SUM(inv_quantity_on_hand) AS q FROM inventory WHERE inv_item_sk = item.i_item_sk) d;
+ERROR 42S22: Unknown column 'item.i_item_sk' in 'where clause'
+SELECT COUNT(*) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv$d%' AND table_name NOT LIKE '%$mv\_state';
+hidden_views
+2
+#
+# The names of the columns: a name that the select list has twice (the
+# columns of two references to a common table expression), and a list
+# of columns.  Not in a common table expression or a derived table.
+#
+CREATE MATERIALIZED VIEW mv_names AS
+WITH q AS (SELECT i_item_sk, COUNT(*) AS n FROM inventory, item WHERE inv_item_sk = i_item_sk GROUP BY i_item_sk)
+SELECT q1.i_item_sk, q1.n, q2.i_item_sk, q2.n FROM q q1, q q2 WHERE q1.i_item_sk = q2.i_item_sk + 1 AND q1.i_item_sk < 5;
+SELECT * FROM mv_names ORDER BY i_item_sk;
+i_item_sk	n	i_item_sk_2	n_2
+2	123	1	124
+3	123	2	123
+4	123	3	123
+SHOW CREATE VIEW mv_names;
+View	Create View	character_set_client	collation_connection
+mv_names	CREATE MATERIALIZED VIEW `mv_names` (`i_item_sk`, `n`, `i_item_sk_2`, `n_2`) ENGINE=InnoDB REFRESH SYNCHRONOUS	utf8mb4	utf8mb4_0900_ai_ci
+DROP MATERIALIZED VIEW mv_names;
+CREATE MATERIALIZED VIEW mv_names (item, items, next_item, next_items) AS
+WITH q AS (SELECT i_item_sk, COUNT(*) AS n FROM inventory, item WHERE inv_item_sk = i_item_sk GROUP BY i_item_sk)
+SELECT q1.i_item_sk, q1.n, q2.i_item_sk, q2.n FROM q q1, q q2 WHERE q1.i_item_sk = q2.i_item_sk + 1 AND q1.i_item_sk < 5;
+SELECT * FROM mv_names ORDER BY item;
+item	items	next_item	next_items
+2	123	1	124
+3	123	2	123
+4	123	3	123
+DROP MATERIALIZED VIEW mv_names;
+CREATE MATERIALIZED VIEW mv_names AS
+SELECT d.a FROM (SELECT i_item_sk AS a, i_item_sk AS a FROM item) d;
+ERROR 42S21: Duplicate column name 'a'
+SELECT COUNT(*) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv$d%' AND table_name NOT LIKE '%$mv\_state';
+hidden_views
+2
+#
+# The user has to be allowed to read the tables of the common table
+# expressions and derived tables
+#
+CREATE USER mv_user@localhost;
+GRANT CREATE, DROP, ALTER ON test.* TO mv_user@localhost;
+GRANT SELECT ON test.item TO mv_user@localhost;
+CREATE MATERIALIZED VIEW mv_user1 AS
+WITH q AS (SELECT inv_item_sk, SUM(inv_quantity_on_hand) AS s FROM inventory GROUP BY inv_item_sk)
+SELECT item.i_item_sk, q.s FROM item JOIN q ON q.inv_item_sk = item.i_item_sk;
+ERROR 42000: SELECT command denied to user 'mv_user'@'localhost' for table 'inventory'
+CREATE MATERIALIZED VIEW mv_user1 AS
+SELECT d.w_warehouse_sk FROM (SELECT w_warehouse_sk FROM warehouse) d;
+ERROR 42000: SELECT command denied to user 'mv_user'@'localhost' for table 'warehouse'
+CREATE MATERIALIZED VIEW mv_user1 AS
+SELECT d.i_item_sk, d.n FROM (SELECT i_item_sk, COUNT(*) AS n FROM item GROUP BY i_item_sk) d WHERE d.i_item_sk < 5;
+SELECT * FROM mv_user1 ORDER BY i_item_sk;
+i_item_sk	n
+1	1
+2	1
+3	1
+4	1
+DROP MATERIALIZED VIEW mv_user1;
+DROP USER mv_user@localhost;
+SELECT COUNT(*) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv$d%' AND table_name NOT LIKE '%$mv\_state';
+hidden_views
+2
+#
+# DROP MATERIALIZED VIEW drops the hidden views
+#
+DROP MATERIALIZED VIEW mv_inv;
+SELECT COUNT(*) AS hidden_views FROM information_schema.tables WHERE table_schema = 'test' AND table_name LIKE 'mv$d%' AND table_name NOT LIKE '%$mv\_state';
+hidden_views
+0
+SELECT table_name FROM information_schema.tables WHERE table_schema = 'test' ORDER BY table_name;
+TABLE_NAME
+date_dim
+inventory
+item
+warehouse
+DROP TABLE inventory, item, warehouse, date_dim;

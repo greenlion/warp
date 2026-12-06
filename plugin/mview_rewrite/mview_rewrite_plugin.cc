@@ -313,6 +313,36 @@ std::shared_ptr<Registry> load_registry(THD *thd) {
 
   mv_rewrite::Catalog catalog(thd, true);
   for (const Mview_def &def : defs) {
+    /* not a view that is not filled yet */
+    if (def.unfilled) continue;
+    /* A view with common table expressions or derived tables answers the
+       statements that are its query. */
+    if (!def.query_text.empty()) {
+      const mv_rewrite::Table_info *table = catalog.get(def.db, def.name);
+      if (table != nullptr) {
+        mv_rewrite::Text_view text_view;
+        text_view.db = def.db;
+        text_view.name = def.name;
+        text_view.epoch = def.epoch;
+        text_view.refresh_mode = def.refresh_mode;
+        text_view.time_zone_dependent = def.time_zone_dependent;
+        text_view.query_db = def.query_db;
+        text_view.text = mv_rewrite::normalize_query_text(
+            def.query_text.data(), def.query_text.size());
+        for (const mv_rewrite::Column_info &column : table->columns)
+          if (!column.invisible) text_view.columns.push_back(column.name);
+        registry->text_views.push_back(std::move(text_view));
+      }
+      thd->clear_error();
+    }
+    /* A view that reads the table of a hidden view is not matched table by
+       table: no statement of a user has such a table.  The hidden views
+       themselves are (the query of a common table expression or a derived
+       table is theirs), when they read base tables. */
+    bool reads_hidden = false;
+    for (const Mview_table &t : def.tables)
+      if (t.table.compare(0, 4, "mv$d") == 0) reads_hidden = true;
+    if (reads_hidden) continue;
     mv_rewrite::View view;
     std::string why;
     bool skip = analyse_view(thd, def, &catalog, registry.get(), &view, &why);

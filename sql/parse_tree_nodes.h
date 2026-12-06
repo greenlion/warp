@@ -284,6 +284,8 @@ class PT_common_table_expr : public Parse_tree_node {
 
   /// The name after AS
   const LEX_STRING &name() const { return m_name; }
+  /// Has a list of column names: WITH name (a, b) AS (...)
+  bool has_column_names() const { return m_column_names.size() != 0; }
   /**
     @param      thd  Thread handler
     @param[out] node PT_subquery
