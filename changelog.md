@@ -1,5 +1,108 @@
 # WarpSQL changelog
 
+## WARP 2.0 beta 7 (2026-12-06)
+
+Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 2 commits on
+`trunk`, through `fa8293d62ed`. Every change is also on the `9.7` branch.
+
+### Highlights
+
+- **Atomic DDL**: a DDL statement on a WARP table, the change of the data
+  dictionary and the binary log are one transaction. A statement that fails,
+  or a server that stops in the middle of one, leaves the table as it was or
+  as the statement makes it, never in between.
+- **Two-phase commit of the rows**: after a crash WARP, InnoDB and the binary
+  log have the same transactions. `CREATE TABLE ... SELECT` is atomic with its
+  rows.
+- **`CREATE TABLE ... SELECT` into a WARP table works with GTIDs.**
+
+### Upgrade notes
+
+- **A server without a binary log uses `tc.log`.** WARP is now an engine with
+  two phases, as InnoDB is; with two such engines and no binary log the
+  server coordinates the transactions with the file `tc.log`, which is synced
+  by the `COMMIT` of every transaction, of InnoDB alone too. The cost was not
+  measured. `warp_atomic_ddl = OFF` gives the behaviour of beta 6.
+- **A commit of rows has one more sync when the binary log is on**: the
+  prepare. A single connection that inserts one row per transaction needed
+  12.2 ms per insert instead of 8.7 ms (2,000 inserts). The prepares of the
+  same moment share the sync. With `warp_sync_commit = OFF` nothing changes
+  (2.5 ms).
+- **The transactions of WARP end with an `Xid` event in the binary log**, not
+  with a `COMMIT` query event, and `CREATE TABLE ... SELECT` is logged as
+  `CREATE TABLE ... START TRANSACTION`, its rows and an `Xid` event.
+- **End every ALTER TABLE before the upgrade**: an ALTER TABLE in place that
+  did not end on a server of beta 6 (it stopped in the middle of it) is not
+  undone by beta 7, its log has another format.
+- New files in the data directory: `warp_xa.log`, and `warp_ddl.<n>.log`
+  while a DDL statement runs.
+
+### New features
+
+- **Atomic DDL** (`d462fdb00d1`). `CREATE TABLE`, `DROP TABLE`,
+  `RENAME TABLE`, `TRUNCATE TABLE` and `ALTER TABLE` (a copy, or in place) of
+  a WARP table are committed or rolled back as a whole, with the data
+  dictionary and the binary log, also when the server stops in the middle.
+  - What a statement does to the directory of a table is written to a DDL
+    log (`warp_ddl.<n>.log`) before it is done, and is done in a way that can
+    be undone: the directory of a dropped table gets another name and is
+    removed when the transaction commits. The directories are renamed and
+    removed with the calls of the file system, not with `mv` and `rm` of a
+    shell.
+  - WARP takes part in the transaction of the statement
+    (`HTON_SUPPORTS_ATOMIC_DDL`) in two phases. When the server starts, a
+    statement that was not prepared is undone, one that was committed is
+    finished, and for one that was prepared the transaction coordinator of the
+    server (the binary log, or `tc.log`) says which.
+  - A `RENAME TABLE` of several tables, a `CREATE TABLE ... SELECT` and an
+    `ALTER TABLE` that fail leave no table, directory or file behind. A
+    `DROP TABLE` of tables of WARP and InnoDB is one statement of the binary
+    log.
+  - With GTIDs, `CREATE TABLE ... SELECT` into a WARP table was refused
+    (`ER_GTID_UNSAFE_CREATE_SELECT`); it is one transaction now.
+  - The ALTER TABLE in place is an operation of the DDL log, it has no log of
+    its own any more.
+  - `warp_atomic_ddl = OFF` (set when the server starts) keeps WARP out of
+    the transaction: every change of a table is logged and committed by
+    itself, the server commits the data dictionary on its own, as before.
+    Temporary tables are not logged.
+- **Two-phase commit of the rows** (`fa8293d62ed`). A transaction that
+  changed rows of WARP is prepared before the binary log (or `tc.log`) has it,
+  and committed after. When the server stops between the two, the transaction
+  is committed when the server starts if the binary log has it, and rolled
+  back if not: the rows of WARP, the rows of InnoDB of the same transaction,
+  the binary log (and so the replicas, the materialized views and RAPID)
+  agree.
+  - The rows of `CREATE TABLE ... SELECT` and of an `ALTER TABLE` that copies
+    the table are prepared and committed with the DDL statement.
+  - A prepare is a record in `warp_xa.log` with the transaction id and the
+    XID; the transaction log of a transaction that deleted rows is synced and
+    kept until the transaction ends.
+  - `warp_sync_commit = OFF`: the prepare of a transaction that only inserted
+    is not synced. It is used after a crash of the server, not after a crash
+    of the system, where such a transaction can be lost as before.
+  - Not tested: `XA PREPARE` of a transaction with WARP rows followed by a
+    crash.
+
+### Tests
+
+- `warp.atomic_ddl`: statements that fail, the binary log, locked tables,
+  temporary tables, `DROP DATABASE`.
+- `warp.atomic_ddl_crash`: the server is killed at four points of the commit
+  of seven DDL statements (28 cases).
+- `warp.atomic_ddl_no_binlog`: the same with `tc.log` (10 cases).
+- `warp.atomic_ddl_off`: `warp_atomic_ddl = OFF`.
+- `warp.xa_rows_crash`: the server is killed when the rows are prepared and
+  before they are committed, for ten transactions (20 cases).
+- The suites: 118 tests of WARP and 16 of RAPID pass on `trunk` and `9.7`.
+
+### New variables and status counters
+
+| Name | Kind | Default |
+|---|---|---|
+| `warp_atomic_ddl` | variable, set at startup | ON |
+| `warp_ddl_pause` | variable, for tests | 0 |
+
 ## WARP 2.0 beta 6 (2026-12-06)
 
 Changes since `v26.10.0-warp-2.0-beta5` (2026-11-17): 11 commits on `trunk`,
