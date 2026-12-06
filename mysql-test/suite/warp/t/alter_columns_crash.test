@@ -1,6 +1,6 @@
 --echo #
 --echo # A server that stops while a WARP table is altered in place: the ALTER
---echo # has a transaction log, and when the server starts the ALTER that did
+--echo # is in the DDL log, and when the server starts the ALTER that did
 --echo # not end is undone.  The table is as it was, with the rows that were
 --echo # written while the ALTER ran.
 --echo #
@@ -25,7 +25,7 @@ connection default;
 --source suite/warp/include/alter_columns_wait_paused.inc
 INSERT INTO t1 VALUES (200001, 1, 'during'), (200002, 2, 'during');
 DELETE FROM t1 WHERE id = 5;
---echo # the files of the new columns and the transaction log of the ALTER
+--echo # the files of the new columns and the DDL log of the ALTER
 --source suite/warp/include/alter_columns_files.inc
 
 --echo # the server is killed
@@ -39,7 +39,7 @@ SELECT * FROM t1 WHERE id IN (4, 5, 6, 200001, 200002) ORDER BY id;
 SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
 --source suite/warp/include/alter_columns_leftovers.inc
 --let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.1.err
---let SEARCH_PATTERN = WARP: the ALTER TABLE of ./test/t1.data that did not end was undone
+--let SEARCH_PATTERN = WARP: the DDL statement of the log warp_ddl.[0-9]+.log that did not end was undone
 --source include/search_pattern.inc
 
 --echo # and it is done again

@@ -1,0 +1,93 @@
+#
+# Atomic DDL of WARP on a server without a binary log: the transaction
+# coordinator of the server is tc.log.  A server that stops when WARP is
+# prepared (warp_ddl_pause = 2) undoes the DDL statement when it starts,
+# one that stops before the commit of WARP (3) finishes it.
+#
+SELECT @@log_bin, @@warp_atomic_ddl;
+@@log_bin	@@warp_atomic_ddl
+0	1
+# before every statement: t1 (id, v, s) with 3 rows and t2 (id, w) with 2
+# rows are tables of WARP, i1 (id) with 2 rows is a table of InnoDB
+#
+# warp_ddl_pause = 2
+#
+# CREATE TABLE t3 (id INT NOT NULL, x DATE) ENGINE=WARP: the server is killed at pause 2
+# Kill and restart
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# DROP TABLE t1, t2, i1: the server is killed at pause 2
+# Kill and restart
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# RENAME TABLE t1 TO t4, t2 TO t1: the server is killed at pause 2
+# Kill and restart
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# ALTER TABLE t1 ADD COLUMN c INT DEFAULT 7, ALGORITHM=COPY: the server is killed at pause 2
+# Kill and restart
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# ALTER TABLE t1 ADD COLUMN d INT DEFAULT 8 FIRST, ALGORITHM=INPLACE: the server is killed at pause 2
+# Kill and restart
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+#
+# warp_ddl_pause = 3
+#
+# CREATE TABLE t3 (id INT NOT NULL, x DATE) ENGINE=WARP: the server is killed at pause 3
+# Kill and restart
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+table t3 (id,x) WARP: 0 rows, sum of id 0
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# DROP TABLE t1, t2, i1: the server is killed at pause 3
+# Kill and restart
+no tables
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# RENAME TABLE t1 TO t4, t2 TO t1: the server is killed at pause 3
+# Kill and restart
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,w) WARP: 2 rows, sum of id 30
+table t4 (id,v,s) WARP: 3 rows, sum of id 6
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# ALTER TABLE t1 ADD COLUMN c INT DEFAULT 7, ALGORITHM=COPY: the server is killed at pause 3
+# Kill and restart
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (id,v,s,c) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# ALTER TABLE t1 ADD COLUMN d INT DEFAULT 8 FIRST, ALGORITHM=INPLACE: the server is killed at pause 3
+# Kill and restart
+table i1 (id) InnoDB: 2 rows, sum of id 3
+table t1 (d,id,v,s) WARP: 3 rows, sum of id 6
+table t2 (id,w) WARP: 2 rows, sum of id 30
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0
+# rows are written and committed, in one transaction with InnoDB too
+BEGIN;
+INSERT INTO t1 (id) VALUES (2000);
+INSERT INTO i1 VALUES (2000);
+COMMIT;
+BEGIN;
+INSERT INTO t1 (id) VALUES (3000);
+ROLLBACK;
+table i1 (id) InnoDB: 4 rows, sum of id 3003
+table t1 (d,id,v,s) WARP: 5 rows, sum of id 3006
+table t2 (id,w) WARP: 3 rows, sum of id 1030
+DROP TABLE IF EXISTS t1, t2, t3, t4, t5, i1;
+Warnings:
+Note	1051	Unknown table 'test.t3'
+Note	1051	Unknown table 'test.t4'
+Note	1051	Unknown table 'test.t5'
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0

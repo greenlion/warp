@@ -35,7 +35,7 @@ columns_t1	different_columns
 5	0
 rows_t1	rows_t2	different_rows
 199800	199800	0
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 SELECT COUNT(*), SUM(n1) FROM t1 WHERE n1 = 7;
 COUNT(*)	SUM(n1)
 199800	1398600
@@ -141,7 +141,7 @@ columns_t1	different_columns
 32	0
 rows_t1	rows_t2	different_rows
 199797	199797	0
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 SELECT a_tiny, id, a_small, a_medium, v, a_big, a_ubig, s, d, n1, n2, a_float, a_double, a_dec, a_dec0, a_char, a_varchar, a_empty, a_implicit, HEX(a_binary) AS hex_binary, a_date, a_datetime, a_time, a_timestamp, a_year, a_enum, a_enum_null, a_set, a_bit + 0 AS bit_value, a_text, a_blob, a_json FROM t1 WHERE id IN (6, 300001) ORDER BY id;
 a_tiny	-5
 id	6
@@ -239,7 +239,7 @@ columns_t1	different_columns
 28	0
 rows_t1	rows_t2	different_rows
 199797	199797	0
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 SELECT COUNT(*) FROM t1 FORCE INDEX (k_id) WHERE id BETWEEN 100 AND 199;
 COUNT(*)
 100
@@ -266,7 +266,7 @@ columns_t1	different_columns
 27	0
 rows_t1	rows_t2	different_rows
 199797	199797	0
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 SHOW CREATE TABLE t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
@@ -342,7 +342,7 @@ columns_t1	different_columns
 28	0
 rows_t1	rows_t2	different_rows
 199794	199794	0
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 DROP TABLE t1, t2;
 #
 # UNIQUE and PRIMARY KEY columns that move are still checked, and a table
@@ -431,7 +431,7 @@ ALTER TABLE t1 MODIFY COLUMN v INT NOT NULL, ALGORITHM=INPLACE;
 ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
 ALTER TABLE t1 ADD COLUMN x VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, ALGORITHM=INPLACE;
 ERROR HY000: Table storage engine for 'Unsupported character set or collation for column (only binary strings and case sensitive and binary collations of character sets without NUL bytes are supported): x' doesn't have this option
-files of the ALTER TABLE that are left: 0, transaction logs: 0
+files of the ALTER TABLE that are left: 0, DDL logs: 0
 SELECT * FROM t1 ORDER BY id;
 id	v
 1	10

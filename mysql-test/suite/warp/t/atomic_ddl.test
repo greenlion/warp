@@ -1,0 +1,135 @@
+--echo #
+--echo # Atomic DDL of WARP: a DDL statement on a WARP table, the change of the
+--echo # data dictionary and the binary log are one transaction.  A statement
+--echo # that fails leaves nothing behind, the tables are as they were.
+--echo #
+--source include/have_log_bin.inc
+
+SELECT @@warp_atomic_ddl;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL warp_atomic_ddl = OFF;
+SELECT transactions, xa FROM information_schema.engines WHERE engine = 'WARP';
+
+CREATE TABLE t1 (id INT NOT NULL, v INT, s VARCHAR(20), PRIMARY KEY (id)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO t1 VALUES (1, 10, 'one'), (2, 20, 'two'), (3, 300, 'three');
+CREATE TABLE t2 (id INT NOT NULL, w INT) ENGINE=WARP;
+INSERT INTO t2 VALUES (10, 1), (20, 2);
+CREATE TABLE i1 (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO i1 VALUES (1), (2);
+--source suite/warp/include/atomic_ddl_leftovers.inc
+
+--echo #
+--echo # RENAME TABLE of several tables: the second rename fails, the first one
+--echo # is undone
+--echo #
+--error ER_TABLE_EXISTS_ERROR
+RENAME TABLE t1 TO t3, t2 TO i1;
+--source suite/warp/include/atomic_ddl_tables.inc
+--error ER_NO_SUCH_TABLE
+RENAME TABLE t1 TO t3, t3 TO t4, missing TO t5;
+--source suite/warp/include/atomic_ddl_tables.inc
+RENAME TABLE t1 TO t3, t2 TO t1, t3 TO t2;
+--source suite/warp/include/atomic_ddl_tables.inc
+RENAME TABLE t1 TO t3, t2 TO t1, t3 TO t2;
+--source suite/warp/include/atomic_ddl_leftovers.inc
+
+--echo #
+--echo # CREATE TABLE ... SELECT that fails when it has written rows: there is no
+--echo # table
+--echo #
+--error ER_DUP_ENTRY
+CREATE TABLE t3 (id INT NOT NULL, PRIMARY KEY (id)) ENGINE=WARP
+  SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 1;
+--error ER_SUBQUERY_NO_1_ROW
+CREATE TABLE t3 ENGINE=WARP
+  SELECT id, IF(id = 3, (SELECT id FROM i1), v) AS v FROM t1;
+--source suite/warp/include/atomic_ddl_tables.inc
+--source suite/warp/include/atomic_ddl_leftovers.inc
+--echo # the statement, its rows and its commit are one transaction of the binary log
+--let $binlog_file = query_get_value(SHOW BINARY LOG STATUS, File, 1)
+--let $binlog_start = query_get_value(SHOW BINARY LOG STATUS, Position, 1)
+CREATE TABLE t3 ENGINE=WARP SELECT id, v * 2 AS twice FROM t1 WHERE id < 3;
+--replace_regex /xid=[0-9]+/xid=#/ /GTID_NEXT= '.*'/GTID_NEXT= #/ /table_id: [0-9]+/table_id: #/
+--replace_column 2 # 5 #
+--disable_query_log
+--eval SHOW BINLOG EVENTS IN '$binlog_file' FROM $binlog_start
+--enable_query_log
+SELECT * FROM t3 ORDER BY id;
+
+--echo #
+--echo # ALTER TABLE that copies the rows and fails: the table is as it was
+--echo #
+--error ER_WARN_DATA_OUT_OF_RANGE
+ALTER TABLE t1 MODIFY v TINYINT;
+--error ER_DUP_ENTRY
+ALTER TABLE t1 ADD COLUMN u INT NOT NULL DEFAULT 1, ADD UNIQUE KEY k_u (u), ALGORITHM=COPY;
+--source suite/warp/include/atomic_ddl_tables.inc
+--source suite/warp/include/atomic_ddl_leftovers.inc
+--echo # and one that does not fail
+ALTER TABLE t1 MODIFY v BIGINT, ADD COLUMN c INT DEFAULT 5, ALGORITHM=COPY;
+ALTER TABLE t1 ADD COLUMN d INT DEFAULT 6 FIRST, ALGORITHM=INPLACE;
+SELECT * FROM t1 ORDER BY id;
+ALTER TABLE i1 ENGINE=WARP;
+ALTER TABLE t2 ENGINE=InnoDB;
+--source suite/warp/include/atomic_ddl_tables.inc
+ALTER TABLE i1 ENGINE=InnoDB;
+ALTER TABLE t2 ENGINE=WARP;
+--source suite/warp/include/atomic_ddl_tables.inc
+--source suite/warp/include/atomic_ddl_leftovers.inc
+
+--echo #
+--echo # TRUNCATE TABLE, and the DDL statements of a session that has locked tables
+--echo #
+TRUNCATE TABLE t3;
+INSERT INTO t3 VALUES (7, 70);
+LOCK TABLES t1 WRITE, t3 WRITE;
+TRUNCATE TABLE t3;
+ALTER TABLE t1 DROP COLUMN d, ALGORITHM=INPLACE;
+ALTER TABLE t1 DROP COLUMN c, ALGORITHM=COPY;
+INSERT INTO t3 VALUES (8, 80);
+UNLOCK TABLES;
+--source suite/warp/include/atomic_ddl_tables.inc
+
+--echo #
+--echo # A DDL statement commits the transaction of the session
+--echo #
+BEGIN;
+INSERT INTO t1 VALUES (4, 40, 'four');
+INSERT INTO i1 VALUES (3);
+CREATE TABLE t4 (id INT NOT NULL) ENGINE=WARP;
+ROLLBACK;
+--source suite/warp/include/atomic_ddl_tables.inc
+
+--echo #
+--echo # Temporary tables are not logged
+--echo #
+CREATE TEMPORARY TABLE tmp1 (id INT NOT NULL, v INT) ENGINE=WARP;
+INSERT INTO tmp1 VALUES (1, 1), (2, 2);
+ALTER TABLE tmp1 ADD COLUMN c INT DEFAULT 3;
+SELECT * FROM tmp1 ORDER BY id;
+TRUNCATE TABLE tmp1;
+SELECT COUNT(*) FROM tmp1;
+DROP TEMPORARY TABLE tmp1;
+
+--echo #
+--echo # DROP TABLE of tables of two engines is one statement of the binary log,
+--echo # and DROP DATABASE removes the tables of WARP
+--echo #
+--let $binlog_start = query_get_value(SHOW BINARY LOG STATUS, Position, 1)
+DROP TABLE t1, i1, t4;
+--replace_regex /xid=[0-9]+/xid=#/ /GTID_NEXT= '.*'/GTID_NEXT= #/
+--replace_column 2 # 5 #
+--disable_query_log
+--eval SHOW BINLOG EVENTS IN '$binlog_file' FROM $binlog_start
+--enable_query_log
+--error ER_BAD_TABLE_ERROR
+DROP TABLE t2, t3, missing;
+--source suite/warp/include/atomic_ddl_tables.inc
+CREATE DATABASE atomic_db;
+CREATE TABLE atomic_db.t1 (id INT NOT NULL) ENGINE=WARP;
+CREATE TABLE atomic_db.t2 (id INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO atomic_db.t1 VALUES (1);
+DROP DATABASE atomic_db;
+DROP TABLE t2, t3;
+--source suite/warp/include/atomic_ddl_tables.inc
+--source suite/warp/include/atomic_ddl_leftovers.inc

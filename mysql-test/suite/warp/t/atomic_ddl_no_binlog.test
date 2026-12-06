@@ -1,0 +1,48 @@
+--echo #
+--echo # Atomic DDL of WARP on a server without a binary log: the transaction
+--echo # coordinator of the server is tc.log.  A server that stops when WARP is
+--echo # prepared (warp_ddl_pause = 2) undoes the DDL statement when it starts,
+--echo # one that stops before the commit of WARP (3) finishes it.
+--echo #
+--source include/not_valgrind.inc
+
+SELECT @@log_bin, @@warp_atomic_ddl;
+--let $ddl_no_binlog = 1
+--echo # before every statement: t1 (id, v, s) with 3 rows and t2 (id, w) with 2
+--echo # rows are tables of WARP, i1 (id) with 2 rows is a table of InnoDB
+
+--let $ddl_pause = 2
+while ($ddl_pause <= 3)
+{
+  --echo #
+  --echo # warp_ddl_pause = $ddl_pause
+  --echo #
+  --let $ddl = CREATE TABLE t3 (id INT NOT NULL, x DATE) ENGINE=WARP
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl = DROP TABLE t1, t2, i1
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl = RENAME TABLE t1 TO t4, t2 TO t1
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl = ALTER TABLE t1 ADD COLUMN c INT DEFAULT 7, ALGORITHM=COPY
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl = ALTER TABLE t1 ADD COLUMN d INT DEFAULT 8 FIRST, ALGORITHM=INPLACE
+  --source suite/warp/include/atomic_ddl_crash.inc
+  --inc $ddl_pause
+}
+--echo # rows are written and committed, in one transaction with InnoDB too
+BEGIN;
+INSERT INTO t1 (id) VALUES (2000);
+--disable_warnings
+INSERT INTO i1 VALUES (2000);
+--enable_warnings
+COMMIT;
+BEGIN;
+INSERT INTO t1 (id) VALUES (3000);
+ROLLBACK;
+--source suite/warp/include/atomic_ddl_tables.inc
+DROP TABLE IF EXISTS t1, t2, t3, t4, t5, i1;
+--source suite/warp/include/atomic_ddl_leftovers.inc

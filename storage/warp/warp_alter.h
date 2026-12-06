@@ -107,8 +107,10 @@ struct warp_alter_ctx {
   std::string data_dir;
   /* next to the data directory, FastBit does not see it as a partition */
   std::string stage_dir;
-  std::string log_name;
-  int log_fd = -1;
+  /* the DDL log that has the ALTER, and the log if it is not the one of
+     the transaction of the statement */
+  warp_ddl_log *log = nullptr;
+  std::unique_ptr<warp_ddl_log> own_log;
   warp_alter_positions positions;
   /* the columns that are added, by their new position */
   std::vector<uint> added;
@@ -394,103 +396,51 @@ static bool warp_alter_finish_table(const std::string &data_dir, warp_alter_fini
   return ok;
 }
 
-/* The log of an ALTER: alter_marker, the length of the name of the data
-   directory of the table and the name, the number of columns of the table
-   and their new positions, and the number of columns of the new definition.
-   It is on disk before the ALTER changes anything. */
-static bool warp_alter_open_log(warp_alter_ctx *ctx) {
-  ctx->log_name = std::to_string(warp_state->get_next_trx_id()) + ".txlog";
-  ctx->log_fd = ::open(ctx->log_name.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
-  if(ctx->log_fd < 0) return false;
-  const uint32_t length = (uint32_t)ctx->data_dir.size();
-  std::string record(1, alter_marker);
-  record.append((const char *)&length, sizeof(length));
-  record.append(ctx->data_dir);
-  const uint32_t old_count = (uint32_t)ctx->positions.new_position.size();
-  record.append((const char *)&old_count, sizeof(old_count));
-  for(int to : ctx->positions.new_position) {
-    const int32_t value = to;
-    record.append((const char *)&value, sizeof(value));
+/* The ALTER is an operation of the DDL log (warp_ddl.h): it is in the log,
+   and on disk, before the ALTER changes anything.  The log is the one of
+   the transaction of the statement, which ends the ALTER when it commits or
+   rolls back, or (warp_atomic_ddl = OFF) a log of the ALTER alone. */
+static bool warp_alter_open_log(THD *thd, warp_alter_ctx *ctx) {
+  if(my_atomic_ddl && thd != nullptr) {
+    ctx->log = warp_ddl_session_log(thd);
+  } else {
+    ctx->own_log.reset(new warp_ddl_log);
+    ctx->log = ctx->own_log.get();
   }
-  const uint32_t new_count = (uint32_t)ctx->positions.old_position.size();
-  record.append((const char *)&new_count, sizeof(new_count));
-  if(::write(ctx->log_fd, record.data(), record.size()) != (ssize_t)record.size() ||
-     fsync(ctx->log_fd) != 0) {
-    return false;
-  }
-  warp_alter_sync_dir(".");
-  return true;
+  return warp_ddl_alter(ctx->log, ctx->data_dir, ctx->positions.new_position,
+                        (uint32_t)ctx->positions.old_position.size());
 }
 
-/* every file has its new name: the change is not undone from now on */
-static bool warp_alter_log_commit(warp_alter_ctx *ctx) {
-  return ctx->log_fd >= 0 &&
-         ::write(ctx->log_fd, &alter_commit_marker, 1) == 1 &&
-         fsync(ctx->log_fd) == 0;
-}
-
-static void warp_alter_close_log(warp_alter_ctx *ctx) {
-  if(ctx->log_fd >= 0) {
-    ::close(ctx->log_fd);
-    ctx->log_fd = -1;
-  }
-  if(!ctx->log_name.empty()) {
-    if(unlink(ctx->log_name.c_str()) != 0 && errno != ENOENT) {
-      sql_print_error("WARP: could not remove transaction log %s", ctx->log_name.c_str());
-    }
-    ctx->log_name.clear();
-  }
-}
-
-/* Called when the server starts, before the transaction logs are removed:
-   the ALTERs that the logs describe did not end.  They are undone, or what
-   they left is deleted if they were committed. */
-static void warp_alter_recover_log(const char *log_name) {
-  FILE *log = fopen(log_name, "rb");
-  if(log == NULL) return;
-  char marker = 0;
-  uint32_t length = 0;
-  uint32_t old_count = 0;
-  uint32_t new_count = 0;
-  std::string data_dir;
-  std::vector<int> new_position;
-  bool is_alter = fread(&marker, 1, 1, log) == 1 && marker == alter_marker &&
-                  fread(&length, sizeof(length), 1, log) == 1 && length > 0 &&
-                  length < 65536;
-  if(is_alter) {
-    data_dir.resize(length);
-    is_alter = fread(&data_dir[0], 1, length, log) == length &&
-               fread(&old_count, sizeof(old_count), 1, log) == 1 && old_count <= 65536;
-  }
-  for(uint32_t k = 0; is_alter && k < old_count; ++k) {
-    int32_t to = -1;
-    is_alter = fread(&to, sizeof(to), 1, log) == 1;
-    new_position.push_back(to);
-  }
-  if(is_alter) {
-    is_alter = fread(&new_count, sizeof(new_count), 1, log) == 1 && new_count <= 65536;
-  }
-  if(!is_alter) {
-    /* the log of a transaction, or a log that was not written whole: the
-       ALTER had not changed anything */
-    fclose(log);
-    return;
-  }
-  const bool committed = fread(&marker, 1, 1, log) == 1 && marker == alter_commit_marker;
-  fclose(log);
+/* The end of an ALTER, for the DDL log: the files that the ALTER removed
+   are deleted (commit), or the directories are put back as they were.  Can
+   be done again. */
+static bool warp_ddl_alter_finish(const std::string &data_dir, bool commit,
+                                  const std::vector<int> &new_position,
+                                  uint32_t new_count) {
   warp_alter_positions positions;
   positions.set(new_position, new_count);
-  const bool ok = warp_alter_finish_table(
-      data_dir, committed ? WARP_ALTER_CLEAN : WARP_ALTER_UNDO, positions);
-  std::error_code ec;
-  std::filesystem::remove_all(data_dir + ".alter", ec);
-  if(ok) {
-    sql_print_information("WARP: the ALTER TABLE of %s that did not end was %s",
-                          data_dir.c_str(), committed ? "completed" : "undone");
-  } else {
-    sql_print_error("WARP: the ALTER TABLE of %s that did not end could not be %s",
-                    data_dir.c_str(), committed ? "completed" : "undone");
+  bool ok;
+  {
+    warp_table_write_lock table_lock(data_dir.c_str());
+    ok = warp_alter_finish_table(data_dir, commit ? WARP_ALTER_CLEAN : WARP_ALTER_UNDO,
+                                 positions);
+    /* the FastBit cache is kept by file name */
+    ibis::fileManager::instance().flushDir(data_dir.c_str());
   }
+  const std::string stage_dir = data_dir + ".alter";
+  ibis::fileManager::instance().flushDir(stage_dir.c_str());
+  std::error_code ec;
+  std::filesystem::remove_all(stage_dir, ec);
+  static const std::string suffix(".data");
+  if(data_dir.size() > suffix.size()) {
+    forget_partitions(data_dir.substr(0, data_dir.size() - suffix.size()).c_str());
+  }
+  if(ok) {
+    /* purge and merge work on the table again */
+    std::lock_guard<std::mutex> guard(warp_rewrite_mtx);
+    warp_altering_tables.erase(data_dir);
+  }
+  return ok;
 }
 
 /* The values of a column of the seed partition (one row), for the rows of a
@@ -676,21 +626,35 @@ static bool warp_alter_prepare_dir(warp_alter_ctx *ctx, const std::string &dir,
   return true;
 }
 
-/* the ALTER is over: its log, its files and its registration go away */
-static void warp_alter_end(warp_alter_ctx *ctx) {
+/* The handler is done with the ALTER.  With a log of its own the ALTER ends
+   here: it is committed, or undone.  With the log of the transaction it
+   ends when the transaction does, and the table stays registered as being
+   altered until then. */
+static void warp_alter_end(warp_alter_ctx *ctx, bool commit) {
   if(ctx == nullptr) return;
   if(ctx->seed) {
     ctx->seed.reset();
   }
   ibis::fileManager::instance().flushDir(ctx->stage_dir.c_str());
-  std::error_code ec;
-  std::filesystem::remove_all(ctx->stage_dir, ec);
-  warp_alter_close_log(ctx);
-  if(ctx->registered) {
+  if(ctx->own_log) {
+    if(ctx->own_log->ops.empty()) {
+      /* the ALTER is not in the log: nothing was changed */
+      std::error_code ec;
+      std::filesystem::remove_all(ctx->stage_dir, ec);
+      std::lock_guard<std::mutex> guard(warp_rewrite_mtx);
+      warp_altering_tables.erase(ctx->data_dir);
+    } else {
+      warp_ddl_finish(ctx->own_log.get(), commit);
+    }
+    ctx->own_log.reset();
+  } else if(ctx->log == nullptr || ctx->log->ops.empty()) {
+    std::error_code ec;
+    std::filesystem::remove_all(ctx->stage_dir, ec);
     std::lock_guard<std::mutex> guard(warp_rewrite_mtx);
     warp_altering_tables.erase(ctx->data_dir);
-    ctx->registered = false;
   }
+  ctx->log = nullptr;
+  ctx->registered = false;
 }
 
 /* Are the columns of the table changed in a way that is done in place?
@@ -746,7 +710,7 @@ bool ha_warp::prepare_inplace_alter_table(TABLE *altered_table,
     return false;
   }
   if(alter_ctx != nullptr) {
-    warp_alter_end(alter_ctx);
+    warp_alter_end(alter_ctx, false);
     delete alter_ctx;
     alter_ctx = nullptr;
   }
@@ -785,7 +749,7 @@ bool ha_warp::prepare_inplace_alter_table(TABLE *altered_table,
     warp_altering_tables.insert(ctx->data_dir);
     ctx->registered = true;
   }
-  if(!warp_alter_open_log(ctx.get())) {
+  if(!warp_alter_open_log(table->in_use, ctx.get())) {
     failure = "WARP: could not write the transaction log of the ALTER TABLE";
   }
 
@@ -803,7 +767,7 @@ bool ha_warp::prepare_inplace_alter_table(TABLE *altered_table,
       } else if(definition.create_writer(altered_table)) {
         /* create_writer has reported the column that is not supported */
         definition.share = nullptr;
-        warp_alter_end(ctx.get());
+        warp_alter_end(ctx.get(), false);
         return true;
       } else if(!definition.writer->writeMetaData(ctx->stage_dir.c_str())) {
         failure = "WARP: could not write the metadata of the ALTER TABLE";
@@ -851,7 +815,7 @@ bool ha_warp::prepare_inplace_alter_table(TABLE *altered_table,
     failure = "WARP: could not read the metadata of the ALTER TABLE";
   }
   if(failure != nullptr) {
-    warp_alter_end(ctx.get());
+    warp_alter_end(ctx.get(), false);
     my_error(ER_INTERNAL_ERROR, MYF(0), failure);
     return true;
   }
@@ -903,9 +867,9 @@ bool ha_warp::commit_inplace_alter_table(TABLE *, Alter_inplace_info *,
   std::unique_ptr<warp_alter_ctx> owner(ctx);
 
   if(!commit) {
-    /* only the files of the new columns are there, nothing reads them */
-    warp_alter_finish_table(ctx->data_dir, WARP_ALTER_UNDO, ctx->positions);
-    warp_alter_end(ctx);
+    /* only the files of the new columns are there, nothing reads them: they
+       are removed here, or when the transaction is rolled back */
+    warp_alter_end(ctx, false);
     return false;
   }
 
@@ -952,28 +916,14 @@ bool ha_warp::commit_inplace_alter_table(TABLE *, Alter_inplace_info *,
     if(failure.empty()) {
       warp_alter_pause(table->in_use, 2, "WARP: ALTER TABLE is paused before its commit record");
     }
-    /* the commit record: the change is not undone any more */
-    if(failure.empty() && !warp_alter_log_commit(ctx)) {
-      failure = "WARP: could not write the transaction log of the ALTER TABLE";
-    }
-    if(!failure.empty()) {
-      if(!warp_alter_finish_table(ctx->data_dir, WARP_ALTER_UNDO, ctx->positions)) {
-        sql_print_error("WARP: the ALTER TABLE of %s could not be undone, it is undone "
-                        "when the server starts", ctx->data_dir.c_str());
-        /* the log stays */
-        ctx->log_name.clear();
-      }
-    } else if(!warp_alter_finish_table(ctx->data_dir, WARP_ALTER_CLEAN, ctx->positions)) {
-      /* C: the files that were removed are deleted */
-      sql_print_error("WARP: files of the ALTER TABLE of %s could not be removed, they "
-                      "are removed when the server starts", ctx->data_dir.c_str());
-      ctx->log_name.clear();
-    }
     /* the FastBit cache is kept by file name, and the files have other
        names now */
     ibis::fileManager::instance().flushDir(ctx->data_dir.c_str());
   }
-  warp_alter_end(ctx);
+  /* The commit record and the removal of the old files (C): now, with a
+     log of the ALTER alone, or when the transaction of the statement
+     commits.  An ALTER that failed is undone the same way. */
+  warp_alter_end(ctx, failure.empty());
   forget_partitions(share->table_name.c_str());
   if(!failure.empty()) {
     my_error(ER_INTERNAL_ERROR, MYF(0), failure.c_str());
