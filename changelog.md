@@ -2,8 +2,8 @@
 
 ## WARP 2.0 beta 7 (2026-12-06)
 
-Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 6 commits on
-`trunk`, through `fcd573a555c`. Every change is also on the `9.7` branch.
+Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 7 commits on
+`trunk`, through `2cf4877acdc`. Every change is also on the `9.7` branch.
 
 ### Highlights
 
@@ -154,6 +154,18 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 6 commits on
   default schema, reads the view; its columns have the names of the
   statement. A statement that differs in anything else is not answered by
   the view itself, only its common table expressions and derived tables are.
+- **The standard deviation and the variance are maintained with deltas**
+  (`2cf4877acdc`). `STD`, `STDDEV`, `STDDEV_POP`, `STDDEV_SAMP`, `VARIANCE`, `VAR_POP`
+  and `VAR_SAMP` of integers and of `DECIMAL` values of up to 13 digits are
+  computed from the number of the values, their sum and the sum of their
+  squares, which the view keeps. A view with these functions was changed by
+  computing its changed groups again from the base tables, which were locked
+  meanwhile; it is now changed by adding the changes of the rows, as a view
+  with `SUM` and `COUNT`. The values of `FLOAT` and `DOUBLE` columns, and of
+  longer numbers, are computed again as before. The query rewrite answers
+  these functions from the same columns, also for coarser groups. A view
+  that was made before has to be dropped and made again to be maintained
+  this way.
 - **Fix**: the daemon forgot that a view had to be refreshed (a view that is
   SYNCHRONOUS again after `ALTER MATERIALIZED VIEW`) when the list of the
   views changed again before the refresh was done.
@@ -192,6 +204,8 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 6 commits on
 - `warp.mview_cte_sync_refresh`: TRUNCATE TABLE, REFRESH MANUAL and back, a
   restart and a killed server.
 - `warp.mview_cte_rewrite`: the query rewrite with hidden views.
+- `warp.mview_sync_stddev_innodb`, `_warp`: the standard deviation and the
+  variance through changes, NULL values, groups of one row and of none.
 - The suites: 127 tests of WARP and 16 of RAPID pass on `trunk` and `9.7`.
 
 ### New variables and status counters
