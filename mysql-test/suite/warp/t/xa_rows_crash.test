@@ -1,0 +1,85 @@
+--echo #
+--echo # Two-phase commit of the rows of WARP.  A transaction that changed rows
+--echo # of WARP is prepared before the binary log has it, and committed after.
+--echo # A server that stops when the rows are prepared (warp_ddl_pause = 5)
+--echo # rolls the transaction back when it starts: the binary log does not
+--echo # have it.  One that stops before the commit of the rows (6) commits it:
+--echo # the binary log has it.  WARP, InnoDB, the data dictionary and the
+--echo # binary log agree.
+--echo #
+--source include/not_valgrind.inc
+--source include/have_log_bin.inc
+
+--echo # before every transaction: t1 (id, v, s) with 3 rows and t2 (id, w) with 2
+--echo # rows are tables of WARP, i1 (id) with 2 rows is a table of InnoDB
+
+--let $ddl_pause = 5
+while ($ddl_pause <= 6)
+{
+  --echo #
+  --echo # warp_ddl_pause = $ddl_pause
+  --echo #
+  --echo # a statement of WARP alone
+  --let $ddl = INSERT INTO t1 VALUES (4, 40, 'four'), (5, 50, 'five')
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl = DELETE FROM t1 WHERE id >= 2
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl = UPDATE t1 SET id = id + 100 WHERE id <> 2
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --echo # a transaction of WARP and InnoDB
+  --let $ddl_before1 = BEGIN
+  --let $ddl_before2 = INSERT INTO t1 VALUES (4, 40, 'four')
+  --let $ddl_before3 = INSERT INTO i1 VALUES (4)
+  --let $ddl = COMMIT
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl_before1 = BEGIN
+  --let $ddl_before2 = DELETE FROM t1 WHERE id = 1
+  --let $ddl_before3 = UPDATE t2 SET id = id + 1
+  --let $ddl = COMMIT
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --echo # the rows of a DDL statement
+  --let $ddl = CREATE TABLE t5 ENGINE=WARP SELECT id, id * 2 AS twice FROM i1
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl = CREATE TABLE t5 ENGINE=WARP SELECT id, v FROM t1 WHERE id > 1
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl = ALTER TABLE t1 ADD COLUMN c INT DEFAULT 7, ALGORITHM=COPY
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --echo # warp_sync_commit = OFF: the rows are written without waiting for the disk
+  --let $ddl_sync_commit_off = 1
+  --let $ddl_before1 = BEGIN
+  --let $ddl_before2 = INSERT INTO t1 VALUES (4, 40, 'four')
+  --let $ddl_before3 = INSERT INTO i1 VALUES (4)
+  --let $ddl = COMMIT
+  --source suite/warp/include/atomic_ddl_crash.inc
+
+  --let $ddl = INSERT INTO t2 VALUES (30, 3)
+  --source suite/warp/include/atomic_ddl_crash.inc
+  --let $ddl_sync_commit_off = 0
+  --inc $ddl_pause
+}
+
+--echo #
+--echo # The prepare log is emptied by the transactions that end
+--echo #
+INSERT INTO t1 VALUES (7, 70, 'seven');
+BEGIN;
+DELETE FROM t1 WHERE id = 7;
+ROLLBACK;
+SELECT COUNT(*) FROM t1 WHERE id = 7;
+--source include/restart_mysqld.inc
+SELECT COUNT(*) FROM t1 WHERE id = 7;
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN = WARP: the transaction [0-9]+ that was prepared was committed
+--source include/search_pattern.inc
+--let SEARCH_PATTERN = WARP: the transaction [0-9]+ that was prepared was rolled back
+--source include/search_pattern.inc
+DROP TABLE IF EXISTS t1, t2, t3, t4, t5, i1;
+--source suite/warp/include/atomic_ddl_leftovers.inc

@@ -900,6 +900,7 @@ static void forget_partitions(const char *table_name) {
 
 #include "warp_purge.h"
 #include "warp_ddl.h"
+#include "warp_xa.h"
 
 static int show_warp_purged_rows(MYSQL_THD, SHOW_VAR *var, char *buff) {
   var->type = SHOW_LONGLONG;
@@ -8753,6 +8754,12 @@ void warp_trx::open_log() {
    autocommit statement, for example) must not stay on the list of open
    transactions, others would wait for it */
 warp_trx::~warp_trx() {
+  /* a prepared transaction that ends without commit or rollback (a failed
+     autocommit statement) is rolled back */
+  if(xa_prepared) {
+    warp_xa_done(trx_id);
+    xa_prepared = false;
+  }
   close_log();
   if(open_registered && warp_state != NULL) {
     warp_state->unregister_open_trx(trx_id);
@@ -8994,13 +9001,17 @@ void warp_trx::commit() {
      committed at once, its bit is written to the commit bitmap when its rows
      are durable (warp_global_data::sync_round).  A crash of the system loses
      it whole: its rows are not committed. */
-  if(wrote_relaxed && !has_deletes) {
+  if(wrote_relaxed && !has_deletes && !xa_durable) {
     commit_mtx.lock();
     warp_state->add_pending_commit(trx_id);
     warp_state->open_trx.erase(trx_id);
     open_registered = false;
     close_log();
     commit_mtx.unlock();
+    if(xa_prepared) {
+      warp_xa_done(trx_id);
+      xa_prepared = false;
+    }
     return;
   }
 
@@ -9046,6 +9057,11 @@ void warp_trx::commit() {
   commit_mtx.lock();
   close_log();
   commit_mtx.unlock();
+  /* the bit of the transaction is in the commit bitmap, and on disk */
+  if(xa_prepared) {
+    warp_xa_done(trx_id);
+    xa_prepared = false;
+  }
 }
 
 // used when a transaction or statement rolls back
@@ -9145,6 +9161,10 @@ void warp_trx::rollback(bool all) {
      inversion. */
   if(all != ROLLBACK_STATEMENT) {
     warp_state->free_locks(this);
+    if(xa_prepared) {
+      warp_xa_done(trx_id);
+      xa_prepared = false;
+    }
   }
 }
 
@@ -9410,8 +9430,15 @@ static int warp_commit_rows(handlerton* hton, THD *thd, bool commit_trx);
 /* The rows first, then the DDL statement of the transaction (warp_ddl.h):
    the directories that it dropped are removed. */
 int warp_commit(handlerton* hton, THD *thd, bool commit_trx) {
-  const int rc = warp_commit_rows(hton, thd, commit_trx);
   warp_ddl_session *ddl = warp_ddl_find(thd);
+  if(ddl != nullptr && warp_ddl_is_end(ddl, commit_trx) && !ddl->log.ops.empty()) {
+    warp_ddl_pause(thd, 3);
+  }
+  warp_trx *rows = warp_get_trx(hton, thd);
+  if(rows != NULL && rows->xa_prepared && (commit_trx || rows->autocommit)) {
+    warp_ddl_pause(thd, 6);
+  }
+  const int rc = warp_commit_rows(hton, thd, commit_trx);
   if(ddl != nullptr && warp_ddl_is_end(ddl, commit_trx)) {
     warp_ddl_end_session(thd, true);
   }
@@ -9689,6 +9716,11 @@ static void remove_stale_trx_logs() {
     if(!is_trx_log_name(ent->d_name)) {
       continue;
     }
+    /* the log of a transaction that is prepared (warp_xa.h) has the rows
+       that it deleted */
+    if(warp_xa_keeps_log(ent->d_name)) {
+      continue;
+    }
     if(unlink(ent->d_name) != 0 && errno != ENOENT) {
       sql_print_error("Could not remove transaction log %s", ent->d_name);
     }
@@ -9727,6 +9759,8 @@ warp_global_data::warp_global_data() {
      deletions associated with those transactions will be rolled back
      automatically when the bitmaps are opened (the logs of the bitmaps have
      other names and are used for that). */
+  /* the transactions that were prepared keep their logs */
+  warp_xa_read();
   remove_stale_trx_logs();
   /* the DDL statements that did not end are finished or undone */
   warp_ddl_recover();
@@ -9768,6 +9802,10 @@ warp_global_data::warp_global_data() {
     assert(false);
   }
   
+  /* the transactions that were prepared and did not end are in doubt, the
+     server commits them or rolls them back (warp_xa.h) */
+  warp_xa_recover(this);
+
   // if tables are an older version on disk, proceed with upgrade process
   if(on_disk_version != WARP_VERSION) {
      if(!warp_upgrade_tables(on_disk_version)) {
