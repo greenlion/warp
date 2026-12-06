@@ -92,6 +92,14 @@ static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *
 static xa_status_code warp_commit_by_xid(handlerton *, XID *xid);
 static xa_status_code warp_rollback_by_xid(handlerton *, XID *xid);
 static void warp_replace_native_transaction_in_thd(THD *thd, void *new_trx, void **ptr_trx);
+/* what the server keeps for WARP with a savepoint */
+struct warp_savepoint {
+  ulonglong trx_id;
+  long position;
+};
+static int warp_savepoint_set(handlerton *hton, THD *thd, void *sv);
+static int warp_savepoint_rollback(handlerton *hton, THD *thd, void *sv);
+static int warp_savepoint_release(handlerton *, THD *, void *);
 static int warp_close_connection(handlerton *hton, THD *thd);
 static int warp_set_prepared_in_tc(handlerton *hton, THD *thd);
 static xa_status_code warp_set_prepared_in_tc_by_xid(handlerton *, XID *xid);
@@ -604,6 +612,10 @@ static int warp_init_func(void *p) {
   warp_hton->rm_tmp_tables = default_rm_tmp_tables;
   warp_hton->commit = warp_commit;
   warp_hton->rollback = warp_rollback;
+  warp_hton->savepoint_offset = sizeof(warp_savepoint);
+  warp_hton->savepoint_set = warp_savepoint_set;
+  warp_hton->savepoint_rollback = warp_savepoint_rollback;
+  warp_hton->savepoint_release = warp_savepoint_release;
   warp_hton->push_to_engine = warp_push_to_engine;
   
   // starts the database and reads in the database state, upgrades
@@ -9179,6 +9191,92 @@ void warp_trx::rollback(bool all) {
   }
 }
 
+
+/* ---------------------------------------------------------------------
+   SAVEPOINT, ROLLBACK TO SAVEPOINT, RELEASE SAVEPOINT
+
+   The transaction log has every row that the transaction inserted and
+   deleted, in the order of the changes.  A savepoint is a position of the
+   log.  ROLLBACK TO SAVEPOINT undoes what the log has after the position,
+   as the rollback of a statement does: the rows that were inserted are set
+   in the delete bitmap, the deletes (they are only applied when the
+   transaction commits) lose their history locks, and the log is cut at the
+   position.  The row locks that were taken since stay until the
+   transaction ends.
+   --------------------------------------------------------------------- */
+
+long warp_trx::log_position() {
+  if(log == NULL) return 0;
+  fflush(log);
+  fseek(log, 0, SEEK_END);
+  return ftell(log);
+}
+
+void warp_trx::rollback_to_position(long position) {
+  if(log == NULL) return;
+  commit_mtx.lock();
+  fflush(log);
+  fseek(log, 0, SEEK_END);
+  if(ftell(log) > position) {
+    fseek(log, position, SEEK_SET);
+    clearerr(log);
+    std::vector<std::pair<char, uint64_t>> changes;
+    char marker;
+    while(fread(&marker, sizeof(marker), 1, log) == 1) {
+      if(marker != insert_marker && marker != delete_marker) continue;
+      uint64_t rowid = 0;
+      if(fread(&rowid, sizeof(uint64_t), 1, log) != 1) {
+        sql_print_error("could not read from transaction log %s", log_filename.c_str());
+        break;
+      }
+      changes.emplace_back(marker, rowid);
+    }
+    for(const auto &change : changes) {
+      if(change.first == insert_marker) {
+        if(warp_state->delete_bitmap->set_bit(change.second) != 0) {
+          sql_print_error("could not set bit in deleted bitmap");
+          assert(false);
+        }
+      } else {
+        warp_state->remove_history_lock(change.second, trx_id);
+      }
+    }
+    if(warp_state->delete_bitmap->is_dirty() && warp_state->delete_bitmap->commit() != 0) {
+      sql_print_error("could not commit delete bitmap for rollback to savepoint");
+      assert(false);
+    }
+    fflush(log);
+    if(ftruncate(fileno(log), position) != 0) {
+      sql_print_error("could not truncate transaction log %s", log_filename.c_str());
+    }
+    /* the next statement writes its savepoint again */
+    savepoint_query_id = 0;
+  }
+  fseek(log, 0, SEEK_END);
+  clearerr(log);
+  commit_mtx.unlock();
+}
+
+static int warp_savepoint_set(handlerton *hton, THD *thd, void *sv) {
+  warp_savepoint *savepoint = static_cast<warp_savepoint *>(sv);
+  warp_trx *trx = warp_get_trx(hton, thd);
+  savepoint->trx_id = trx != NULL ? trx->trx_id : 0;
+  savepoint->position = trx != NULL ? trx->log_position() : 0;
+  return 0;
+}
+
+static int warp_savepoint_rollback(handlerton *hton, THD *thd, void *sv) {
+  const warp_savepoint *savepoint = static_cast<const warp_savepoint *>(sv);
+  warp_trx *trx = warp_get_trx(hton, thd);
+  if(trx == NULL) return 0;
+  /* a transaction that began after the savepoint is undone whole */
+  trx->rollback_to_position(savepoint->trx_id == trx->trx_id ? savepoint->position : 0);
+  return 0;
+}
+
+static int warp_savepoint_release(handlerton *, THD *, void *) {
+  return 0;
+}
 
 /* ---------------------------------------------------------------------
    warp_sync_commit = OFF

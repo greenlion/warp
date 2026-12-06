@@ -941,6 +941,10 @@ class warp_trx {
   void commit();
 
   void rollback(bool all);
+  /* SAVEPOINT: where the transaction log ends now, and the undo of what the
+     log has after such a position (ROLLBACK TO SAVEPOINT) */
+  long log_position();
+  void rollback_to_position(long position);
   void write_insert_log_rowid(uint64_t rowid);
   void write_delete_log_rowid(uint64_t rowid);
 
