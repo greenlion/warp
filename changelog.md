@@ -2,8 +2,8 @@
 
 ## WARP 2.0 beta 7 (2026-12-06)
 
-Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 5 commits on
-`trunk`, through `2f8a93bab7b`. Every change is also on the `9.7` branch.
+Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 6 commits on
+`trunk`, through `ef6364ed965`. Every change is also on the `9.7` branch.
 
 ### Highlights
 
@@ -16,12 +16,21 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 5 commits on
   rows.
 - **XA transactions**: `XA PREPARE`, `XA COMMIT` and `XA ROLLBACK` work with
   tables of WARP, from any session and after a restart of the server.
+- **Materialized views with common table expressions and derived tables**,
+  maintained from the binary log row by row as the other views, and used by
+  the query rewrite.
 - **Savepoints**: `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` work in a
   transaction with tables of WARP.
 - **`CREATE TABLE ... SELECT` into a WARP table works with GTIDs.**
 
 ### Upgrade notes
 
+- **Replace `mysqld` and the plugins together.** The server, `mview_refresh.so`
+  and `mview_rewrite.so` share the description of a materialized view, which
+  has more fields: a server with a plugin of another build stops when it
+  starts (`cannot create std::vector larger than max_size()`).
+- **A name that the select list of a materialized view has twice is not an
+  error any more**: the later column gets a number (`k`, `k_2`), with a note.
 - **A server without a binary log uses `tc.log`.** WARP is now an engine with
   two phases, as InnoDB is; with two such engines and no binary log the
   server coordinates the transactions with the file `tc.log`, which is synced
@@ -107,6 +116,48 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 5 commits on
   - The row locks that were taken after the savepoint stay until the
     transaction ends, as they do in InnoDB.
 
+### Materialized views
+
+- **Common table expressions and derived tables** (`ef6364ed965`).
+  `CREATE MATERIALIZED VIEW` accepts a definition with common table
+  expressions and derived tables, for example the inventory query of TPC-DS
+  (q39): a common table expression that is read twice, over a derived table
+  that is an aggregation of a join of four tables. A `REFRESH SYNCHRONOUS`
+  view of that kind is maintained by the WARP_MVIEW daemon from the binary
+  log, row by row.
+  - Every common table expression and derived table is a materialized view
+    of its own, a hidden one (its table is named `mv$d...`), and the view
+    reads their tables. A common table expression that is read twice is one
+    hidden view. A hidden view can have hidden views.
+  - `REFRESH`, `ALTER` and `DROP MATERIALIZED VIEW` do to the hidden views
+    what they do to the view. A hidden view cannot be refreshed, altered or
+    dropped alone, and its table cannot be changed. `SHOW CREATE VIEW` shows
+    the definition with the queries of the hidden views.
+  - The daemon changes a hidden view from the binary log and gives the rows
+    that it changed to the views that read it, in the same batch. A view is
+    refreshed completely with its hidden views (a statement without row
+    events on a base table, a view that is SYNCHRONOUS again), and when the
+    server stopped between the change of a hidden view and of the views
+    that read it.
+  - The user must be allowed to read the tables of the common table
+    expressions and derived tables.
+  - Not supported: recursive common table expressions, lists of column
+    names of common table expressions and derived tables, `LATERAL`, set
+    operations, subqueries that are not tables of the FROM clause.
+  - A hidden view stores the rows of its query: a view with them needs the
+    space of all of them.
+- **Query rewrite** (MVIEW_REWRITE). The query of a common table expression
+  or a derived table of a statement is answered by the hidden view of the
+  same query. A statement that is the query of a view with hidden views, as
+  it was written when the view was made (white space, the letter case of
+  keywords and a semicolon do not matter) and in a session with the same
+  default schema, reads the view; its columns have the names of the
+  statement. A statement that differs in anything else is not answered by
+  the view itself, only its common table expressions and derived tables are.
+- **Fix**: the daemon forgot that a view had to be refreshed (a view that is
+  SYNCHRONOUS again after `ALTER MATERIALIZED VIEW`) when the list of the
+  views changed again before the refresh was done.
+
 ### Code cleanup
 
 - **RAPID: the binary log consumer compiles without warnings** (`2f8a93bab7b`), there
@@ -130,7 +181,18 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 5 commits on
 - `warp.savepoints`: inserts, updates and deletes after a savepoint, several
   savepoints, a savepoint before the first change of WARP, unique keys, the
   binary log, a restart.
-- The suites: 120 tests of WARP and 16 of RAPID pass on `trunk` and `9.7`.
+- `warp.mview_cte`: CREATE, REFRESH, ALTER and DROP of views with common
+  table expressions and derived tables, statements that fail, privileges.
+- `warp.mview_cte_sync_innodb`, `_warp`: the inventory query of TPC-DS (q39)
+  through 15 changes of its four tables.
+- `warp.mview_cte_shapes_innodb`, `_warp`: eleven shapes of views (an
+  aggregation of an aggregation, joins with tables, an outer join, common
+  table expressions that read each other, derived tables in derived tables),
+  143 comparisons of the views with their queries.
+- `warp.mview_cte_sync_refresh`: TRUNCATE TABLE, REFRESH MANUAL and back, a
+  restart and a killed server.
+- `warp.mview_cte_rewrite`: the query rewrite with hidden views.
+- The suites: 127 tests of WARP and 16 of RAPID pass on `trunk` and `9.7`.
 
 ### New variables and status counters
 
