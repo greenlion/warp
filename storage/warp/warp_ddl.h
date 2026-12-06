@@ -595,6 +595,15 @@ struct warp_ddl_scope {
   }
 };
 
+/* Is this the XID that was written to a log?  Only the part of an XID that
+   is used is compared: the rest of the two may differ. */
+static bool warp_xid_equal(const std::string &logged, const XID *xid) {
+  if(logged.size() != sizeof(XID)) return false;
+  XID copy;
+  memcpy(static_cast<void *>(&copy), logged.data(), sizeof(XID));
+  return copy.eq(xid);
+}
+
 /* ---- two-phase commit ---- */
 
 /* The transaction is prepared: its XID is in the log, and on disk.  From
@@ -635,8 +644,7 @@ static xa_status_code warp_ddl_end_by_xid(XID *xid, bool commit) {
   {
     std::lock_guard<std::mutex> guard(warp_ddl_mtx);
     for(auto it = warp_ddl_in_doubt.begin(); it != warp_ddl_in_doubt.end(); ++it) {
-      if((*it)->xid.size() == sizeof(XID) &&
-         memcmp((*it)->xid.data(), xid, sizeof(XID)) == 0) {
+      if(warp_xid_equal((*it)->xid, xid)) {
         log = std::move(*it);
         warp_ddl_in_doubt.erase(it);
         break;

@@ -1,0 +1,260 @@
+#
+# XA transactions with tables of WARP: XA START ... XA END, XA PREPARE,
+# XA COMMIT and XA ROLLBACK.  A prepared transaction belongs to no
+# session: it is committed or rolled back by its XID, by any session,
+# also after the session that prepared it is gone and after the server
+# was restarted or killed.
+#
+call mtr.add_suppression("WARP LOCKWAIT");
+call mtr.add_suppression("Found [0-9]+ prepared XA transactions");
+SELECT engine, transactions, xa FROM information_schema.engines WHERE engine = 'WARP';
+engine	transactions	xa
+WARP	YES	YES
+SELECT @@xa_detach_on_prepare;
+@@xa_detach_on_prepare
+1
+CREATE TABLE t1 (id INT NOT NULL, v INT, PRIMARY KEY (id)) ENGINE=WARP;
+CREATE TABLE i1 (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (100, 1), (101, 1), (102, 1);
+#
+# In the session that prepared it
+#
+XA START 'a';
+INSERT INTO t1 VALUES (1, 1);
+INSERT INTO i1 VALUES (1);
+DELETE FROM t1 WHERE id = 100;
+XA END 'a';
+XA PREPARE 'a';
+# the session has no transaction, the prepared one is not visible
+SELECT id FROM t1 ORDER BY id;
+id
+100
+101
+102
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	1	0	a
+XA COMMIT 'a';
+SELECT id FROM t1 ORDER BY id;
+id
+1
+101
+102
+SELECT id FROM i1 ORDER BY id;
+id
+1
+XA START 'b';
+INSERT INTO t1 VALUES (2, 2);
+INSERT INTO i1 VALUES (2);
+UPDATE t1 SET v = 20 WHERE id = 101;
+DELETE FROM t1 WHERE id = 102;
+XA END 'b';
+XA PREPARE 'b';
+XA ROLLBACK 'b';
+SELECT id, v FROM t1 ORDER BY id;
+id	v
+1	1
+101	1
+102	1
+SELECT id FROM i1 ORDER BY id;
+id
+1
+XA START 'c';
+INSERT INTO t1 VALUES (3, 3);
+XA END 'c';
+XA COMMIT 'c' ONE PHASE;
+XA START 'c2';
+INSERT INTO t1 VALUES (33, 3);
+XA END 'c2';
+XA ROLLBACK 'c2';
+SELECT id FROM t1 ORDER BY id;
+id
+1
+3
+101
+102
+#
+# The rows of a prepared transaction are locked
+#
+XA START 'l';
+UPDATE t1 SET v = 30 WHERE id = 101;
+XA END 'l';
+XA PREPARE 'l';
+SET SESSION warp_lock_wait_timeout = 1;
+UPDATE t1 SET v = 31 WHERE id = 101;
+ERROR HY000: Got error 1205 - 'Unknown error 1205' from storage engine
+XA COMMIT 'l';
+UPDATE t1 SET v = 32 WHERE id = 101;
+SELECT id, v FROM t1 WHERE id = 101;
+id	v
+101	32
+SET SESSION warp_lock_wait_timeout = DEFAULT;
+#
+# Committed and rolled back by another session, when the session that
+# prepared is connected and when it is gone
+#
+XA START 'd';
+INSERT INTO t1 VALUES (4, 4);
+INSERT INTO i1 VALUES (4);
+XA END 'd';
+XA PREPARE 'd';
+XA START 'e';
+INSERT INTO t1 VALUES (5, 5);
+INSERT INTO i1 VALUES (5);
+XA END 'e';
+XA PREPARE 'e';
+XA COMMIT 'd';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	1	0	e
+XA ROLLBACK 'e';
+SELECT id FROM t1 ORDER BY id;
+id
+1
+3
+4
+101
+102
+SELECT id FROM i1 ORDER BY id;
+id
+1
+4
+#
+# xa_detach_on_prepare = OFF: the prepared transaction stays with its
+# session until the session ends
+#
+SET SESSION xa_detach_on_prepare = OFF;
+XA START 'f';
+INSERT INTO t1 VALUES (6, 6);
+INSERT INTO i1 VALUES (6);
+XA END 'f';
+XA PREPARE 'f';
+XA COMMIT 'f';
+XA START 'g';
+INSERT INTO t1 VALUES (7, 7);
+INSERT INTO i1 VALUES (7);
+XA END 'g';
+XA PREPARE 'g';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	1	0	g
+XA COMMIT 'g';
+SELECT id FROM t1 ORDER BY id;
+id
+1
+3
+4
+6
+7
+101
+102
+SELECT id FROM i1 ORDER BY id;
+id
+1
+4
+6
+7
+#
+# Prepared transactions and a restart of the server, and a killed server
+#
+XA START 'h';
+INSERT INTO t1 VALUES (8, 8);
+INSERT INTO i1 VALUES (8);
+DELETE FROM t1 WHERE id = 1;
+XA END 'h';
+XA PREPARE 'h';
+XA START 'i';
+INSERT INTO t1 VALUES (9, 9);
+INSERT INTO i1 VALUES (9);
+DELETE FROM t1 WHERE id = 3;
+XA END 'i';
+XA PREPARE 'i';
+# restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	1	0	h
+1	1	0	i
+SELECT id FROM t1 ORDER BY id;
+id
+1
+3
+4
+6
+7
+101
+102
+XA COMMIT 'h';
+# 'i' stays prepared, the server is killed
+XA START 'j';
+INSERT INTO t1 VALUES (10, 10);
+DELETE FROM t1 WHERE id = 4;
+XA END 'j';
+XA PREPARE 'j';
+XA START 'k';
+INSERT INTO t1 VALUES (11, 11);
+INSERT INTO i1 VALUES (11);
+XA END 'k';
+# Kill and restart
+# 'k' was not prepared: it is gone.  'i' and 'j' are prepared.
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	1	0	i
+1	1	0	j
+SELECT id FROM t1 ORDER BY id;
+id
+3
+4
+6
+7
+8
+101
+102
+SELECT id FROM i1 ORDER BY id;
+id
+1
+4
+6
+7
+8
+XA ROLLBACK 'i';
+XA COMMIT 'j';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+SELECT id FROM t1 ORDER BY id;
+id
+3
+6
+7
+8
+10
+101
+102
+SELECT id FROM i1 ORDER BY id;
+id
+1
+4
+6
+7
+8
+# and once more: nothing comes back
+# Kill and restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+SELECT id FROM t1 ORDER BY id;
+id
+3
+6
+7
+8
+10
+101
+102
+SELECT id FROM i1 ORDER BY id;
+id
+1
+4
+6
+7
+8
+DROP TABLE t1, i1;
+DDL logs: 0, dropped directories: 0, directories of ALTER TABLE: 0, files of ALTER TABLE in place: 0

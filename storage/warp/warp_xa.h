@@ -65,8 +65,12 @@
 static const char warp_xa_log_name[] = "warp_xa.log";
 static const char WARP_XA_PREPARE = 'P';
 static const char WARP_XA_DONE = 'D';
+/* the transaction of an XA PREPARE statement is prepared in the transaction
+   coordinator of the server too (the binary log has the XA PREPARE) */
+static const char WARP_XA_IN_TC = 'T';
 static const uint8_t WARP_XA_HAS_DELETES = 1;
 static const uint8_t WARP_XA_DURABLE = 2;
+static const uint8_t WARP_XA_PREPARED_IN_TC = 4;
 static const size_t warp_xa_header_size = 36;
 static const size_t warp_xa_record_size = 1 + sizeof(uint64_t) + 1 + sizeof(XID) + sizeof(uint32_t);
 
@@ -74,6 +78,10 @@ struct warp_xa_record {
   uint64_t trx_id = 0;
   uint8_t flags = 0;
   std::string xid;
+  /* the transaction, if it was prepared by this server process (XA PREPARE
+     detaches it from its session): it has its locks and its log.  NULL for
+     a transaction that was found when the server started. */
+  warp_trx *trx = nullptr;
 };
 
 /* the log: appended to under warp_xa_mtx */
@@ -93,7 +101,10 @@ static bool warp_xa_syncing = false;
 /* the transactions that the log has when the server starts */
 static std::map<uint64_t, warp_xa_record> warp_xa_candidates;
 static bool warp_xa_same_boot = false;
-/* the ones that are in doubt, protected by warp_xa_mtx */
+/* The transactions that are prepared and belong to no session: the ones
+   that were found when the server started (in doubt), and the ones of XA
+   PREPARE statements, which are committed or rolled back by their XID, by
+   any session (XA COMMIT, XA ROLLBACK).  Protected by warp_xa_mtx. */
 static std::vector<warp_xa_record> warp_xa_in_doubt;
 
 static std::string warp_xa_boot_id() {
@@ -167,7 +178,7 @@ static uint64_t warp_xa_append(char type, uint64_t trx_id, uint8_t flags,
       }
       if(warp_xa_file_size == warp_xa_header_size) return warp_xa_written;
     }
-  } else {
+  } else if(type == WARP_XA_PREPARE) {
     ++warp_xa_outstanding;
   }
   if(::write(warp_xa_fd, record.data(), record.size()) != (ssize_t)record.size()) {
@@ -182,7 +193,11 @@ static uint64_t warp_xa_append(char type, uint64_t trx_id, uint8_t flags,
 /* The rows of the transaction are prepared.  with_ddl: the transaction has
    a DDL statement of WARP, which is prepared durably. */
 static int warp_xa_prepare(warp_trx *trx, THD *thd, bool with_ddl) {
-  const bool relaxed = trx->wrote_relaxed && !trx->has_deletes && !with_ddl;
+  const XID *xid = thd->get_transaction()->xid_state()->get_xid();
+  /* the transaction of XA START ... XA PREPARE: it stays prepared when its
+     session goes away, and when the server is restarted */
+  const bool external = xid->get_my_xid() == 0;
+  const bool relaxed = trx->wrote_relaxed && !trx->has_deletes && !with_ddl && !external;
   if(!relaxed) {
     /* the rows that were written without waiting for the disk */
     if(trx->wrote_relaxed && warp_state->has_pending()) {
@@ -198,7 +213,6 @@ static int warp_xa_prepare(warp_trx *trx, THD *thd, bool with_ddl) {
       warp_ddl_sync_dir(".");
     }
   }
-  const XID *xid = thd->get_transaction()->xid_state()->get_xid();
   const uint8_t flags = (trx->has_deletes ? WARP_XA_HAS_DELETES : 0) |
                         (relaxed ? 0 : WARP_XA_DURABLE);
   const uint64_t end = warp_xa_append(WARP_XA_PREPARE, trx->trx_id, flags,
@@ -207,6 +221,9 @@ static int warp_xa_prepare(warp_trx *trx, THD *thd, bool with_ddl) {
   if(!relaxed) warp_xa_sync_to(end);
   trx->xa_prepared = true;
   trx->xa_durable = !relaxed;
+  trx->xa_external = external;
+  trx->xa_flags = flags;
+  trx->xa_xid.assign((const char *)xid, sizeof(XID));
   return 0;
 }
 
@@ -227,6 +244,104 @@ static int warp_prepare(handlerton *hton, THD *thd, bool all) {
   const int prepared = warp_xa_prepare(trx, thd, ddl != nullptr && !ddl->log.ops.empty());
   if(prepared == 0) warp_ddl_pause(thd, 5);
   return prepared;
+}
+
+/* ---- XA PREPARE: the prepared transaction leaves its session ---- */
+
+/* The transaction is prepared by XA PREPARE and is not the transaction of
+   its session any more: it is committed or rolled back by its XID. */
+static void warp_xa_detach(warp_trx *trx) {
+  if(trx->log != NULL) fflush(trx->log);
+  warp_xa_record rec;
+  rec.trx_id = trx->trx_id;
+  rec.flags = trx->xa_flags;
+  rec.xid = trx->xa_xid;
+  rec.trx = trx;
+  std::lock_guard<std::mutex> guard(warp_xa_mtx);
+  warp_xa_in_doubt.push_back(rec);
+}
+
+/* The server takes the transaction of the engine out of the session (XA
+   PREPARE with xa_detach_on_prepare, which is the default), or the applier
+   of a replica swaps it. */
+static void warp_replace_native_transaction_in_thd(THD *thd, void *new_trx, void **ptr_trx) {
+  Ha_data *ha_data = thd->get_ha_data(warp_ddl_hton->slot);
+  warp_trx *old = (warp_trx *)ha_data->ha_ptr;
+  if(ptr_trx != nullptr) {
+    *ptr_trx = old;
+    ha_data->ha_ptr = new_trx;
+  } else if(old == NULL) {
+    ha_data->ha_ptr = new_trx;
+  } else if(old->xa_prepared && old->xa_external) {
+    warp_xa_detach(old);
+    ha_data->ha_ptr = new_trx;
+  }
+  /* a transaction that is not prepared stays the one of the session */
+}
+
+/* a session that ends with a prepared XA transaction (xa_detach_on_prepare
+   = OFF): the transaction stays prepared */
+static int warp_close_connection(handlerton *hton, THD *thd) {
+  warp_trx *trx = (warp_trx *)thd->get_ha_data(hton->slot)->ha_ptr;
+  if(trx != NULL && trx->xa_prepared && trx->xa_external) {
+    warp_xa_detach(trx);
+    thd->get_ha_data(hton->slot)->ha_ptr = NULL;
+  }
+  return 0;
+}
+
+/* The binary log has the XA PREPARE of the transaction: after a crash the
+   transaction stays prepared, until XA COMMIT or XA ROLLBACK. */
+static int warp_xa_mark_in_tc(uint64_t trx_id, const std::string &xid) {
+  const uint64_t end = warp_xa_append(WARP_XA_IN_TC, trx_id, 0, xid);
+  if(end == 0) return HA_ERR_INTERNAL_ERROR;
+  warp_xa_sync_to(end);
+  return 0;
+}
+
+static int warp_set_prepared_in_tc(handlerton *hton, THD *thd) {
+  warp_trx *trx = warp_get_trx(hton, thd);
+  if(trx == NULL || !trx->xa_prepared || !trx->xa_external ||
+     (trx->xa_flags & WARP_XA_PREPARED_IN_TC) != 0) {
+    return 0;
+  }
+  const int rc = warp_xa_mark_in_tc(trx->trx_id, trx->xa_xid);
+  if(rc == 0) trx->xa_flags |= WARP_XA_PREPARED_IN_TC;
+  return rc;
+}
+
+static xa_status_code warp_set_prepared_in_tc_by_xid(handlerton *, XID *xid) {
+  uint64_t trx_id = 0;
+  std::string key;
+  {
+    std::lock_guard<std::mutex> guard(warp_xa_mtx);
+    for(warp_xa_record &rec : warp_xa_in_doubt) {
+      if(!warp_xid_equal(rec.xid, xid)) continue;
+      if((rec.flags & WARP_XA_PREPARED_IN_TC) != 0) return XA_OK;
+      rec.flags |= WARP_XA_PREPARED_IN_TC;
+      if(rec.trx != nullptr) rec.trx->xa_flags |= WARP_XA_PREPARED_IN_TC;
+      trx_id = rec.trx_id;
+      key = rec.xid;
+      break;
+    }
+  }
+  if(trx_id == 0) return XAER_NOTA;
+  return warp_xa_mark_in_tc(trx_id, key) == 0 ? XA_OK : XAER_RMERR;
+}
+
+/* the XA transactions that are prepared, and whether the transaction
+   coordinator had them, for the recovery of the server */
+static int warp_recover_prepared_in_tc(handlerton *, Xa_state_list &xa_list) {
+  std::lock_guard<std::mutex> guard(warp_xa_mtx);
+  for(const warp_xa_record &rec : warp_xa_in_doubt) {
+    XID xid;
+    memcpy(static_cast<void *>(&xid), rec.xid.data(), sizeof(XID));
+    if(xid.get_my_xid() != 0) continue;
+    xa_list.add(xid, (rec.flags & WARP_XA_PREPARED_IN_TC) != 0
+                         ? enum_ha_recover_xa_state::PREPARED_IN_TC
+                         : enum_ha_recover_xa_state::PREPARED_IN_SE);
+  }
+  return 0;
 }
 
 /* ---- recovery ---- */
@@ -263,6 +378,9 @@ static void warp_xa_read() {
       warp_xa_candidates[rec.trx_id] = rec;
     } else if(type == WARP_XA_DONE) {
       warp_xa_candidates.erase(rec.trx_id);
+    } else if(type == WARP_XA_IN_TC) {
+      const auto it = warp_xa_candidates.find(rec.trx_id);
+      if(it != warp_xa_candidates.end()) it->second.flags |= WARP_XA_PREPARED_IN_TC;
     }
   }
   fclose(file);
@@ -320,7 +438,8 @@ static void warp_xa_recover(warp_global_data *state) {
     sql_print_error("WARP: could not open %s", warp_xa_log_name);
   }
   warp_xa_file_size = content.size();
-  warp_xa_outstanding = 0;
+  /* each of them ends with a D */
+  warp_xa_outstanding = warp_xa_in_doubt.size();
 }
 
 /* The transaction that is in doubt is committed: the rows it deleted are
@@ -334,13 +453,25 @@ static int warp_xa_end_by_xid(XID *xid, bool commit) {
     std::lock_guard<std::mutex> guard(warp_xa_mtx);
     auto it = warp_xa_in_doubt.begin();
     for(; it != warp_xa_in_doubt.end(); ++it) {
-      if(memcmp(it->xid.data(), xid, sizeof(XID)) == 0) break;
+      if(warp_xid_equal(it->xid, xid)) break;
     }
     if(it == warp_xa_in_doubt.end()) return 0;
     rec = *it;
     warp_xa_in_doubt.erase(it);
-    /* its D is counted against it */
-    ++warp_xa_outstanding;
+  }
+  if(rec.trx != nullptr) {
+    /* The transaction of an XA PREPARE of this server process: it ends as
+       the transaction of a session does (warp_commit, warp_rollback). */
+    warp_trx *trx = rec.trx;
+    if(commit) {
+      trx->commit();
+    } else {
+      trx->rollback(true);
+    }
+    warp_state->free_locks(trx);
+    delete trx;
+    warp_state->cleanup_history_locks();
+    return 1;
   }
   const std::string log_name = warp_xa_trx_log(rec.trx_id);
   bool ok = true;
@@ -383,7 +514,7 @@ static int warp_xa_end_by_xid(XID *xid, bool commit) {
 
 /* the XIDs of the transactions and of the DDL statements that are in doubt:
    a transaction that has both is one XID */
-static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *) {
+static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *mem_root) {
   std::vector<std::string> xids;
   {
     std::lock_guard<std::mutex> guard(warp_ddl_mtx);
@@ -394,7 +525,11 @@ static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *
   {
     std::lock_guard<std::mutex> guard(warp_xa_mtx);
     for(const warp_xa_record &rec : warp_xa_in_doubt) {
-      if(std::find(xids.begin(), xids.end(), rec.xid) == xids.end()) xids.push_back(rec.xid);
+      bool known = false;
+      for(const std::string &other : xids) {
+        if(warp_xid_equal(other, (const XID *)rec.xid.data())) known = true;
+      }
+      if(!known) xids.push_back(rec.xid);
     }
   }
   /* The server commits or rolls back what it is given, and asks again when
@@ -402,7 +537,11 @@ static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *
   uint count = 0;
   for(; count < xids.size() && count < len; ++count) {
     memcpy(static_cast<void *>(&list[count].id), xids[count].data(), sizeof(XID));
-    list[count].mod_tables = nullptr;
+    /* the tables of the transaction, which the server locks for an XA
+       transaction that stays prepared: WARP does not keep them, a DDL
+       statement on its tables is not blocked */
+    list[count].mod_tables =
+        mem_root != nullptr ? new (mem_root) List<st_handler_tablename> : nullptr;
   }
   return (int)count;
 }
