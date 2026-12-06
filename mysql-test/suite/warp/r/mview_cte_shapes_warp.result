@@ -190,7 +190,6 @@ s9: 0 missing, 0 extra
 s10: 0 missing, 0 extra
 s11: 0 missing, 0 extra
 # the daemon did not refresh a view completely, and nothing is stale
-SELECT VARIABLE_VALUE AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
 full_refreshes
 0
 SELECT VARIABLE_VALUE AS stale_views FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views';

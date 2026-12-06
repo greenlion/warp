@@ -2,6 +2,7 @@
 # tables, maintained by the WARP_MVIEW daemon.
 #   $base_engine   the engine of the base tables
 #   $view_engine   the engine of the views
+--let $cte_refreshes = `SELECT VARIABLE_VALUE + 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'`
 --source suite/warp/include/mview_cte_setup.inc
 --let $inv_columns = c1, c2, c3, ROUND(c4, 3), ROUND(c5, 6), c6, c7, c8, ROUND(c9, 3), ROUND(c10, 6)
 
@@ -63,5 +64,7 @@ DELETE FROM inventory WHERE inv_date_sk MOD 2 = 0;
 --source suite/warp/include/mview_cte_check.inc
 
 --echo # the daemon did not refresh the view completely, and nothing is stale
-SELECT VARIABLE_VALUE AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--disable_query_log
+eval SELECT VARIABLE_VALUE - $cte_refreshes AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--enable_query_log
 SELECT VARIABLE_VALUE AS stale_views FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views';

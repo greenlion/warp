@@ -1488,6 +1488,44 @@ class Aggregate_builder {
             std::string(is_min ? "min(" : "max(") + arg_sql + ")",
             column_type(field, m_warp), -1))));
       }
+      case Item_sum::STD_FUNC:
+      case Item_sum::VARIANCE_FUNC: {
+        /* The variance and the standard deviation of exact numbers, from
+           the number of the values, their sum and the sum of their
+           squares: n * SUM(x * x) - SUM(x) * SUM(x) is exact, and it is
+           divided by n * n (of the population) or n * (n - 1) (of a
+           sample).  The three states are changed by adding the changes of
+           the rows, the base tables are not read.  Not for FLOAT and
+           DOUBLE values (the difference of two large sums loses the
+           digits of a small variance), and not for numbers so long that
+           the sums do not fit a DECIMAL: these are computed again. */
+        if (!one_arg || sum->has_with_distinct()) break;
+        if (arg->result_type() != INT_RESULT &&
+            arg->result_type() != DECIMAL_RESULT)
+          break;
+        const uint digits = arg->decimal_precision();
+        if (digits > 13) break;
+        const uint scale = std::min<uint>(arg->decimals, DECIMAL_MAX_SCALE);
+        const int s = sum_state(arg, arg_sql);
+        const int c = m_def->states[s].count_state;
+        const std::string square = "((" + arg_sql + ") * (" + arg_sql + "))";
+        const int q = state(
+            Mview_agg_state::SUM, square, "sum(" + square + ")",
+            "decimal(" + std::to_string(2 * digits + DECIMAL_LONGLONG_DIGITS) +
+                "," + std::to_string(std::min<uint>(2 * scale, DECIMAL_MAX_SCALE)) +
+                ")",
+            c);
+        const bool sample = down_cast<Item_sum_variance *>(sum)->sample != 0;
+        const std::string n = quote(column(c));
+        const std::string variance =
+            "(case when " + n + (sample ? " > 1" : " > 0") + " then cast((" +
+            n + " * " + quote(column(q)) + ") - (" + quote(column(s)) + " * " +
+            quote(column(s)) + ") as double) / (cast(" + n + " as double) * " +
+            (sample ? "(" + n + " - 1)" : n) + ") end)";
+        return sql_item(sum->sum_func() == Item_sum::STD_FUNC
+                            ? "sqrt" + variance
+                            : variance);
+      }
       default:
         break;
     }

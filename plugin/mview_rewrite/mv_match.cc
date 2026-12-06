@@ -978,6 +978,46 @@ bool Matcher::translate_agg(const Expr &e, std::string *out) {
         *out = exact ? col(s) : (is_min ? "MIN(" : "MAX(") + col(s) + ")";
         return true;
       }
+      case Item_sum::STD_FUNC:
+      case Item_sum::VARIANCE_FUNC: {
+        /* from the number of the values, their sum and the sum of their
+           squares, as the view computes them (Aggregate_builder in
+           sql_mview.cc) */
+        const int s = state_of(Mview_agg_state::SUM);
+        if (s < 0) break;
+        const int c = m_v.state_count[m_v.outputs[s].state];
+        if (c < 0) break;
+        int q = -1;
+        for (size_t i = 0; i < m_v.outputs.size() && q < 0; i++) {
+          const View_output &o = m_v.outputs[i];
+          if (o.kind != View_output::STATE ||
+              m_v.state_kinds[o.state] != Mview_agg_state::SUM)
+            continue;
+          const Expr &se = *m_v.block.select[i].expr;
+          if (se.kids.size() != 1) continue;
+          const Expr &product = *se.kids[0];
+          if (product.kind == Expr::OP &&
+              product.functype == Item_func::MUL_FUNC &&
+              product.kids.size() == 2 && match(*arg, *product.kids[0]) &&
+              match(*arg, *product.kids[1]) && output_usable(i))
+            q = static_cast<int>(i);
+        }
+        if (q < 0) break;
+        const std::string &name = e.pieces.empty() ? std::string() : e.pieces[0];
+        const bool sample = name.compare(0, 12, "stddev_samp(") == 0 ||
+                            name.compare(0, 9, "var_samp(") == 0;
+        auto total = [&](int output) {
+          return exact ? col(output) : "SUM(" + col(output) + ")";
+        };
+        const std::string n = total(c);
+        const std::string variance =
+            "(CASE WHEN " + n + (sample ? " > 1" : " > 0") + " THEN CAST((" +
+            n + " * " + total(q) + ") - (" + total(s) + " * " + total(s) +
+            ") AS DOUBLE) / (CAST(" + n + " AS DOUBLE) * " +
+            (sample ? "(" + n + " - 1)" : n) + ") END)";
+        *out = e.sumfunc == Item_sum::STD_FUNC ? "SQRT" + variance : variance;
+        return true;
+      }
       default:
         break;
     }

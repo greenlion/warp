@@ -74,5 +74,21 @@ SET SESSION mview_rewrite_use_manual_views = OFF;
 WITH q AS (SELECT item, SUM(qty) AS total, COUNT(*) AS n FROM sales GROUP BY item) SELECT q1.item, q1.total, q2.item, q2.n FROM q q1, q q2 WHERE q1.item = q2.item + 1 AND q1.total > 60;
 # not rewritten
 SET SESSION mview_rewrite_use_manual_views = ON;
+#
+# The standard deviation and the variance of a query from the count, the
+# sum and the sum of squares of a view, also for coarser groups
+#
+CREATE MATERIALIZED VIEW mv_dev REFRESH MANUAL AS
+SELECT item, store, STDDEV_SAMP(qty) AS dev, COUNT(*) AS n FROM sales GROUP BY item, store;
+SELECT item, store, ROUND(STDDEV_SAMP(qty), 8) AS dev, ROUND(VAR_POP(qty), 8) AS var FROM sales GROUP BY item, store ORDER BY 1, 2;
+# rewritten
+SELECT `mv_dev`.`mv$g0` AS `item`, `mv_dev`.`mv$g1` AS `store`, round(SQRT(CASE WHEN `mv_dev`.`mv$s0` > 1 THEN CAST((`mv_dev`.`mv$s0` * `mv_dev`.`mv$s2`) - (`mv_dev`.`mv$s1` * `mv_dev`.`mv$s1`) AS DOUBLE) / (CAST(`mv_dev`.`mv$s0` AS DOUBLE) * (`mv_dev`.`mv$s0` - 1)) END),8) AS `dev`, round((CASE WHEN `mv_dev`.`mv$s0` > 0 THEN CAST((`mv_dev`.`mv$s0` * `mv_dev`.`mv$s2`) - (`mv_dev`.`mv$s1` * `mv_dev`.`mv$s1`) AS DOUBLE) / (CAST(`mv_dev`.`mv$s0` AS DOUBLE) * `mv_dev`.`mv$s0`) END),8) AS `var` FROM `test`.`mv_dev` `mv_dev` ORDER BY 1, 2
+SELECT item, ROUND(STD(qty), 8) AS dev, ROUND(VAR_SAMP(qty), 8) AS var, AVG(qty) AS mean FROM sales WHERE item < 8 GROUP BY item ORDER BY 1;
+# rewritten
+SELECT `mv_dev`.`mv$g0` AS `item`, round(SQRT(CASE WHEN SUM(`mv_dev`.`mv$s0`) > 0 THEN CAST((SUM(`mv_dev`.`mv$s0`) * SUM(`mv_dev`.`mv$s2`)) - (SUM(`mv_dev`.`mv$s1`) * SUM(`mv_dev`.`mv$s1`)) AS DOUBLE) / (CAST(SUM(`mv_dev`.`mv$s0`) AS DOUBLE) * SUM(`mv_dev`.`mv$s0`)) END),8) AS `dev`, round((CASE WHEN SUM(`mv_dev`.`mv$s0`) > 1 THEN CAST((SUM(`mv_dev`.`mv$s0`) * SUM(`mv_dev`.`mv$s2`)) - (SUM(`mv_dev`.`mv$s1`) * SUM(`mv_dev`.`mv$s1`)) AS DOUBLE) / (CAST(SUM(`mv_dev`.`mv$s0`) AS DOUBLE) * (SUM(`mv_dev`.`mv$s0`) - 1)) END),8) AS `var`, (SUM(`mv_dev`.`mv$s1`) / NULLIF(SUM(`mv_dev`.`mv$s0`),0)) AS `mean` FROM `test`.`mv_dev` `mv_dev` WHERE (`mv_dev`.`mv$g0` < 8) GROUP BY `mv_dev`.`mv$g0` ORDER BY 1
+# not of another column
+SELECT item, ROUND(STDDEV_SAMP(price), 8) AS dev FROM sales GROUP BY item ORDER BY 1;
+# not rewritten
+DROP MATERIALIZED VIEW mv_dev;
 DROP MATERIALIZED VIEW mv_pairs;
 DROP TABLE sales;
