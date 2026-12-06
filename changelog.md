@@ -2,8 +2,8 @@
 
 ## WARP 2.0 beta 7 (2026-12-06)
 
-Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 4 commits on
-`trunk`, through `3525387d13d`. Every change is also on the `9.7` branch.
+Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 5 commits on
+`trunk`, through `2f8a93bab7b`. Every change is also on the `9.7` branch.
 
 ### Highlights
 
@@ -106,6 +106,13 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 4 commits on
   to the savepoint.
   - The row locks that were taken after the savepoint stay until the
     transaction ends, as they do in InnoDB.
+
+### Code cleanup
+
+- **RAPID: the binary log consumer compiles without warnings** (`2f8a93bab7b`), there
+  were nine. The decoding of the TIME, DATETIME and TIMESTAMP columns of the
+  servers before 5.6.4 is removed: this server has no such columns and never
+  writes them to its binary log, the code was not reached.
 
 ### Tests
 
