@@ -1,0 +1,414 @@
+#
+# STD, STDDEV, STDDEV_POP, STDDEV_SAMP, VARIANCE, VAR_POP and VAR_SAMP in
+# SYNCHRONOUS materialized views: views in WARP over a table in WARP
+#
+Warnings:
+Note	1265	Data truncated for column 'd' at row 1
+Note	1265	Data truncated for column 'd' at row 2
+Note	1265	Data truncated for column 'd' at row 3
+Note	1265	Data truncated for column 'd' at row 4
+Note	1265	Data truncated for column 'd' at row 5
+Note	1265	Data truncated for column 'd' at row 6
+Note	1265	Data truncated for column 'd' at row 8
+Note	1265	Data truncated for column 'd' at row 9
+Note	1265	Data truncated for column 'd' at row 10
+Note	1265	Data truncated for column 'd' at row 11
+Note	1265	Data truncated for column 'd' at row 12
+Note	1265	Data truncated for column 'd' at row 13
+Note	1265	Data truncated for column 'd' at row 15
+Note	1265	Data truncated for column 'd' at row 16
+Note	1265	Data truncated for column 'd' at row 17
+Note	1265	Data truncated for column 'd' at row 18
+Note	1265	Data truncated for column 'd' at row 19
+Note	1265	Data truncated for column 'd' at row 21
+Note	1265	Data truncated for column 'd' at row 22
+Note	1265	Data truncated for column 'd' at row 23
+Note	1265	Data truncated for column 'd' at row 24
+Note	1265	Data truncated for column 'd' at row 25
+Note	1265	Data truncated for column 'd' at row 26
+Note	1265	Data truncated for column 'd' at row 28
+Note	1265	Data truncated for column 'd' at row 29
+Note	1265	Data truncated for column 'd' at row 30
+Note	1265	Data truncated for column 'd' at row 31
+Note	1265	Data truncated for column 'd' at row 32
+Note	1265	Data truncated for column 'd' at row 33
+Note	1265	Data truncated for column 'd' at row 35
+Note	1265	Data truncated for column 'd' at row 36
+Note	1265	Data truncated for column 'd' at row 37
+Note	1265	Data truncated for column 'd' at row 38
+Note	1265	Data truncated for column 'd' at row 39
+Note	1265	Data truncated for column 'd' at row 41
+Note	1265	Data truncated for column 'd' at row 42
+Note	1265	Data truncated for column 'd' at row 43
+Note	1265	Data truncated for column 'd' at row 44
+Note	1265	Data truncated for column 'd' at row 45
+Note	1265	Data truncated for column 'd' at row 46
+Note	1265	Data truncated for column 'd' at row 48
+Note	1265	Data truncated for column 'd' at row 49
+Note	1265	Data truncated for column 'd' at row 50
+Note	1265	Data truncated for column 'd' at row 51
+Note	1265	Data truncated for column 'd' at row 52
+Note	1265	Data truncated for column 'd' at row 53
+Note	1265	Data truncated for column 'd' at row 55
+Note	1265	Data truncated for column 'd' at row 56
+Note	1265	Data truncated for column 'd' at row 57
+Note	1265	Data truncated for column 'd' at row 58
+Note	1265	Data truncated for column 'd' at row 59
+Note	1265	Data truncated for column 'd' at row 61
+Note	1265	Data truncated for column 'd' at row 62
+Note	1265	Data truncated for column 'd' at row 63
+Note	1265	Data truncated for column 'd' at row 64
+Note	1265	Data truncated for column 'd' at row 65
+Note	1265	Data truncated for column 'd' at row 66
+Note	1265	Data truncated for column 'd' at row 68
+Note	1265	Data truncated for column 'd' at row 69
+Note	1265	Data truncated for column 'd' at row 70
+Note	1265	Data truncated for column 'd' at row 71
+Note	1265	Data truncated for column 'd' at row 72
+Note	1265	Data truncated for column 'd' at row 73
+Note	1265	Data truncated for column 'd' at row 75
+Note	1265	Data truncated for column 'd' at row 76
+Note	1265	Data truncated for column 'd' at row 77
+Note	1265	Data truncated for column 'd' at row 78
+Note	1265	Data truncated for column 'd' at row 79
+Note	1265	Data truncated for column 'd' at row 81
+Note	1265	Data truncated for column 'd' at row 82
+Note	1265	Data truncated for column 'd' at row 83
+Note	1265	Data truncated for column 'd' at row 84
+Note	1265	Data truncated for column 'd' at row 85
+Note	1265	Data truncated for column 'd' at row 86
+Note	1265	Data truncated for column 'd' at row 88
+Note	1265	Data truncated for column 'd' at row 89
+Note	1265	Data truncated for column 'd' at row 90
+Note	1265	Data truncated for column 'd' at row 91
+Note	1265	Data truncated for column 'd' at row 92
+Note	1265	Data truncated for column 'd' at row 93
+Note	1265	Data truncated for column 'd' at row 95
+Note	1265	Data truncated for column 'd' at row 96
+Note	1265	Data truncated for column 'd' at row 97
+Note	1265	Data truncated for column 'd' at row 98
+Note	1265	Data truncated for column 'd' at row 99
+Note	1265	Data truncated for column 'd' at row 101
+Note	1265	Data truncated for column 'd' at row 102
+Note	1265	Data truncated for column 'd' at row 103
+Note	1265	Data truncated for column 'd' at row 104
+Note	1265	Data truncated for column 'd' at row 105
+Note	1265	Data truncated for column 'd' at row 106
+Note	1265	Data truncated for column 'd' at row 108
+Note	1265	Data truncated for column 'd' at row 109
+Note	1265	Data truncated for column 'd' at row 110
+Note	1265	Data truncated for column 'd' at row 111
+Note	1265	Data truncated for column 'd' at row 112
+Note	1265	Data truncated for column 'd' at row 114
+Note	1265	Data truncated for column 'd' at row 115
+Note	1265	Data truncated for column 'd' at row 116
+Note	1265	Data truncated for column 'd' at row 117
+Note	1265	Data truncated for column 'd' at row 118
+Note	1265	Data truncated for column 'd' at row 119
+Note	1265	Data truncated for column 'd' at row 121
+Note	1265	Data truncated for column 'd' at row 122
+Note	1265	Data truncated for column 'd' at row 123
+Note	1265	Data truncated for column 'd' at row 124
+Note	1265	Data truncated for column 'd' at row 125
+Note	1265	Data truncated for column 'd' at row 126
+Note	1265	Data truncated for column 'd' at row 128
+Note	1265	Data truncated for column 'd' at row 129
+Note	1265	Data truncated for column 'd' at row 130
+Note	1265	Data truncated for column 'd' at row 131
+Note	1265	Data truncated for column 'd' at row 132
+Note	1265	Data truncated for column 'd' at row 134
+Note	1265	Data truncated for column 'd' at row 135
+Note	1265	Data truncated for column 'd' at row 136
+Note	1265	Data truncated for column 'd' at row 137
+Note	1265	Data truncated for column 'd' at row 138
+Note	1265	Data truncated for column 'd' at row 139
+Note	1265	Data truncated for column 'd' at row 141
+Note	1265	Data truncated for column 'd' at row 142
+Note	1265	Data truncated for column 'd' at row 143
+Note	1265	Data truncated for column 'd' at row 144
+Note	1265	Data truncated for column 'd' at row 145
+Note	1265	Data truncated for column 'd' at row 146
+Note	1265	Data truncated for column 'd' at row 148
+Note	1265	Data truncated for column 'd' at row 149
+Note	1265	Data truncated for column 'd' at row 150
+Note	1265	Data truncated for column 'd' at row 151
+Note	1265	Data truncated for column 'd' at row 152
+Note	1265	Data truncated for column 'd' at row 154
+Note	1265	Data truncated for column 'd' at row 155
+Note	1265	Data truncated for column 'd' at row 156
+Note	1265	Data truncated for column 'd' at row 157
+Note	1265	Data truncated for column 'd' at row 158
+Note	1265	Data truncated for column 'd' at row 159
+Note	1265	Data truncated for column 'd' at row 161
+Note	1265	Data truncated for column 'd' at row 162
+Note	1265	Data truncated for column 'd' at row 163
+Note	1265	Data truncated for column 'd' at row 164
+Note	1265	Data truncated for column 'd' at row 165
+Note	1265	Data truncated for column 'd' at row 166
+Note	1265	Data truncated for column 'd' at row 168
+Note	1265	Data truncated for column 'd' at row 169
+Note	1265	Data truncated for column 'd' at row 170
+Note	1265	Data truncated for column 'd' at row 171
+Note	1265	Data truncated for column 'd' at row 172
+Note	1265	Data truncated for column 'd' at row 174
+Note	1265	Data truncated for column 'd' at row 175
+Note	1265	Data truncated for column 'd' at row 176
+Note	1265	Data truncated for column 'd' at row 177
+Note	1265	Data truncated for column 'd' at row 178
+Note	1265	Data truncated for column 'd' at row 179
+Note	1265	Data truncated for column 'd' at row 181
+Note	1265	Data truncated for column 'd' at row 182
+Note	1265	Data truncated for column 'd' at row 183
+Note	1265	Data truncated for column 'd' at row 184
+Note	1265	Data truncated for column 'd' at row 185
+Note	1265	Data truncated for column 'd' at row 186
+Note	1265	Data truncated for column 'd' at row 188
+Note	1265	Data truncated for column 'd' at row 189
+Note	1265	Data truncated for column 'd' at row 190
+Note	1265	Data truncated for column 'd' at row 191
+Note	1265	Data truncated for column 'd' at row 192
+Note	1265	Data truncated for column 'd' at row 194
+Note	1265	Data truncated for column 'd' at row 195
+Note	1265	Data truncated for column 'd' at row 196
+Note	1265	Data truncated for column 'd' at row 197
+Note	1265	Data truncated for column 'd' at row 198
+Note	1265	Data truncated for column 'd' at row 199
+Note	1265	Data truncated for column 'd' at row 201
+Note	1265	Data truncated for column 'd' at row 202
+Note	1265	Data truncated for column 'd' at row 203
+Note	1265	Data truncated for column 'd' at row 204
+Note	1265	Data truncated for column 'd' at row 205
+Note	1265	Data truncated for column 'd' at row 206
+Note	1265	Data truncated for column 'd' at row 207
+Note	1265	Data truncated for column 'd' at row 208
+Note	1265	Data truncated for column 'd' at row 209
+Note	1265	Data truncated for column 'd' at row 210
+Note	1265	Data truncated for column 'd' at row 211
+Note	1265	Data truncated for column 'd' at row 212
+Note	1265	Data truncated for column 'd' at row 214
+Note	1265	Data truncated for column 'd' at row 215
+Note	1265	Data truncated for column 'd' at row 216
+Note	1265	Data truncated for column 'd' at row 217
+Note	1265	Data truncated for column 'd' at row 218
+Note	1265	Data truncated for column 'd' at row 219
+Note	1265	Data truncated for column 'd' at row 221
+Note	1265	Data truncated for column 'd' at row 222
+Note	1265	Data truncated for column 'd' at row 223
+Note	1265	Data truncated for column 'd' at row 224
+Note	1265	Data truncated for column 'd' at row 225
+Note	1265	Data truncated for column 'd' at row 227
+Note	1265	Data truncated for column 'd' at row 228
+Note	1265	Data truncated for column 'd' at row 229
+Note	1265	Data truncated for column 'd' at row 230
+Note	1265	Data truncated for column 'd' at row 231
+Note	1265	Data truncated for column 'd' at row 232
+Note	1265	Data truncated for column 'd' at row 234
+Note	1265	Data truncated for column 'd' at row 235
+Note	1265	Data truncated for column 'd' at row 236
+Note	1265	Data truncated for column 'd' at row 237
+Note	1265	Data truncated for column 'd' at row 238
+Note	1265	Data truncated for column 'd' at row 239
+Note	1265	Data truncated for column 'd' at row 241
+Note	1265	Data truncated for column 'd' at row 242
+Note	1265	Data truncated for column 'd' at row 243
+Note	1265	Data truncated for column 'd' at row 244
+Note	1265	Data truncated for column 'd' at row 245
+Note	1265	Data truncated for column 'd' at row 247
+Note	1265	Data truncated for column 'd' at row 248
+Note	1265	Data truncated for column 'd' at row 249
+Note	1265	Data truncated for column 'd' at row 250
+Note	1265	Data truncated for column 'd' at row 251
+Note	1265	Data truncated for column 'd' at row 252
+Note	1265	Data truncated for column 'd' at row 254
+Note	1265	Data truncated for column 'd' at row 255
+Note	1265	Data truncated for column 'd' at row 256
+Note	1265	Data truncated for column 'd' at row 257
+Note	1265	Data truncated for column 'd' at row 258
+Note	1265	Data truncated for column 'd' at row 259
+Note	1265	Data truncated for column 'd' at row 261
+Note	1265	Data truncated for column 'd' at row 262
+Note	1265	Data truncated for column 'd' at row 263
+Note	1265	Data truncated for column 'd' at row 264
+Note	1265	Data truncated for column 'd' at row 265
+Note	1265	Data truncated for column 'd' at row 267
+Note	1265	Data truncated for column 'd' at row 268
+Note	1265	Data truncated for column 'd' at row 269
+Note	1265	Data truncated for column 'd' at row 270
+Note	1265	Data truncated for column 'd' at row 271
+Note	1265	Data truncated for column 'd' at row 272
+Note	1265	Data truncated for column 'd' at row 274
+Note	1265	Data truncated for column 'd' at row 275
+Note	1265	Data truncated for column 'd' at row 276
+Note	1265	Data truncated for column 'd' at row 277
+Note	1265	Data truncated for column 'd' at row 278
+Note	1265	Data truncated for column 'd' at row 279
+Note	1265	Data truncated for column 'd' at row 281
+Note	1265	Data truncated for column 'd' at row 282
+Note	1265	Data truncated for column 'd' at row 283
+Note	1265	Data truncated for column 'd' at row 284
+Note	1265	Data truncated for column 'd' at row 285
+Note	1265	Data truncated for column 'd' at row 287
+Note	1265	Data truncated for column 'd' at row 288
+Note	1265	Data truncated for column 'd' at row 289
+Note	1265	Data truncated for column 'd' at row 290
+Note	1265	Data truncated for column 'd' at row 291
+Note	1265	Data truncated for column 'd' at row 292
+Note	1265	Data truncated for column 'd' at row 294
+Note	1265	Data truncated for column 'd' at row 295
+Note	1265	Data truncated for column 'd' at row 296
+Note	1265	Data truncated for column 'd' at row 297
+Note	1265	Data truncated for column 'd' at row 298
+Note	1265	Data truncated for column 'd' at row 299
+Note	1265	Data truncated for column 'd' at row 301
+Note	1265	Data truncated for column 'd' at row 302
+Note	1265	Data truncated for column 'd' at row 303
+Note	1265	Data truncated for column 'd' at row 304
+Note	1265	Data truncated for column 'd' at row 305
+Note	1265	Data truncated for column 'd' at row 307
+Note	1265	Data truncated for column 'd' at row 308
+Note	1265	Data truncated for column 'd' at row 309
+Note	1265	Data truncated for column 'd' at row 310
+Note	1265	Data truncated for column 'd' at row 311
+Note	1265	Data truncated for column 'd' at row 312
+Note	1265	Data truncated for column 'd' at row 314
+Note	1265	Data truncated for column 'd' at row 315
+Note	1265	Data truncated for column 'd' at row 316
+Note	1265	Data truncated for column 'd' at row 317
+Note	1265	Data truncated for column 'd' at row 318
+Note	1265	Data truncated for column 'd' at row 319
+Note	1265	Data truncated for column 'd' at row 320
+Note	1265	Data truncated for column 'd' at row 321
+Note	1265	Data truncated for column 'd' at row 322
+Note	1265	Data truncated for column 'd' at row 323
+Note	1265	Data truncated for column 'd' at row 324
+Note	1265	Data truncated for column 'd' at row 325
+Note	1265	Data truncated for column 'd' at row 327
+Note	1265	Data truncated for column 'd' at row 328
+Note	1265	Data truncated for column 'd' at row 329
+Note	1265	Data truncated for column 'd' at row 330
+Note	1265	Data truncated for column 'd' at row 331
+Note	1265	Data truncated for column 'd' at row 332
+Note	1265	Data truncated for column 'd' at row 334
+Note	1265	Data truncated for column 'd' at row 335
+Note	1265	Data truncated for column 'd' at row 336
+Note	1265	Data truncated for column 'd' at row 337
+Note	1265	Data truncated for column 'd' at row 338
+Note	1265	Data truncated for column 'd' at row 340
+Note	1265	Data truncated for column 'd' at row 341
+Note	1265	Data truncated for column 'd' at row 342
+Note	1265	Data truncated for column 'd' at row 343
+Note	1265	Data truncated for column 'd' at row 344
+Note	1265	Data truncated for column 'd' at row 345
+Note	1265	Data truncated for column 'd' at row 347
+Note	1265	Data truncated for column 'd' at row 348
+Note	1265	Data truncated for column 'd' at row 349
+Note	1265	Data truncated for column 'd' at row 350
+Note	1265	Data truncated for column 'd' at row 351
+Note	1265	Data truncated for column 'd' at row 352
+Note	1265	Data truncated for column 'd' at row 354
+Note	1265	Data truncated for column 'd' at row 355
+Note	1265	Data truncated for column 'd' at row 356
+Note	1265	Data truncated for column 'd' at row 357
+Note	1265	Data truncated for column 'd' at row 358
+Note	1265	Data truncated for column 'd' at row 360
+Note	1265	Data truncated for column 'd' at row 361
+Note	1265	Data truncated for column 'd' at row 362
+Note	1265	Data truncated for column 'd' at row 363
+Note	1265	Data truncated for column 'd' at row 364
+Note	1265	Data truncated for column 'd' at row 365
+Note	1265	Data truncated for column 'd' at row 367
+Note	1265	Data truncated for column 'd' at row 368
+Note	1265	Data truncated for column 'd' at row 369
+Note	1265	Data truncated for column 'd' at row 370
+Note	1265	Data truncated for column 'd' at row 371
+Note	1265	Data truncated for column 'd' at row 372
+Note	1265	Data truncated for column 'd' at row 374
+Note	1265	Data truncated for column 'd' at row 375
+Note	1265	Data truncated for column 'd' at row 376
+Note	1265	Data truncated for column 'd' at row 377
+Note	1265	Data truncated for column 'd' at row 378
+Note	1265	Data truncated for column 'd' at row 380
+Note	1265	Data truncated for column 'd' at row 381
+Note	1265	Data truncated for column 'd' at row 382
+Note	1265	Data truncated for column 'd' at row 383
+Note	1265	Data truncated for column 'd' at row 384
+Note	1265	Data truncated for column 'd' at row 385
+Note	1265	Data truncated for column 'd' at row 387
+Note	1265	Data truncated for column 'd' at row 388
+Note	1265	Data truncated for column 'd' at row 389
+Note	1265	Data truncated for column 'd' at row 390
+Note	1265	Data truncated for column 'd' at row 391
+Note	1265	Data truncated for column 'd' at row 392
+Note	1265	Data truncated for column 'd' at row 394
+Note	1265	Data truncated for column 'd' at row 395
+Note	1265	Data truncated for column 'd' at row 396
+Note	1265	Data truncated for column 'd' at row 397
+Note	1265	Data truncated for column 'd' at row 398
+Note	1265	Data truncated for column 'd' at row 400
+# the values of exact numbers come from the count, the sum and the sum of
+# squares; the ones of DOUBLE values are stored and computed again
+SELECT table_name, column_name, generation_expression FROM information_schema.columns
+WHERE table_schema = 'test' AND table_name IN ('sd1', 'sd2', 'sd3') AND column_name IN ('s_samp', 'dv_pop', 'v', 's')
+ORDER BY table_name, ordinal_position;
+TABLE_NAME	COLUMN_NAME	GENERATION_EXPRESSION
+sd1	s_samp	sqrt((case when (`mv$s0` > 1) then (cast(((`mv$s0` * `mv$s2`) - (`mv$s1` * `mv$s1`)) as double) / (cast(`mv$s0` as double) * (`mv$s0` - 1))) end))
+sd1	dv_pop	(case when (`mv$s3` > 0) then (cast(((`mv$s3` * `mv$s5`) - (`mv$s4` * `mv$s4`)) as double) / (cast(`mv$s3` as double) * `mv$s3`)) end)
+sd2	s	sqrt((case when (`mv$s0` > 1) then (cast(((`mv$s0` * `mv$s2`) - (`mv$s1` * `mv$s1`)) as double) / (cast(`mv$s0` as double) * (`mv$s0` - 1))) end))
+sd2	v	(case when (`mv$s3` > 1) then (cast(((`mv$s3` * `mv$s5`) - (`mv$s4` * `mv$s4`)) as double) / (cast(`mv$s3` as double) * (`mv$s3` - 1))) end)
+sd3	s	`mv$s0`
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 36 rows, 0 missing, 0 extra
+# values change, become NULL and are NULL no more
+UPDATE m SET i = i + 7 WHERE id MOD 5 = 0;
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 36 rows, 0 missing, 0 extra
+UPDATE m SET i = NULL, d = d * 3 WHERE grp = 2;
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 36 rows, 0 missing, 0 extra
+UPDATE m SET i = id WHERE grp = 2 AND part = 1;
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 36 rows, 0 missing, 0 extra
+# groups of one row and of no rows: the deviation of a sample is NULL
+DELETE FROM m WHERE grp = 4 AND id > 4;
+sd1: 9 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 33 rows, 0 missing, 0 extra
+DELETE FROM m WHERE grp = 4;
+sd1: 8 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 32 rows, 0 missing, 0 extra
+DELETE FROM m WHERE grp = 5 AND id <> 5;
+INSERT INTO m VALUES (1000, 20, 0, 5, 5.50, 5.5), (1001, 21, 0, NULL, NULL, NULL);
+sd1: 10 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 31 rows, 0 missing, 0 extra
+INSERT INTO m VALUES (1002, 20, 1, 9, 9.25, 1.5), (1003, 21, 1, 3, 2.00, 2.5);
+sd1: 10 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 33 rows, 0 missing, 0 extra
+# rows move to other groups, many rows change, all rows go
+UPDATE m SET grp = grp + 1 WHERE id MOD 3 = 0;
+sd1: 8 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 24 rows, 0 missing, 0 extra
+UPDATE m SET i = (i * 3 + id) MOD 60, d = d + id / 100, f = f * 1.5;
+sd1: 8 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 24 rows, 0 missing, 0 extra
+DELETE FROM m;
+sd1: 0 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 0 rows, 0 missing, 0 extra
+INSERT INTO m VALUES (1, 1, 1, 10, 1.25, 0.5), (2, 1, 1, 20, 2.50, 1.5), (3, 1, 2, 60, 9.75, 4.5);
+sd1: 1 rows, 0 missing, 0 extra
+sd2: 1 rows, 0 missing, 0 extra
+sd3: 2 rows, 0 missing, 0 extra
+# no view was refreshed completely
+full_refreshes
+0
+DROP MATERIALIZED VIEW sd1, sd2, sd3;
+DROP TABLE m;

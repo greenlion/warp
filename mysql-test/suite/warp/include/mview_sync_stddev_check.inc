@@ -1,0 +1,13 @@
+--let $mview_column_names =
+--let $mview = sd1
+--let $mview_select = $q1
+--let $mview_columns = $c1
+--source suite/warp/include/mview_cte_check.inc
+--let $mview = sd2
+--let $mview_select = $q2
+--let $mview_columns = $c2
+--source suite/warp/include/mview_cte_check.inc
+--let $mview = sd3
+--let $mview_select = $q3
+--let $mview_columns = $c3
+--source suite/warp/include/mview_cte_check.inc

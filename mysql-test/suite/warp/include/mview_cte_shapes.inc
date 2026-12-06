@@ -2,6 +2,7 @@
 # tables of many shapes, maintained by the WARP_MVIEW daemon.
 #   $base_engine   the engine of the base tables
 #   $view_engine   the engine of the views
+--let $cte_refreshes = `SELECT VARIABLE_VALUE + 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'`
 --disable_query_log
 eval CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, grp INT, v INT) ENGINE=$base_engine;
 eval CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, grp INT, w INT) ENGINE=$base_engine;
@@ -81,7 +82,9 @@ INSERT INTO t1 VALUES (1, 1, 1), (2, 1, 2), (3, 2, 40);
 --source suite/warp/include/mview_cte_shapes_check.inc
 
 --echo # the daemon did not refresh a view completely, and nothing is stale
-SELECT VARIABLE_VALUE AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--disable_query_log
+eval SELECT VARIABLE_VALUE - $cte_refreshes AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--enable_query_log
 SELECT VARIABLE_VALUE AS stale_views FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views';
 
 --let $_shape = 1

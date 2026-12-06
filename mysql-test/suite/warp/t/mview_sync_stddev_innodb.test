@@ -1,0 +1,9 @@
+--echo #
+--echo # STD, STDDEV, STDDEV_POP, STDDEV_SAMP, VARIANCE, VAR_POP and VAR_SAMP in
+--echo # SYNCHRONOUS materialized views: views in InnoDB over a table in InnoDB
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--let $view_engine = InnoDB
+--let $base_engine = InnoDB
+--source suite/warp/include/mview_sync_stddev.inc
