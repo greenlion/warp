@@ -3,7 +3,7 @@
 ## WARP 2.0 beta 7 (2026-12-06)
 
 Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 6 commits on
-`trunk`, through `ef6364ed965`. Every change is also on the `9.7` branch.
+`trunk`, through `fcd573a555c`. Every change is also on the `9.7` branch.
 
 ### Highlights
 
@@ -118,7 +118,7 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 6 commits on
 
 ### Materialized views
 
-- **Common table expressions and derived tables** (`ef6364ed965`).
+- **Common table expressions and derived tables** (`fcd573a555c`).
   `CREATE MATERIALIZED VIEW` accepts a definition with common table
   expressions and derived tables, for example the inventory query of TPC-DS
   (q39): a common table expression that is read twice, over a derived table
