@@ -50,7 +50,7 @@
 #include <thread>
 #include <vector>
 
-#include "libbinlogevents/include/binlog_event.h"
+#include "mysql/binlog/event/binlog_event.h"
 #include "mysql/plugin.h"
 #include "mysqld_error.h"
 #include "my_sys.h"  // FN_REFLEN
@@ -84,6 +84,7 @@ extern duckdb_database db;
 using namespace mysql::binlog::event;
 
 // Plugin-compatible logging using fprintf to stderr (goes to MySQL error log)
+#undef LogErr
 #define LogErr(level, errcode, msg) do { \
   const char *level_str = "INFO"; \
   if (level == ERROR_LEVEL) level_str = "ERROR"; \
@@ -875,24 +876,6 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
       return std::string(buf);
     }
     
-    case MYSQL_TYPE_TIME: {
-      // 3 bytes: little-endian
-      uint32_t time_val = read_little_endian<uint16_t>(ptr);
-      time_val |= static_cast<uint32_t>(*ptr++) << 16;
-      
-      bool negative = (time_val & 0x800000) != 0;
-      if (negative) time_val = (~time_val & 0x7FFFFF) + 1;
-      
-      uint hours = time_val / 10000;
-      uint minutes = (time_val / 100) % 100;
-      uint seconds = time_val % 100;
-      
-      char buf[32];
-      snprintf(buf, sizeof(buf), "'%s%02u:%02u:%02u'", 
-               negative ? "-" : "", hours, minutes, seconds);
-      return std::string(buf);
-    }
-    
     case MYSQL_TYPE_TIME2: {
       // Manual parsing of TIME2 format
       // Format: 3 bytes (big-endian, sign-inverted) + fractional seconds
@@ -946,24 +929,6 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
         snprintf(buf, sizeof(buf), "'%s%02u:%02u:%02u'",
                  negative ? "-" : "", hour, minute, second);
       }
-      return std::string(buf);
-    }
-    
-    case MYSQL_TYPE_TIMESTAMP:
-    case MYSQL_TYPE_DATETIME: {
-      // Old format: 8 bytes
-      uint64_t datetime = read_little_endian<uint64_t>(ptr);
-      
-      uint second = datetime % 100; datetime /= 100;
-      uint minute = datetime % 100; datetime /= 100;
-      uint hour = datetime % 100; datetime /= 100;
-      uint day = datetime % 100; datetime /= 100;
-      uint month = datetime % 100; datetime /= 100;
-      uint year = datetime;
-      
-      char buf[64];
-      snprintf(buf, sizeof(buf), "'%04llu-%02llu-%02llu %02llu:%02llu:%02llu'",
-               year, month, day, hour, minute, second);
       return std::string(buf);
     }
     
@@ -1346,6 +1311,12 @@ std::string parse_field_value(const uchar *&ptr, uint8_t type, uint16_t meta, bo
       return "NULL";
     }
     
+    // The TIME, DATETIME and TIMESTAMP of the servers before 5.6.4: this
+    // server has no such columns, its binary log has TIME2, DATETIME2 and
+    // TIMESTAMP2.
+    case MYSQL_TYPE_TIME:
+    case MYSQL_TYPE_TIMESTAMP:
+    case MYSQL_TYPE_DATETIME:
     case MYSQL_TYPE_TYPED_ARRAY:
     case MYSQL_TYPE_INVALID: {
       // Unsupported types - should have been caught in process_table_map
@@ -2196,7 +2167,7 @@ static SYS_VAR *plugin_system_vars[] = {
 /**
   Status variables (read-only) showing current binlog reader position.
 */
-static int show_current_binlog_file(MYSQL_THD, SHOW_VAR *var, char *buff) {
+static int show_current_binlog_file(MYSQL_THD, SHOW_VAR *var, char *) {
   var->type = SHOW_CHAR;
   var->value = current_binlog_file;
   return 0;
