@@ -2,8 +2,8 @@
 
 ## WARP 2.0 beta 7 (2026-12-06)
 
-Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 2 commits on
-`trunk`, through `fa8293d62ed`. Every change is also on the `9.7` branch.
+Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 3 commits on
+`trunk`, through `01847d1ce1e`. Every change is also on the `9.7` branch.
 
 ### Highlights
 
@@ -14,6 +14,8 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 2 commits on
 - **Two-phase commit of the rows**: after a crash WARP, InnoDB and the binary
   log have the same transactions. `CREATE TABLE ... SELECT` is atomic with its
   rows.
+- **XA transactions**: `XA PREPARE`, `XA COMMIT` and `XA ROLLBACK` work with
+  tables of WARP, from any session and after a restart of the server.
 - **`CREATE TABLE ... SELECT` into a WARP table works with GTIDs.**
 
 ### Upgrade notes
@@ -81,8 +83,18 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 2 commits on
   - `warp_sync_commit = OFF`: the prepare of a transaction that only inserted
     is not synced. It is used after a crash of the server, not after a crash
     of the system, where such a transaction can be lost as before.
-  - Not tested: `XA PREPARE` of a transaction with WARP rows followed by a
-    crash.
+- **XA transactions** (`01847d1ce1e`). `XA START` ... `XA END`, `XA PREPARE`,
+  `XA COMMIT` and `XA ROLLBACK` with tables of WARP, alone or with tables of
+  InnoDB. A transaction that `XA PREPARE` prepared belongs to no session: it
+  is committed or rolled back by its XID, by any session, also when the
+  session that prepared it is gone, after a restart of the server and after
+  a crash (`XA RECOVER` lists it). `xa_detach_on_prepare = OFF` works too.
+  - The rows that a prepared transaction changed are locked until it ends.
+    After a restart of the server they are not: another session can change
+    them before the transaction is committed.
+  - A DDL statement on a table of a prepared transaction that was found when
+    the server started is not blocked.
+  - Not tested: the XA transactions that a replica applies.
 
 ### Tests
 
@@ -94,7 +106,10 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 2 commits on
 - `warp.atomic_ddl_off`: `warp_atomic_ddl = OFF`.
 - `warp.xa_rows_crash`: the server is killed when the rows are prepared and
   before they are committed, for ten transactions (20 cases).
-- The suites: 118 tests of WARP and 16 of RAPID pass on `trunk` and `9.7`.
+- `warp.xa_transactions`: XA transactions that are committed and rolled back
+  by the session that prepared them and by another one, after the session is
+  gone, after a restart and after the server was killed.
+- The suites: 119 tests of WARP and 16 of RAPID pass on `trunk` and `9.7`.
 
 ### New variables and status counters
 
