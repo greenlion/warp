@@ -1,0 +1,9 @@
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+SET SESSION warp_parallel_hash_join=0;
+CREATE TABLE f (id INT,k INT) ENGINE=WARP;
+CREATE TABLE d (k INT,keepme INT) ENGINE=WARP;
+INSERT INTO f VALUES(1,NULL),(2,7),(3,8),(4,9);
+INSERT INTO d VALUES(NULL,1),(7,1);
+SELECT f.id FROM f STRAIGHT_JOIN d ON f.k <=> d.k WHERE d.keepme=1 ORDER BY f.id;
+DROP TABLE f,d;
