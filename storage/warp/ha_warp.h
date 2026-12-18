@@ -50,6 +50,9 @@
 #include <unordered_set>
 #include <shared_mutex>
 #include <set>
+#include <algorithm>
+#include <memory>
+#include <vector>
 #include <time.h>
 
 // MySQL utility includes
@@ -969,6 +972,17 @@ class warp_trx {
 
   /* true while the transaction is on the list of all the transactions */
   bool active_registered = false;
+
+  /* The older transactions that had not committed when this one started,
+     sorted.  For REPEATABLE READ and SERIALIZABLE their inserts and their
+     deletes stay invisible to this transaction, even after they commit.
+     Set by register_active_trx, never changed after. */
+  std::shared_ptr<const std::vector<uint64_t>> snapshot_uncommitted;
+  bool snapshot_excludes(uint64_t id) const {
+    return snapshot_uncommitted != nullptr &&
+           std::binary_search(snapshot_uncommitted->begin(),
+                              snapshot_uncommitted->end(), id);
+  }
 };
 
 class warp_global_data {
@@ -1073,7 +1087,12 @@ class warp_global_data {
      older transactions, so it can be removed when no transaction is older
      than the one that created it. */
   std::mutex active_trx_mtx;
-  std::set<uint64_t> active_trx;
+  /* transaction id -> its horizon: the smallest id of the transactions whose
+     changes it may not see (itself, or the oldest transaction of its
+     snapshot_uncommitted).  A history lock is needed as long as a
+     transaction has a horizon at or below the transaction of the lock. */
+  std::map<uint64_t, uint64_t> active_trx;
+  std::multiset<uint64_t> active_horizons;
 
   // write the current state to the state file
   void write();
@@ -1168,9 +1187,12 @@ class warp_global_data {
   uint64_t history_lock_total() const {
     return history_lock_count.load(std::memory_order_acquire);
   }
-  void register_active_trx(uint64_t trx_id);
+  /* puts the transaction on the list of those that exist and takes its
+     snapshot (warp_trx::snapshot_uncommitted) */
+  void register_active_trx(warp_trx *trx);
   void unregister_active_trx(uint64_t trx_id);
-  /* the smallest id of the transactions that exist, UINT64_MAX if none */
+  /* the smallest horizon of the transactions that exist (see active_trx),
+     UINT64_MAX if none */
   uint64_t oldest_active_trx();
   uint64_t active_trx_total();
   uint64_t get_next_trx_id();
