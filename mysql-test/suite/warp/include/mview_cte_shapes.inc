@@ -97,3 +97,7 @@ while ($_shape <= $shapes)
 --enable_query_log
 SELECT COUNT(*) AS tables_left FROM information_schema.tables WHERE table_schema = 'test' AND table_name NOT IN ('t1', 't2');
 DROP TABLE t1, t2;
+# The daemon reads the binary log after the fact: wait until it has read
+# the DROP, or it may take it for a DROP of the tables of the same name
+# that the next test creates and refresh their views.
+--source suite/warp/include/mview_sync_wait.inc
