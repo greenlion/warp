@@ -10193,6 +10193,19 @@ retry_lock:
           }
         };
         if(strength(test_lock.lock_type) < strength(lock_type)) {
+          /* An upgrade is granted only when no other transaction holds a
+             lock on the row: this entry may come before theirs, so every
+             lock of the row is checked, not only the ones seen so far. */
+          for(auto it3 = row_range.first; it3 != row_range.second; ++it3) {
+            const warp_lock &other = it3->second;
+            if(other.holder == trx->trx_id || other.lock_type == LOCK_HISTORY) {
+              continue;
+            }
+            warp_lock_log_conflict("upgrade-wait", rowid, trx->trx_id, other,
+                                   row_locks.size());
+            lock_mtx.unlock();
+            goto sleep;
+          }
           it2->second.lock_type = lock_type;
         }
         lock_mtx.unlock();
