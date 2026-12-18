@@ -1866,6 +1866,7 @@ class ha_warp : public handler {
     return flush_rc;
   }
   int delete_all_rows(void);
+  int recreate_table(void);
   int create(const char *name, TABLE *form, HA_CREATE_INFO *create_info,
              dd::Table *table_def);
   bool check_if_incompatible_data(HA_CREATE_INFO *info, uint table_changes);

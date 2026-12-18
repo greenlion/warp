@@ -2073,8 +2073,20 @@ int ha_warp::delete_table(const char *table_name, const dd::Table *) {
 
 }
 
-// int ha_warp::truncate(dd::Table *dd) {
+/* DELETE without a WHERE clause must not drop and recreate the table: that
+   is not part of the transaction of the statement.  Readers in other
+   sessions would see the table empty before the commit, and with atomic DDL
+   off a ROLLBACK could not bring the rows back.  Declining the fast path
+   makes the server delete the rows one at a time, under the transaction.
+   TRUNCATE TABLE is not affected: the table is recreated as DDL
+   (HTON_CAN_RECREATE). */
 int ha_warp::delete_all_rows() {
+  return HA_ERR_WRONG_COMMAND;
+}
+
+/* The table is emptied by dropping and recreating its data directory, for
+   ALTER TABLE ... TRUNCATE PARTITION, which is DDL. */
+int ha_warp::recreate_table() {
   int rc = delete_table(share->table_name.c_str(), NULL);
   if(rc) return rc;
   return create(share->table_name.c_str(), table, NULL, NULL);
