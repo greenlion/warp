@@ -1,0 +1,24 @@
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+call mtr.add_suppression("lock wait timeout");
+call mtr.add_suppression("WARP LOCKWAIT");
+CREATE TABLE t1 (id INT NOT NULL) ENGINE=WARP;
+INSERT INTO t1 VALUES (1);
+BEGIN;
+
+SELECT id FROM t1 LOCK IN SHARE MODE;
+connect (other, localhost, root,,);
+SET SESSION warp_lock_wait_timeout=1;
+BEGIN;
+SELECT id FROM t1 LOCK IN SHARE MODE;
+--disable_result_log
+--error 0,ER_GET_ERRNO
+SELECT id FROM t1 FOR UPDATE;
+--let $err = $mysql_errno
+--enable_result_log
+eval SELECT $err <> 0 AS upgrade_blocked;
+ROLLBACK;
+disconnect other;
+connection default;
+ROLLBACK;
+DROP TABLE t1;
