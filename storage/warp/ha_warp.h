@@ -1208,6 +1208,12 @@ class warp_global_data {
   int unlock(uint64_t rowid, warp_trx* trx);
   int downgrade_to_history_lock(uint64_t rowid, warp_trx* trx);
   int free_locks(warp_trx* trx);
+  /* the same for a transaction that has no warp_trx: a prepared XA
+     transaction that was recovered (warp_xa.h) */
+  void free_locks_of(uint64_t trx_id);
+  /* the exclusive lock that a prepared transaction held on a row it updated
+     or deleted, made again when the server starts (warp_xa_recover) */
+  void restore_row_lock(uint64_t rowid, uint64_t trx_id);
   uint64_t get_history_lock(uint64_t rowid);
   void cleanup_history_locks();
 

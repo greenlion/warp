@@ -396,6 +396,48 @@ static std::string warp_xa_trx_log(uint64_t trx_id) {
   return std::to_string(trx_id) + ".txlog";
 }
 
+/* The rows that a recovered prepared transaction deleted (an UPDATE deletes
+   the old version of the row), by transaction, protected by warp_xa_mtx:
+   their history locks are removed if it is rolled back. */
+static std::map<uint64_t, std::vector<uint64_t>> warp_xa_recovered_deletes;
+
+/* The locks of a prepared transaction live in memory and are gone after a
+   restart.  The rows it deleted or updated are locked again, exclusively,
+   and get their history locks back, before any session can write: until
+   the transaction is resolved no other transaction may change them, and
+   the transactions that do not see it keep seeing the rows. */
+static bool warp_xa_restore_locks(warp_global_data *state, const warp_xa_record &rec) {
+  if((rec.flags & WARP_XA_HAS_DELETES) == 0) return true;
+  const std::string log_name = warp_xa_trx_log(rec.trx_id);
+  FILE *log = fopen(log_name.c_str(), "rb");
+  if(log == NULL) {
+    sql_print_error("WARP: the transaction log %s of a prepared transaction is "
+                    "missing, its rows are not locked", log_name.c_str());
+    return false;
+  }
+  bool ok = true;
+  std::vector<uint64_t> &deleted = warp_xa_recovered_deletes[rec.trx_id];
+  char marker;
+  uint64_t rowid = 0;
+  while(fread(&marker, sizeof(marker), 1, log) == 1) {
+    if(marker != insert_marker && marker != delete_marker) continue;
+    if(fread(&rowid, sizeof(rowid), 1, log) != 1) {
+      ok = false;
+      break;
+    }
+    if(marker != delete_marker) continue;
+    state->restore_row_lock(rowid, rec.trx_id);
+    state->add_history_lock(rowid, rec.trx_id);
+    deleted.push_back(rowid);
+  }
+  fclose(log);
+  if(!ok) {
+    sql_print_error("WARP: the transaction log %s of a prepared transaction is "
+                    "truncated, the rows after its end are not locked", log_name.c_str());
+  }
+  return ok;
+}
+
 /* Called when the server starts, when the bitmaps are open: the
    transactions that are in doubt, and a new prepare log that has them. */
 static void warp_xa_recover(warp_global_data *state) {
@@ -414,6 +456,7 @@ static void warp_xa_recover(warp_global_data *state) {
     /* its rows are the rows of an open transaction: not visible, and not
        removed by the purge */
     state->register_open_trx(rec.trx_id);
+    warp_xa_restore_locks(state, rec);
     sql_print_information("WARP: the transaction %llu is prepared, the server decides "
                           "whether it is committed", (unsigned long long)rec.trx_id);
   }
@@ -502,6 +545,23 @@ static int warp_xa_end_by_xid(XID *xid, bool commit) {
   }
   warp_state->open_trx.erase(rec.trx_id);
   commit_mtx.unlock();
+  /* the locks that warp_xa_restore_locks made: a commit leaves the history
+     locks to cleanup_history_locks, a rollback removes them (the rows were
+     not deleted) */
+  std::vector<uint64_t> deleted;
+  {
+    std::lock_guard<std::mutex> guard(warp_xa_mtx);
+    auto it = warp_xa_recovered_deletes.find(rec.trx_id);
+    if(it != warp_xa_recovered_deletes.end()) {
+      deleted = std::move(it->second);
+      warp_xa_recovered_deletes.erase(it);
+    }
+  }
+  if(!commit) {
+    for(const uint64_t rowid : deleted) warp_state->remove_history_lock(rowid, rec.trx_id);
+  }
+  warp_state->free_locks_of(rec.trx_id);
+  warp_state->cleanup_history_locks();
   if(ok) {
     unlink(log_name.c_str());
     warp_xa_done(rec.trx_id);

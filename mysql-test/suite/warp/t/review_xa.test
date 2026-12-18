@@ -1,0 +1,38 @@
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+--source include/have_log_bin.inc
+call mtr.add_suppression("WARP LOCKWAIT");
+call mtr.add_suppression("lock wait timeout");
+call mtr.add_suppression("Found [0-9]+ prepared XA transactions");
+CREATE TABLE t1 (id INT NOT NULL, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1,10),(2,20);
+XA START 'review';
+UPDATE t1 SET v=11 WHERE id=1;
+XA END 'review';
+XA PREPARE 'review';
+# a second prepared transaction, rolled back after the restart
+connect (other, localhost, root,,);
+XA START 'review2';
+DELETE FROM t1 WHERE id=2;
+XA END 'review2';
+XA PREPARE 'review2';
+disconnect other;
+connection default;
+--source include/restart_mysqld.inc
+--disable_query_log
+SET SESSION warp_lock_wait_timeout=1;
+--disable_result_log
+--error 0,ER_GET_ERRNO,ER_LOCK_WAIT_TIMEOUT
+UPDATE t1 SET v=12 WHERE id=1;
+--enable_result_log
+--disable_result_log
+--error 0,ER_GET_ERRNO,ER_LOCK_WAIT_TIMEOUT
+DELETE FROM t1 WHERE id=2;
+--enable_result_log
+XA COMMIT 'review';
+XA ROLLBACK 'review2';
+SELECT id,v FROM t1 ORDER BY v;
+# the locks are released when the transactions end
+UPDATE t1 SET v=v+100;
+SELECT id,v FROM t1 ORDER BY v;
+DROP TABLE t1;
