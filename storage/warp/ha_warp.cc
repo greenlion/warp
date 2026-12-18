@@ -74,6 +74,8 @@
 */
 #define WARP_BITMAP_DEBUG
 #include <errno.h>
+#include <algorithm>
+#include <chrono>
 #include <optional>
 #include "ha_warp.h"
 #include "sql/tztime.h"
@@ -10091,13 +10093,16 @@ int warp_global_data::create_lock(uint64_t rowid, warp_trx* trx, int lock_type) 
   uint spin_count = 0;
   struct timespec sleep_time;
   struct timespec remaining_time;
-  sleep_time.tv_sec = (time_t)0;
-  sleep_time.tv_nsec = 100000000L; // sleep a millisecond
-  
-  // each sleep beyond the spin locks increments the 
-  // waiting time
-  ulonglong max_wait_time = THDVAR(current_thd, lock_wait_timeout) * 100000000L;
-  ulonglong wait_time = 0;
+  /* warp_lock_wait_timeout is in seconds.  The wait is measured against a
+     monotonic deadline, so the time spent retrying, and sleeps cut short,
+     are counted as they really are. */
+  const ulonglong timeout_seconds = THDVAR(current_thd, lock_wait_timeout);
+  const auto wait_start = std::chrono::steady_clock::now();
+  const auto deadline =
+      timeout_seconds >= (1ULL << 32)
+          ? std::chrono::steady_clock::time_point::max()
+          : wait_start + std::chrono::seconds(timeout_seconds);
+  const std::chrono::nanoseconds max_sleep = std::chrono::milliseconds(100);
   // create a new lock for our lock
   // will be deleted and replaced if 
   // we discover we already have this 
@@ -10258,20 +10263,26 @@ sleep:
   if(current_thd != NULL && thd_killed(current_thd)) {
     return ER_LOCK_ABORTED;
   }
-  if(spin_count++ > 0) {
-    
-    int err = nanosleep(&sleep_time, &remaining_time);
-    if(err < 0) {
-      if(err == EINTR) {
-        sleep_time=remaining_time;
-        goto sleep;
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if(now >= deadline) {
+      return ER_LOCK_WAIT_TIMEOUT;
+    }
+    // the first conflict is retried at once, later ones after a sleep
+    if(spin_count++ > 0) {
+      auto nap = std::min<std::chrono::nanoseconds>(max_sleep, deadline - now);
+      sleep_time.tv_sec = (time_t)(nap.count() / 1000000000LL);
+      sleep_time.tv_nsec = (long)(nap.count() % 1000000000LL);
+      while(nanosleep(&sleep_time, &remaining_time) != 0) {
+        if(errno != EINTR) {
+          return ER_LOCK_ABORTED;
+        }
+        if(current_thd != NULL && thd_killed(current_thd)) {
+          return ER_LOCK_ABORTED;
+        }
+        sleep_time = remaining_time;
       }
-      return ER_LOCK_ABORTED;
-     } 
-  }
-  wait_time += sleep_time.tv_nsec;
-  if(wait_time >= max_wait_time) {
-    return ER_LOCK_WAIT_TIMEOUT;
+    }
   }
 
   // lock sleep completed 
