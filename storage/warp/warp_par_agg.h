@@ -107,6 +107,7 @@ struct warp_pa_agg {
   bool replaced = false;       // the argument is given by the engine (not a DISTINCT aggregate)
   warp_pa_prog prog;           // SUM, AVG, MIN, MAX and COUNT of a number
   int str_col = -1;            // MIN, MAX, COUNT of a string column: position in warp_pa_plan::cols
+  const CHARSET_INFO *str_cs = nullptr;  // MIN, MAX of a string: the collation that orders the values
   int result_kind = PA_INT;    // PA_INT, PA_DEC, PA_REAL, PA_STR: the kind of the sum or of the extreme value
   int result_scale = 0;        // PA_DEC
   /* the constants that replace the argument */
@@ -125,7 +126,6 @@ struct warp_pa_state {
   warp_i128 ival = 0;
   double dval = 0;
   std::string sval;            // MIN, MAX of a string: the string
-  std::string skey;            // and its key in the collation
 };
 
 /* a value of a column of the group (or of the DISTINCT columns) */
@@ -926,6 +926,7 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
           if(slot < 0) return none;
           if(plan->cols[slot].kind == PA_STR) {
             agg.str_col = slot;
+            agg.str_cs = plan->cols[slot].cs;
             agg.result_kind = PA_STR;
             break;
           }
@@ -1255,6 +1256,14 @@ static inline void warp_pa_collation_key(const CHARSET_INFO *cs, const std::stri
   key->resize(length);
 }
 
+/* The order of two strings in a collation, for MIN and MAX.  The keys of
+   warp_pa_collation_key are for equality only: with PAD SPACE a binary
+   collation compares 'a' as 'a ', which sorts after 'a' followed by a tab,
+   while the key 'a' sorts before it. */
+static inline int warp_pa_collation_cmp(const CHARSET_INFO *cs, const std::string &a, const std::string &b) {
+  return cs->coll->strnncollsp(cs, (const uchar *)a.data(), a.size(), (const uchar *)b.data(), b.size());
+}
+
 /* the values of one column of one partition */
 struct warp_pa_loaded {
   warp_star_col ints;
@@ -1532,12 +1541,13 @@ static void warp_pa_slice(const warp_pa_plan &plan, const std::vector<warp_pa_lo
             const warp_pa_loaded &ld = loaded[agg.str_col];
             if(ld.has_nulls && ld.nulls.get(row) != 0) break;
             const std::string &s = (*ld.strs)[i];
-            warp_pa_collation_key(plan.cols[agg.str_col].cs, s, &collation_key);
             ++st.count;
-            if(!st.have || (is_min ? collation_key < st.skey : collation_key > st.skey)) {
+            if(!st.have) {
               st.have = true;
-              st.skey = collation_key;
               st.sval = s;
+            } else {
+              const int c = warp_pa_collation_cmp(agg.str_cs, s, st.sval);
+              if(is_min ? c < 0 : c > 0) st.sval = s;
             }
           } else if(agg.result_kind == PA_REAL) {
             double d;
@@ -1739,7 +1749,10 @@ static void warp_pa_merge_group(const warp_pa_plan &plan, warp_pa_group *dst, wa
       const bool is_min = agg.kind == warp_pa_agg::MIN;
       bool better;
       if(!d.have) better = true;
-      else if(agg.result_kind == PA_STR) better = is_min ? s.skey < d.skey : s.skey > d.skey;
+      else if(agg.result_kind == PA_STR) {
+        const int c = warp_pa_collation_cmp(agg.str_cs, s.sval, d.sval);
+        better = is_min ? c < 0 : c > 0;
+      }
       else if(agg.result_kind == PA_REAL) better = is_min ? s.dval < d.dval : s.dval > d.dval;
       else better = is_min ? s.ival < d.ival : s.ival > d.ival;
       if(better) {
@@ -1747,7 +1760,6 @@ static void warp_pa_merge_group(const warp_pa_plan &plan, warp_pa_group *dst, wa
         d.ival = s.ival;
         d.dval = s.dval;
         d.sval = std::move(s.sval);
-        d.skey = std::move(s.skey);
       }
     }
   }
