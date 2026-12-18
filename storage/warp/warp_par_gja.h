@@ -918,11 +918,12 @@ struct warp_gja_sink : warp_pa_sink_base {
           ++st.count;
           if(a.value_kind == WARP_GJ_STR) {
             const std::string s(v.s, v.n);
-            warp_pa_collation_key(nodes[a.node].cs, s, &l.collation_key);
-            if(!st.have || (is_min ? l.collation_key < st.skey : l.collation_key > st.skey)) {
+            if(!st.have) {
               st.have = true;
-              st.skey = l.collation_key;
               st.sval = s;
+            } else {
+              const int c = warp_pa_collation_cmp(nodes[a.node].cs, s, st.sval);
+              if(is_min ? c < 0 : c > 0) st.sval = s;
             }
           } else if(a.value_kind == WARP_GJ_REAL) {
             if(!st.have || (is_min ? v.d < st.dval : v.d > st.dval)) {
@@ -1119,6 +1120,7 @@ static std::shared_ptr<warp_pa_plan> warp_gja_make_plan(THD *thd, AccessPath *ag
               return (warp_pa_no(__LINE__), none);
             }
             agg.result_kind = PA_STR;
+            agg.str_cs = an.cs;
           } else if(an.kind == WARP_GJ_REAL) {
             if(sum->result_type() != REAL_RESULT) {
               undo();
