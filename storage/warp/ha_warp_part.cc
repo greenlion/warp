@@ -342,13 +342,9 @@ int ha_warp_part::reset() {
 }
 
 int ha_warp_part::delete_all_rows() {
-  int rc = 0;
-  for (auto &part : m_parts) {
-    const int part_rc = part->delete_all_rows();
-    if (part_rc != 0 && rc == 0) rc = part_rc;
-    part->update_row_count();
-  }
-  return rc;
+  /* see ha_warp::delete_all_rows: rows are deleted one at a time, under the
+     transaction */
+  return HA_ERR_WRONG_COMMAND;
 }
 
 int ha_warp_part::truncate_partition_low(dd::Table *) {
@@ -357,7 +353,7 @@ int ha_warp_part::truncate_partition_low(dd::Table *) {
   int rc = 0;
   for (uint i = m_part_info->get_first_used_partition(); i < MY_BIT_NONE;
        i = m_part_info->get_next_used_partition(i)) {
-    const int part_rc = m_parts[i]->delete_all_rows();
+    const int part_rc = m_parts[i]->recreate_table();
     if (part_rc != 0 && rc == 0) rc = part_rc;
     m_parts[i]->update_row_count();
   }
