@@ -1,0 +1,26 @@
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+CREATE TABLE t1 (id INT NOT NULL) ENGINE=WARP;
+INSERT INTO t1 VALUES (1),(2);
+connect (writer, localhost, root,,);
+BEGIN;
+UPDATE t1 SET id=3 WHERE id=2;
+INSERT INTO t1 VALUES (4);
+connection default;
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+BEGIN;
+SELECT id FROM t1 ORDER BY id;
+connection writer;
+COMMIT;
+connection default;
+SELECT id FROM t1 ORDER BY id;
+# the parallel aggregation reads the same snapshot
+SET SESSION warp_parallel_join_min_rows=0;
+SET SESSION warp_parallel_aggregation=1;
+SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM t1;
+SET SESSION warp_parallel_aggregation=0;
+SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM t1;
+COMMIT;
+SELECT id FROM t1 ORDER BY id;
+disconnect writer;
+DROP TABLE t1;

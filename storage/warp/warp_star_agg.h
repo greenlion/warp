@@ -336,6 +336,13 @@ struct warp_star_acc {
 struct warp_star_snapshot {
   uint64_t trx_id = 0;
   bool repeatable_read = false;   // REPEATABLE READ or SERIALIZABLE
+  /* the older transactions that had not committed when the transaction
+     started, see warp_trx::snapshot_uncommitted */
+  std::shared_ptr<const std::vector<uint64_t>> uncommitted;
+  bool excludes(uint64_t id) const {
+    return uncommitted != nullptr &&
+           std::binary_search(uncommitted->begin(), uncommitted->end(), id);
+  }
   bool check_rowids = false;      // rows may be deleted or have history locks
 };
 
@@ -1028,7 +1035,7 @@ static bool warp_star_trx_visible(const warp_star_snapshot &snap, uint64_t row_t
     return false;
   }
   if(row_trx < snap.trx_id) {
-    return true;
+    return !(snap.repeatable_read && snap.excludes(row_trx));
   }
   /* newer: visible for READ COMMITTED and READ UNCOMMITTED only */
   return !snap.repeatable_read;
@@ -1036,12 +1043,16 @@ static bool warp_star_trx_visible(const warp_star_snapshot &snap, uint64_t row_t
 
 static bool warp_star_row_visible(const warp_star_snapshot &snap, uint64_t rowid) {
   const uint64_t history = warp_state->get_history_lock(rowid);
-  if(history == 0 || history < snap.trx_id ||
-     (history > snap.trx_id && !snap.repeatable_read)) {
-    return !warp_state->delete_bitmap->is_set(rowid);
+  /* deleted or updated by this transaction */
+  if(history != 0 && history == snap.trx_id) {
+    return false;
   }
-  /* another transaction has deleted or updated the row */
-  return history != snap.trx_id;
+  /* deleted or updated by a transaction that the snapshot does not see */
+  if(history != 0 && snap.repeatable_read &&
+     (history > snap.trx_id || snap.excludes(history))) {
+    return true;
+  }
+  return !warp_state->delete_bitmap->is_set(rowid);
 }
 
 /* the dimension rows that pass the conditions of the dimension -> lookup */
@@ -2005,6 +2016,7 @@ static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
   snap.trx_id = trx->trx_id;
   snap.repeatable_read = (trx->isolation_level == ISO_REPEATABLE_READ ||
                           trx->isolation_level == ISO_SERIALIZABLE);
+  snap.uncommitted = trx->snapshot_uncommitted;
   snap.check_rowids = warp_state->has_history_locks() || warp_state->delete_bitmap->may_have_bits();
   plan.blocks = THDVAR(thd, star_aggregation_blocks);
 

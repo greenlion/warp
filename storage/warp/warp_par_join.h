@@ -2125,6 +2125,7 @@ static bool warp_pj_execute(warp_pj_plan &plan, std::string *error) {
   snap.trx_id = trx->trx_id;
   snap.repeatable_read = (trx->isolation_level == ISO_REPEATABLE_READ ||
                           trx->isolation_level == ISO_SERIALIZABLE);
+  snap.uncommitted = trx->snapshot_uncommitted;
   snap.check_rowids = warp_state->has_history_locks() || warp_state->delete_bitmap->may_have_bits();
 
   for(int l = 1; l <= plan.nbuild; ++l) plan.tables[l].semi.clear();
