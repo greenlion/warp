@@ -10743,18 +10743,32 @@ int warp_global_data::downgrade_to_history_lock(uint64_t rowid, warp_trx* trx) {
 }
 
 int warp_global_data::free_locks(warp_trx* trx) {
+  free_locks_of(trx->trx_id);
+  return 0;
+}
+
+void warp_global_data::restore_row_lock(uint64_t rowid, uint64_t trx_id) {
+  warp_lock lock;
+  lock.holder = trx_id;
+  lock.waiting_on = 0;
+  lock.lock_type = LOCK_EX;
+  std::lock_guard<std::mutex> guard(lock_mtx);
+  add_row_lock(rowid, lock);
+}
+
+void warp_global_data::free_locks_of(uint64_t trx_id) {
   lock_mtx.lock();
   /* Only the rows the transaction has locked are looked at
      (trx_lock_rowids): the cost of a commit is the number of its own
      locks.  Walking all of row_locks made every commit cost the locks of
      all the transactions while it held the engine-wide mutex, so parallel
      loads into a table with a unique key took turns. */
-  auto rows = trx_lock_rowids.find(trx->trx_id);
+  auto rows = trx_lock_rowids.find(trx_id);
   if(rows != trx_lock_rowids.end()) {
     for(uint64_t rowid : rows->second) {
       auto range = row_locks.equal_range(rowid);
       for(auto it = range.first; it != range.second;) {
-        if(it->second.holder == trx->trx_id) {
+        if(it->second.holder == trx_id) {
           it = row_locks.erase(it);
         } else {
           ++it;
@@ -10764,7 +10778,6 @@ int warp_global_data::free_locks(warp_trx* trx) {
     trx_lock_rowids.erase(rows);
   }
   lock_mtx.unlock();
-  return 0;
 }
 
 // returns 0 if no history lock or the trx_id that created
