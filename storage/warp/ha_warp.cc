@@ -90,6 +90,8 @@ static void forget_partitions(const char *table_name);
 /* warp_ddl.h */
 static handlerton *warp_ddl_hton = nullptr;
 static int warp_prepare(handlerton *, THD *thd, bool all);
+static int warp_start_consistent_snapshot(handlerton *hton, THD *thd);
+static warp_trx *warp_create_trx(handlerton *hton, THD *thd);
 static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *);
 static xa_status_code warp_commit_by_xid(handlerton *, XID *xid);
 static xa_status_code warp_rollback_by_xid(handlerton *, XID *xid);
@@ -614,6 +616,7 @@ static int warp_init_func(void *p) {
   warp_hton->rm_tmp_tables = default_rm_tmp_tables;
   warp_hton->commit = warp_commit;
   warp_hton->rollback = warp_rollback;
+  warp_hton->start_consistent_snapshot = warp_start_consistent_snapshot;
   warp_hton->savepoint_offset = sizeof(warp_savepoint);
   warp_hton->savepoint_set = warp_savepoint_set;
   warp_hton->savepoint_rollback = warp_savepoint_rollback;
@@ -8773,10 +8776,17 @@ int ha_warp::external_lock(THD *thd, int lock_type){
 }
 
 warp_trx* ha_warp::create_trx(THD* thd) {
+  return warp_create_trx(warp_hton, thd);
+}
+
+/* The transaction of a session, and with it its snapshot (see
+   warp_global_data::register_active_trx): the rows that a REPEATABLE READ
+   transaction sees are those that were committed when it was made. */
+static warp_trx *warp_create_trx(handlerton *hton, THD *thd) {
   trx_mutex.lock();
   auto trx = new warp_trx;
   trx->isolation_level = thd_get_trx_isolation(thd);
-  thd->get_ha_data(warp_hton->slot)->ha_ptr = (void*)trx;
+  thd->get_ha_data(hton->slot)->ha_ptr = (void*)trx;
   trx->begin();
   warp_state->register_active_trx(trx);
   trx->active_registered = true;
@@ -8785,6 +8795,30 @@ warp_trx* ha_warp::create_trx(THD* thd) {
   trx->autocommit = !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN);
   trx_mutex.unlock();
   return trx;
+}
+
+/* START TRANSACTION WITH CONSISTENT SNAPSHOT: the transaction, and so its
+   snapshot, is made now, not when it first reads a WARP table.  A session
+   that takes a snapshot while other sessions cannot write (the WARP_MVIEW
+   daemon under LOCK TABLES ... READ, for example) sees the tables as they
+   were then, also after they are unlocked. */
+static int warp_start_consistent_snapshot(handlerton *hton, THD *thd) {
+  warp_trx *trx = warp_get_trx(hton, thd);
+  if(trx == NULL) {
+    trx = warp_create_trx(hton, thd);
+    if(trx == NULL) return 1;
+  }
+  /* The snapshot is for the statements that come: the transaction ends
+     when the transaction of the server commits or rolls back, not at the
+     end of a statement (REFRESH MATERIALIZED VIEW runs its statements
+     without BEGIN, see start_warp_snapshot in sql_mview.cc). */
+  trx->autocommit = false;
+  if(!trx->registered) {
+    trx->registered = true;
+    trans_register_ha(thd, true, hton, const_cast<ulonglong *>(&(trx->trx_id)));
+  }
+  trans_register_ha(thd, false, hton, const_cast<ulonglong *>(&(trx->trx_id)));
+  return 0;
 }
 
 /* The log of the transaction: its inserts, its deletes and the savepoints

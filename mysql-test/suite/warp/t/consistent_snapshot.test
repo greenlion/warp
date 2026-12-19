@@ -1,0 +1,38 @@
+--echo #
+--echo # START TRANSACTION WITH CONSISTENT SNAPSHOT makes the snapshot of a
+--echo # REPEATABLE READ transaction at once, not when it first reads a WARP
+--echo # table: the rows that are committed after it are not seen.
+--echo #
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+--enable_query_log
+CREATE TABLE t1 (id INT NOT NULL, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1, 10), (2, 20);
+
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+
+connect (writer, localhost, root,,);
+INSERT INTO t1 VALUES (3, 30);
+UPDATE t1 SET v = 21 WHERE id = 2;
+DELETE FROM t1 WHERE id = 1;
+disconnect writer;
+
+connection default;
+--echo # the snapshot: none of the changes of the writer
+SELECT id, v FROM t1 ORDER BY id;
+SELECT COUNT(*), SUM(v) FROM t1;
+COMMIT;
+--echo # after the commit: all of them
+SELECT id, v FROM t1 ORDER BY id;
+
+--echo # a plain START TRANSACTION makes the snapshot at the first read
+START TRANSACTION;
+connect (writer, localhost, root,,);
+INSERT INTO t1 VALUES (4, 40);
+disconnect writer;
+connection default;
+SELECT id, v FROM t1 ORDER BY id;
+COMMIT;
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+DROP TABLE t1;

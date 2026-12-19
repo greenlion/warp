@@ -1,0 +1,37 @@
+#
+# START TRANSACTION WITH CONSISTENT SNAPSHOT makes the snapshot of a
+# REPEATABLE READ transaction at once, not when it first reads a WARP
+# table: the rows that are committed after it are not seen.
+#
+CREATE TABLE t1 (id INT NOT NULL, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1, 10), (2, 20);
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+INSERT INTO t1 VALUES (3, 30);
+UPDATE t1 SET v = 21 WHERE id = 2;
+DELETE FROM t1 WHERE id = 1;
+# the snapshot: none of the changes of the writer
+SELECT id, v FROM t1 ORDER BY id;
+id	v
+1	10
+2	20
+SELECT COUNT(*), SUM(v) FROM t1;
+COUNT(*)	SUM(v)
+2	30
+COMMIT;
+# after the commit: all of them
+SELECT id, v FROM t1 ORDER BY id;
+id	v
+2	21
+3	30
+# a plain START TRANSACTION makes the snapshot at the first read
+START TRANSACTION;
+INSERT INTO t1 VALUES (4, 40);
+SELECT id, v FROM t1 ORDER BY id;
+id	v
+2	21
+3	30
+4	40
+COMMIT;
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+DROP TABLE t1;
