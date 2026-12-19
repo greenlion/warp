@@ -51,6 +51,7 @@
 
 #include "warp_mview.h"
 
+#include <charconv>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -240,6 +241,15 @@ static void append_fraction(std::string *out, unsigned long usec,
   @param ptr   the field in the row image
   @param size  its size, from table_def::calc_field_size_checked()
 */
+/* An integer as a decimal literal (snprintf is a large part of the time
+   the reader spends on a row) */
+template <typename T>
+static void append_integer(std::string *out, T v) {
+  char buf[24];
+  const std::to_chars_result r = std::to_chars(buf, buf + sizeof(buf), v);
+  out->append(buf, r.ptr);
+}
+
 static bool field_literal(const Table_map_info &map, unsigned col,
                           const uchar *ptr, uint32 size, std::string *out,
                           bool *exact, std::string *why) {
@@ -281,7 +291,7 @@ static bool field_literal(const Table_map_info &map, unsigned col,
             *why = "unexpected integer size";
             return true;
         }
-        snprintf(buf, sizeof(buf), "%llu", v);
+        append_integer(out, v);
       } else {
         longlong v = 0;
         switch (size) {
@@ -304,9 +314,8 @@ static bool field_literal(const Table_map_info &map, unsigned col,
             *why = "unexpected integer size";
             return true;
         }
-        snprintf(buf, sizeof(buf), "%lld", v);
+        append_integer(out, v);
       }
-      out->append(buf);
       return false;
     }
 
@@ -444,8 +453,7 @@ static bool field_literal(const Table_map_info &map, unsigned col,
       }
       ulonglong v = 0;
       for (uint32 i = 0; i < size; i++) v = (v << 8) | ptr[i]; /* big endian */
-      snprintf(buf, sizeof(buf), "%llu", v);
-      out->append(buf);
+      append_integer(out, v);
       return false;
     }
 
@@ -458,8 +466,7 @@ static bool field_literal(const Table_map_info &map, unsigned col,
       ulonglong v = 0;
       for (uint32 i = 0; i < size; i++)
         v |= static_cast<ulonglong>(ptr[i]) << (8 * i); /* little endian */
-      snprintf(buf, sizeof(buf), "%llu", v);
-      out->append(buf);
+      append_integer(out, v);
       return false;
     }
 
