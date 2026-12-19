@@ -36,4 +36,36 @@ n	s
 missing
 0
 DROP MATERIALIZED VIEW m;
+#
+# The same for a join view, filled by several sessions (each one reads
+# the same snapshot) and by one
+#
+DELETE FROM t WHERE id = 9999999;
+CREATE MATERIALIZED VIEW j ENGINE=WARP REFRESH MANUAL AS SELECT t.id, t.g, t.x * u.y AS xy FROM t JOIN u ON u.k = t.k;
+REFRESH MATERIALIZED VIEW j;
+SET SESSION lock_wait_timeout = 2;
+INSERT INTO t VALUES (9999990, 1, 1, 50);
+refresh_running
+1
+SET SESSION lock_wait_timeout = DEFAULT;
+# the view has the rows of the snapshot
+missing
+0
+extra
+0
+DELETE FROM t WHERE id = 9999990;
+SET SESSION mview_populate_threads = 1;
+REFRESH MATERIALIZED VIEW j;
+SET SESSION lock_wait_timeout = 2;
+INSERT INTO t VALUES (9999991, 1, 1, 50);
+refresh_running
+1
+SET SESSION lock_wait_timeout = DEFAULT;
+# the view has the rows of the snapshot
+missing
+0
+extra
+0
+DELETE FROM t WHERE id = 9999991;
+DROP MATERIALIZED VIEW j;
 DROP TABLE t, u;

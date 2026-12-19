@@ -1,0 +1,79 @@
+--echo #
+--echo # WARP_MVIEW daemon: a stale join view of WARP tables refreshed by the
+--echo # user.  The REFRESH lets writers in once it has its snapshot; the
+--echo # daemon reads their changes while the view is still stale and does not
+--echo # collect them for it.  The REFRESH records the position at which it let
+--echo # writers in, and the daemon, which is past it, fills the view again.
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--source include/not_valgrind.inc
+
+call mtr.add_suppression("WARP_MVIEW");
+call mtr.add_suppression("MY-015655");
+call mtr.add_suppression("Materialized view .test.j. is skipped");
+
+SET SESSION cte_max_recursion_depth = 10000000;
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, k INT, x INT) ENGINE=WARP;
+CREATE TABLE u (k INT NOT NULL PRIMARY KEY, y INT) ENGINE=WARP;
+INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1500000)
+  SELECT i, i MOD 1000, i MOD 97 FROM s;
+INSERT INTO u WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 999)
+  SELECT i, i MOD 13 FROM s;
+CREATE MATERIALIZED VIEW j ENGINE=WARP AS
+  SELECT t.id, t.x, u.y FROM t JOIN u ON u.k = t.k WHERE t.x <> 5;
+
+INSERT INTO t VALUES (1999998, 1, 1);
+--source suite/warp/include/mview_sync_wait.inc
+--let $wait_condition = SELECT COUNT(*) = 1 FROM j WHERE id = 1999998
+--source include/wait_condition.inc
+--echo # the view becomes stale
+DROP TABLE u;
+INSERT INTO t VALUES (1999999, 1, 1);
+--let $wait_condition = SELECT VARIABLE_VALUE = 1 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views'
+--source include/wait_condition.inc
+CREATE TABLE u (k INT NOT NULL PRIMARY KEY, y INT) ENGINE=WARP;
+INSERT INTO u WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 999)
+  SELECT i, i MOD 13 FROM s;
+
+--echo # REFRESH; a row is written while the view is filled
+--connect (refresher, localhost, root,,)
+--let $refresher_id = `SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID()`
+--send REFRESH MATERIALIZED VIEW j
+--connection default
+--let $wait_condition = SELECT COUNT(*) > 0 FROM performance_schema.metadata_locks WHERE OWNER_THREAD_ID = $refresher_id AND OBJECT_SCHEMA = 'test' AND OBJECT_NAME = 't' AND LOCK_STATUS = 'GRANTED'
+--let $wait_timeout = 60
+--source include/wait_condition.inc
+SET SESSION lock_wait_timeout = 10;
+INSERT INTO t VALUES (2000000, 7, 1);
+SET SESSION lock_wait_timeout = DEFAULT;
+--echo # the daemon reads it while the view is stale
+--source suite/warp/include/mview_sync_wait.inc
+--disable_query_log
+eval SELECT COUNT(*) > 0 AS refresh_running FROM performance_schema.metadata_locks WHERE OWNER_THREAD_ID = $refresher_id AND OBJECT_SCHEMA = 'test' AND OBJECT_NAME = 'j';
+--enable_query_log
+--connection refresher
+--reap
+--disconnect refresher
+--connection default
+
+--echo # the view is maintained again and has the row
+--let $wait_condition = SELECT VARIABLE_VALUE = 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views'
+--source include/wait_condition.inc
+--source suite/warp/include/mview_sync_wait.inc
+--let $wait_condition = SELECT COUNT(*) = 1 FROM j WHERE id = 2000000
+--let $wait_timeout = 60
+--source include/wait_condition.inc
+SELECT * FROM j WHERE id = 2000000;
+--disable_query_log
+SELECT COUNT(*) AS missing FROM t JOIN u ON u.k = t.k LEFT JOIN j ON j.id = t.id WHERE t.x <> 5 AND j.id IS NULL;
+SELECT (SELECT COUNT(*) FROM j) - (SELECT COUNT(*) FROM t JOIN u ON u.k = t.k WHERE t.x <> 5) AS extra;
+--enable_query_log
+--echo # and is followed
+INSERT INTO t VALUES (2000001, 8, 2);
+--let $wait_condition = SELECT COUNT(*) = 1 FROM j WHERE id = 2000001
+--source include/wait_condition.inc
+SELECT * FROM j WHERE id = 2000001;
+
+DROP MATERIALIZED VIEW j;
+DROP TABLE t, u;

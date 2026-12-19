@@ -225,6 +225,14 @@ struct Mview_def {
   /// its hidden views are made first and then filled by one REFRESH.  The
   /// view is not maintained and not used for queries until then.
   bool unfilled{false};
+  /// The binary log position (file name without directories, offset) at
+  /// which the last REFRESH let writers change the base tables while it
+  /// filled the view from a snapshot of them: the view is exact as of it.
+  /// Empty when the base tables stayed locked until the view was stored.
+  /// A daemon that did not collect the changes of the view's tables while
+  /// it read past this position must fill the view again.
+  std::string writers_file;
+  uint64_t writers_pos{0};
   /// Table instances in FROM-clause order.
   std::vector<Mview_table> tables;
   /// Index into tables of the root instance (join views).
