@@ -815,9 +815,9 @@ struct View_rt {
   /// A MIN or MAX may have lost its value: apply with the base tables
   /// locked.
   bool force_pin{false};
-  /// The view and all its base tables are InnoDB: its queries on the base
-  /// tables read the snapshot of a transaction, so the tables are locked
-  /// only while the snapshot is made.
+  /// The view and all its base tables are InnoDB, or all are WARP: its
+  /// queries on the base tables read the snapshot of a transaction, so the
+  /// tables are locked only while the snapshot is made.
   bool snapshot_class{false};
   /// The snapshot way failed: apply with the tables locked the next time.
   bool no_snapshot{false};
@@ -2067,11 +2067,17 @@ bool Daemon::load_registry() {
       mark_in_sync(i);
       adopt = false;
     }
-    if (def.is_aggregate && strcasecmp(def.engine.c_str(), "InnoDB") == 0) {
-      /* are all base tables InnoDB? */
+    if (def.is_aggregate && (strcasecmp(def.engine.c_str(), "InnoDB") == 0 ||
+                             strcasecmp(def.engine.c_str(), "WARP") == 0)) {
+      /* Are all base tables of the engine of the view?  InnoDB and WARP
+         both read a REPEATABLE READ transaction from the snapshot that START
+         TRANSACTION WITH CONSISTENT SNAPSHOT makes, and the view is written
+         in the same transaction, of one engine. */
+      const std::string engine =
+          strcasecmp(def.engine.c_str(), "WARP") == 0 ? "WARP" : "InnoDB";
       std::string sql =
           "SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.tables "
-          "WHERE engine = 'InnoDB' AND (FALSE";
+          "WHERE engine = '" + engine + "' AND (FALSE";
       std::set<std::string> distinct;
       for (const Mview_table &table : def.tables) {
         if (!distinct.insert(table_key(table.db, table.table)).second)
@@ -3708,7 +3714,8 @@ void Daemon::release_pin() {
 
 /**
   With the base tables locked: open a transaction with a consistent
-  snapshot for the views whose base tables are all InnoDB.  The snapshot is
+  snapshot for the aggregate views that are of the engine of all their base
+  tables, InnoDB or WARP.  The snapshot is
   the tables as of the position that was noted, so the lock is not needed
   any more for these views; it is released at once when no other view
   needs it.
@@ -3755,7 +3762,7 @@ void Daemon::begin_snapshot() {
 
 /**
   Apply the batch to the views of the snapshot, all in the transaction that
-  has the snapshot (they are InnoDB tables: one commit).  When anything
+  has the snapshot (InnoDB and WARP tables: one commit).  When anything
   goes wrong the transaction is rolled back and the views are applied the
   slow way, with the tables locked, where errors are retried.
 */
