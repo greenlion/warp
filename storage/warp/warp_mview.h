@@ -35,6 +35,7 @@
 #include <string>
 #include <vector>
 
+#include "my_bitmap.h"
 #include "my_inttypes.h"
 #include "mysql/plugin.h"
 #include "mysql/status_var.h"
@@ -141,6 +142,25 @@ struct Row_change {
 bool decode_rows(const Table_map_info &map, Rows_log_event *ev,
                  const std::vector<unsigned> &columns,
                  std::vector<Row_change> *rows, std::string *why);
+
+/**
+  A row event, copied so that its rows can be decoded later in another
+  thread (the event itself is deleted when the next one is read).
+*/
+struct Rows_event_copy {
+  int type{0};  ///< Log_event_type
+  unsigned long width{0};
+  std::vector<unsigned char> images;
+  std::vector<my_bitmap_map> cols, cols_ai;
+  unsigned cols_bits{0}, cols_ai_bits{0};
+};
+
+void copy_rows_event(Rows_log_event *ev, Rows_event_copy *copy);
+
+/** decode_rows() of a copied event */
+bool decode_rows_copy(const Table_map_info &map, Rows_event_copy *copy,
+                      const std::vector<unsigned> &columns,
+                      std::vector<Row_change> *rows, std::string *why);
 
 }  // namespace warp_mview
 

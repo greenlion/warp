@@ -51,6 +51,7 @@
 
 #include "warp_mview.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cinttypes>
 #include <cmath>
@@ -650,9 +651,15 @@ static const uchar *walk_image(const Table_map_info &map, const uchar *ptr,
   return ptr;
 }
 
-bool decode_rows(const Table_map_info &map, Rows_log_event *ev,
-                 const std::vector<unsigned> &columns,
-                 std::vector<Row_change> *rows, std::string *why) {
+/* The rows of a row event: its type, column count, column bitmaps and the
+   images; see decode_rows() */
+static bool decode_images(const Table_map_info &map,
+                          mysql::binlog::event::Log_event_type type,
+                          unsigned long width, const MY_BITMAP *cols,
+                          const MY_BITMAP *cols_ai, const uchar *ptr,
+                          const uchar *end,
+                          const std::vector<unsigned> &columns,
+                          std::vector<Row_change> *rows, std::string *why) {
   using namespace mysql::binlog::event;
 
   if (map.def == nullptr) {
@@ -665,12 +672,11 @@ bool decode_rows(const Table_map_info &map, Rows_log_event *ev,
       return true;
     }
   }
-  if (ev->get_width() != map.column_count) {
+  if (width != map.column_count) {
     *why = "the row event and the table map disagree on the column count";
     return true;
   }
 
-  const Log_event_type type = ev->get_type_code();
   const bool is_update =
       type == UPDATE_ROWS_EVENT || type == PARTIAL_UPDATE_ROWS_EVENT;
   const bool is_partial = type == PARTIAL_UPDATE_ROWS_EVENT;
@@ -680,19 +686,16 @@ bool decode_rows(const Table_map_info &map, Rows_log_event *ev,
     return true;
   }
 
-  const MY_BITMAP *cols = ev->get_cols();
-  const MY_BITMAP *cols_ai = ev->get_cols_ai();
   if (cols->n_bits != map.column_count ||
       (is_update && cols_ai->n_bits != map.column_count)) {
     *why = "the column bitmaps of the row event have the wrong width";
     return true;
   }
 
-  const uchar *ptr = Rows_event_peek::rows_begin(*ev);
-  const uchar *end = Rows_event_peek::rows_end(*ev);
   if (ptr == nullptr || end == nullptr || end < ptr) return false; /* no rows */
 
   while (ptr < end) {
+    const uchar *row_begin = ptr;
     Row_change row;
     if (is_write) {
       row.kind = Row_change::INSERT;
@@ -705,9 +708,72 @@ bool decode_rows(const Table_map_info &map, Rows_log_event *ev,
                          &row.after, why);
     }
     if (ptr == nullptr) return true;
+    if (ptr <= row_begin) {
+      /* a row of no bytes: the images cannot be walked */
+      *why = "a row image of the row event is empty";
+      return true;
+    }
     rows->push_back(std::move(row));
   }
   return false;
+}
+
+bool decode_rows(const Table_map_info &map, Rows_log_event *ev,
+                 const std::vector<unsigned> &columns,
+                 std::vector<Row_change> *rows, std::string *why) {
+  return decode_images(map, ev->get_type_code(), ev->get_width(),
+                       ev->get_cols(), ev->get_cols_ai(),
+                       Rows_event_peek::rows_begin(*ev),
+                       Rows_event_peek::rows_end(*ev), columns, rows, why);
+}
+
+static void copy_bitmap(const MY_BITMAP *from, std::vector<my_bitmap_map> *to,
+                        unsigned *bits) {
+  *bits = from == nullptr ? 0 : from->n_bits;
+  to->clear();
+  if (from == nullptr || from->bitmap == nullptr) return;
+  to->assign(from->bitmap, from->bitmap + no_words_in_map(from));
+}
+
+void copy_rows_event(Rows_log_event *ev, Rows_event_copy *copy) {
+  copy->type = static_cast<int>(ev->get_type_code());
+  copy->width = ev->get_width();
+  const uchar *begin = Rows_event_peek::rows_begin(*ev);
+  const uchar *end = Rows_event_peek::rows_end(*ev);
+  if (begin != nullptr && end != nullptr && end > begin)
+    copy->images.assign(begin, end);
+  else
+    copy->images.clear();
+  copy_bitmap(ev->get_cols(), &copy->cols, &copy->cols_bits);
+  copy_bitmap(ev->get_cols_ai(), &copy->cols_ai, &copy->cols_ai_bits);
+}
+
+bool decode_rows_copy(const Table_map_info &map, Rows_event_copy *copy,
+                      const std::vector<unsigned> &columns,
+                      std::vector<Row_change> *rows, std::string *why) {
+  /* bitmap_init() clears the buffer: the bits are copied back */
+  std::vector<my_bitmap_map> cols_buf(copy->cols), cols_ai_buf(copy->cols_ai);
+  MY_BITMAP cols, cols_ai;
+  cols.bitmap = nullptr;
+  cols_ai.bitmap = nullptr;
+  if (cols_buf.empty() ||
+      bitmap_init(&cols, cols_buf.data(), copy->cols_bits)) {
+    *why = "the row event has no column bitmap";
+    return true;
+  }
+  std::copy(copy->cols.begin(), copy->cols.end(), cols_buf.begin());
+  const bool has_ai = !cols_ai_buf.empty() &&
+                      !bitmap_init(&cols_ai, cols_ai_buf.data(),
+                                   copy->cols_ai_bits);
+  if (has_ai)
+    std::copy(copy->cols_ai.begin(), copy->cols_ai.end(),
+              cols_ai_buf.begin());
+  const uchar *begin = copy->images.empty() ? nullptr : copy->images.data();
+  return decode_images(
+      map, static_cast<mysql::binlog::event::Log_event_type>(copy->type),
+      copy->width, &cols, has_ai ? &cols_ai : &cols, begin,
+      begin == nullptr ? nullptr : begin + copy->images.size(), columns, rows,
+      why);
 }
 
 }  // namespace warp_mview
