@@ -936,7 +936,8 @@ class Daemon {
   Apply_result refresh_view(size_t view, const char *reason);
   bool apply_view_once(size_t view,
                        const std::map<std::string, Key_sets> &keys,
-                       Sql_error *error, std::string *need_refresh);
+                       Sql_error *error, std::string *need_refresh,
+                       bool commit = true);
   bool all_tables_warp(const Mview_def &def);
   bool clear_delta_table(size_t view, const Mview_table &table,
                          const std::string &name, Sql_error *error);
@@ -964,6 +965,14 @@ class Daemon {
     return view_tables.count(key) != 0;
   }
   bool waits_for(size_t view, const std::set<size_t> &waiting) const;
+  /* Is the table of the view a base table of another view? */
+  bool has_readers(size_t view) const {
+    for (size_t i = 0; i < rt.size(); i++)
+      if (std::find(rt[i].deps.begin(), rt[i].deps.end(), view) !=
+          rt[i].deps.end())
+        return true;
+    return false;
+  }
   bool has_new_synthetic(size_t view) const;
   void note_consumed(size_t view);
   /* Join views with a WHERE read their base tables to map old rows to
@@ -2001,12 +2010,21 @@ bool Daemon::load_registry() {
       read with the view known: nothing is missing and no refresh is
       needed.
 
+      A REFRESH of a WARP view of WARP tables lets writers in once it has
+      its snapshot, and records that position in the definition
+      (writers_file, writers_pos).  For a view that is followed, the
+      changes after it are collected and applied after the REFRESH (it
+      holds the view's lock).  A stale view is not followed: when the
+      reader is past the position, it may have read changes the view does
+      not have, and the view is refreshed again.
+
       A refresh is needed ("adopt") for a view that this daemon saw as
       REFRESH MANUAL (ALTER does not fill it), and for a view that is not
       in the state file when the daemon starts: what happened to it while
       the daemon did not run is not known.
     */
     bool adopt;
+    bool must_refresh = false;
     auto before = previous_views.find(view.name);
     if (entry == known.end()) {
       adopt = !ever_loaded ||
@@ -2018,6 +2036,15 @@ bool Daemon::load_registry() {
         continue;
       adopt = false;
       entry->second.stale = false;
+      /* A REFRESH that let writers in while it filled the view from a
+         snapshot: the changes after its position that the reader read
+         while the view was stale were not collected for it. */
+      if (!def.writers_file.empty()) {
+        const int ordinal = file_ordinal(def.writers_file);
+        if (ordinal < 0 || ordinal < reader_ordinal ||
+            (ordinal == reader_ordinal && def.writers_pos < reader_pos))
+          must_refresh = true;
+      }
     } else {
       adopt = false; /* followed without a gap, or made again */
     }
@@ -2026,6 +2053,13 @@ bool Daemon::load_registry() {
       entry->second.signature = view.signature;
     }
     if (refresh_all_pending) adopt = true;
+    if (must_refresh) {
+      log_limited(INFORMATION_LEVEL, view.name + " writers",
+                  "materialized view " + view.name +
+                      " was refreshed while it was stale and its base "
+                      "tables changed after its snapshot; it is refreshed "
+                      "again");
+    }
 
     if (def.is_aggregate) {
       /* An aggregate view says itself up to where it is exact.  It needs a
@@ -2057,22 +2091,29 @@ bool Daemon::load_registry() {
         behind = ordinal < reader_ordinal ||
                  (ordinal == reader_ordinal && view.pos < reader_pos);
       }
-      if (usable && !behind && !refresh_all_pending) {
+      if (usable && !behind && !refresh_all_pending && !must_refresh) {
         mark_in_sync(i);
         adopt = false;
       } else {
         adopt = true;
       }
+    } else if (must_refresh) {
+      adopt = true;
     } else if (!adopt || (!sv_adopt_refresh && !refresh_all_pending)) {
       mark_in_sync(i);
       adopt = false;
     }
-    if (def.is_aggregate && (strcasecmp(def.engine.c_str(), "InnoDB") == 0 ||
-                             strcasecmp(def.engine.c_str(), "WARP") == 0)) {
+    if ((def.is_aggregate &&
+         (strcasecmp(def.engine.c_str(), "InnoDB") == 0 ||
+          strcasecmp(def.engine.c_str(), "WARP") == 0)) ||
+        (!def.is_aggregate && view.join_where &&
+         strcasecmp(def.engine.c_str(), "WARP") == 0)) {
       /* Are all base tables of the engine of the view?  InnoDB and WARP
          both read a REPEATABLE READ transaction from the snapshot that START
          TRANSACTION WITH CONSISTENT SNAPSHOT makes, and the view is written
-         in the same transaction, of one engine. */
+         in the same transaction, of one engine.  A join view reads its
+         base tables with INSERT ... SELECT, which InnoDB does not read
+         from the snapshot (locking reads): only WARP join views. */
       const std::string engine =
           strcasecmp(def.engine.c_str(), "WARP") == 0 ? "WARP" : "InnoDB";
       std::string sql =
@@ -3011,7 +3052,8 @@ bool Daemon::insert_null_keys(const std::string &head, const std::string &lhs,
 */
 bool Daemon::apply_view_once(size_t view,
                              const std::map<std::string, Key_sets> &keys,
-                             Sql_error *error, std::string *need_refresh) {
+                             Sql_error *error, std::string *need_refresh,
+                             bool commit) {
   const Mview_def &def = views[view];
   View_rt &v = rt[view];
   const Mview_table &root = def.tables[def.root];
@@ -3215,11 +3257,12 @@ bool Daemon::apply_view_once(size_t view,
      Not needed: recomputing by root key may be repeated.  (Aggregate views
      record theirs here, see apply_agg_once().) */
 
+  st_keys.fetch_add(static_cast<unsigned long long>(root_keys));
+  if (!commit) return false; /* the caller commits */
   /* -- commit -- */
   if (cascade_before_commit(view)) return true;
   if (exec("COMMIT", error)) return true;
   cascade_publish(view);
-  st_keys.fetch_add(static_cast<unsigned long long>(root_keys));
   return false;
 }
 
@@ -3396,7 +3439,10 @@ Apply_result Daemon::apply_view(size_t view,
   for all engines: the statements that read the base tables are INSERT ...
   SELECT, which InnoDB does not read from the snapshot of a REPEATABLE
   READ transaction (it uses locking reads, see ha_innobase::store_lock()),
-  so a snapshot taken under the lock would not be used.
+  so a snapshot taken under the lock would not be used.  Exceptions are
+  views whose tables and base tables are all of one engine that reads
+  them from a consistent snapshot (begin_snapshot()): aggregate views of
+  InnoDB or WARP, and WARP join views with a WHERE.
 
   Adding deltas is not idempotent.  The state table of the view has the
   binary log position up to which the view is exact; it is locked and read
@@ -3724,9 +3770,18 @@ void Daemon::begin_snapshot() {
   snapshot_views.clear();
   bool others = false;
   for (size_t i = 0; i < views.size(); i++) {
-    /* join views read with INSERT ... SELECT, which is not a snapshot
-       read: they keep the lock */
-    if (join_where_needs_pin(i)) others = true;
+    if (join_where_needs_pin(i)) {
+      /* WARP join views read their WARP base tables from the snapshot
+         with INSERT ... SELECT; others (InnoDB: locking reads) keep the
+         lock.  Not a view that reads or is read by other views: their
+         changes are passed on at the commit of each view. */
+      if (rt[i].snapshot_class && !rt[i].no_snapshot && rt[i].deps.empty() &&
+          !has_readers(i))
+        snapshot_views.push_back(i);
+      else
+        others = true;
+      continue;
+    }
     if (!views[i].is_aggregate || !rt[i].maintained || rt[i].needs_refresh)
       continue;
     if (!reads_base_tables(i) || rows_after_position(i) == 0) continue;
@@ -3739,10 +3794,24 @@ void Daemon::begin_snapshot() {
   Sql_error error;
   bool failed = false;
   for (size_t view : snapshot_views)
-    failed = failed || ensure_agg_tables(view, &error);
+    failed = failed || (views[view].is_aggregate
+                            ? ensure_agg_tables(view, &error)
+                            : ensure_key_table(view, &error));
   failed = failed || exec("COMMIT", &error) ||
            exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", &error) ||
            exec("START TRANSACTION WITH CONSISTENT SNAPSHOT", &error);
+  /* The metadata locks of the views, in the transaction: a REFRESH that
+     filled one of them after the snapshot was made would not be seen by
+     it.  A REFRESH that is running ends first, and changes the registry
+     before it releases its lock; none starts before the commit. */
+  for (size_t view : snapshot_views)
+    failed = failed || exec("SELECT 1 FROM " + rt[view].name + " LIMIT 0",
+                            &error);
+  if (!failed && mview_registry_version.load() != registry_version) {
+    exec("ROLLBACK");
+    snapshot_views.clear();
+    return; /* the views are looked at again after the registry is loaded */
+  }
   if (failed) {
     exec("ROLLBACK");
     for (size_t view : snapshot_views) {
@@ -3770,7 +3839,43 @@ Apply_result Daemon::apply_snapshot_group() {
   bool failed = false;
   Sql_error error;
   std::vector<size_t> advanced_views;
+  std::vector<size_t> join_views;
   for (size_t view : snapshot_views) {
+    if (!views[view].is_aggregate) {
+      /* its own part of the batch, see join_where_start() and the join
+         views in apply_batch() */
+      std::map<std::string, Key_sets> own_keys;
+      make_key_sets(&own_keys, join_where_start(view), -1);
+      bool bad_keys = false;
+      size_t key_count = 0;
+      for (const Mview_table &table : views[view].tables) {
+        auto sets = own_keys.find(key_set_id(table));
+        if (sets == own_keys.end()) continue;
+        if (sets->second.bad) bad_keys = true;
+        key_count += sets->second.size();
+      }
+      if (key_count > 0 &&
+          views[view].tables[views[view].root].pk_columns.empty())
+        bad_keys = true;
+      /* the view is refreshed: the way with the lock does that */
+      if (bad_keys) {
+        failed = true;
+        break;
+      }
+      if (key_count > 0) {
+        std::string need_refresh;
+        join_from_trx = join_where_start(view);
+        const bool join_failed =
+            apply_view_once(view, own_keys, &error, &need_refresh, false);
+        join_from_trx = batch.join_applied_trx;
+        if (join_failed || !need_refresh.empty()) {
+          failed = true;
+          break;
+        }
+      }
+      join_views.push_back(view);
+      continue;
+    }
     Agg_outcome outcome = Agg_outcome::DONE;
     std::string why;
     bool advanced = false;
@@ -3797,6 +3902,10 @@ Apply_result Daemon::apply_snapshot_group() {
     rt[view].pos = batch.end_pos;
     rt[view].pos_valid = true;
     rt[view].force_pin = false;
+  }
+  for (size_t view : join_views) {
+    join_where_done(view);
+    note_consumed(view);
   }
   snapshot_views.clear();
   return Apply_result::OK;

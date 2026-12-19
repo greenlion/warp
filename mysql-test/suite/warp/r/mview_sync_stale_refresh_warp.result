@@ -1,0 +1,49 @@
+#
+# WARP_MVIEW daemon: a stale join view of WARP tables refreshed by the
+# user.  The REFRESH lets writers in once it has its snapshot; the
+# daemon reads their changes while the view is still stale and does not
+# collect them for it.  The REFRESH records the position at which it let
+# writers in, and the daemon, which is past it, fills the view again.
+#
+call mtr.add_suppression("WARP_MVIEW");
+call mtr.add_suppression("MY-015655");
+call mtr.add_suppression("Materialized view .test.j. is skipped");
+SET SESSION cte_max_recursion_depth = 10000000;
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, k INT, x INT) ENGINE=WARP;
+CREATE TABLE u (k INT NOT NULL PRIMARY KEY, y INT) ENGINE=WARP;
+INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1500000)
+SELECT i, i MOD 1000, i MOD 97 FROM s;
+INSERT INTO u WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 999)
+SELECT i, i MOD 13 FROM s;
+CREATE MATERIALIZED VIEW j ENGINE=WARP AS
+SELECT t.id, t.x, u.y FROM t JOIN u ON u.k = t.k WHERE t.x <> 5;
+INSERT INTO t VALUES (1999998, 1, 1);
+# the view becomes stale
+DROP TABLE u;
+INSERT INTO t VALUES (1999999, 1, 1);
+CREATE TABLE u (k INT NOT NULL PRIMARY KEY, y INT) ENGINE=WARP;
+INSERT INTO u WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 999)
+SELECT i, i MOD 13 FROM s;
+# REFRESH; a row is written while the view is filled
+REFRESH MATERIALIZED VIEW j;
+SET SESSION lock_wait_timeout = 10;
+INSERT INTO t VALUES (2000000, 7, 1);
+SET SESSION lock_wait_timeout = DEFAULT;
+# the daemon reads it while the view is stale
+refresh_running
+1
+# the view is maintained again and has the row
+SELECT * FROM j WHERE id = 2000000;
+id	x	y
+2000000	1	7
+missing
+0
+extra
+0
+# and is followed
+INSERT INTO t VALUES (2000001, 8, 2);
+SELECT * FROM j WHERE id = 2000001;
+id	x	y
+2000001	2	8
+DROP MATERIALIZED VIEW j;
+DROP TABLE t, u;

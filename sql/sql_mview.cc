@@ -1831,11 +1831,17 @@ bool split_rows(Internal_session *session, const Mview_def &def, size_t parts,
 }
 
 /** What the sessions that fill a view share. */
+bool start_warp_snapshot(THD *thd);
+
 struct Populate_work {
   /// INSERT ... SELECT ... WHERE [(<where>) AND ]: a condition follows.
   std::string statement;
   std::vector<std::string> conditions;
   ulong lock_wait_timeout{0};
+  /// Every session reads a WARP snapshot that it starts before it fills
+  /// anything; the caller lets writers in when no session is pending.
+  bool snapshot{false};
+  size_t snapshots_pending{0};
   std::atomic<size_t> next{0};
   std::atomic<bool> stop{false};
 
@@ -1913,7 +1919,16 @@ void populate_worker(Populate_work *work) {
     /* one transaction for all the ranges */
     thd->variables.option_bits &= ~OPTION_AUTOCOMMIT;
     thd->variables.option_bits |= OPTION_NOT_AUTOCOMMIT;
-    while (!work->stop) {
+    if (work->snapshot) {
+      if (start_warp_snapshot(thd)) {
+        failed = true;
+        work->fail(thd);
+      }
+      std::lock_guard<std::mutex> guard(work->mutex);
+      work->snapshots_pending--;
+      work->changed.notify_all();
+    }
+    while (!work->stop && !failed) {
       const size_t i = work->next++;
       if (i >= work->conditions.size()) break;
       if (session.run(work->statement + "(" + work->conditions[i] + ")")) {
@@ -1933,6 +1948,7 @@ void populate_worker(Populate_work *work) {
   } else {
     std::lock_guard<std::mutex> guard(work->mutex);
     work->running--;
+    if (work->snapshot) work->snapshots_pending--;
     work->changed.notify_all();
   }
   if (thd != nullptr) {
@@ -1955,7 +1971,7 @@ void populate_worker(Populate_work *work) {
                of them if a commit failed
 */
 bool populate_parallel(Internal_session *session, const Mview_def &def,
-                       Mview_locks *locks, bool *done) {
+                       Mview_locks *locks, bool *done, bool snapshot) {
   *done = false;
   THD *thd = session->thd();
   size_t threads = thd->variables.mview_populate_threads;
@@ -1976,6 +1992,8 @@ bool populate_parallel(Internal_session *session, const Mview_def &def,
   if (!def.where_sql.empty()) work.statement += "(" + def.where_sql + ") AND ";
   work.lock_wait_timeout = thd->variables.lock_wait_timeout;
   const size_t workers = std::min(threads, work.conditions.size());
+  work.snapshot = snapshot;
+  work.snapshots_pending = snapshot ? workers : 0;
 
   ticket->downgrade_lock(MDL_SHARED_UPGRADABLE);
   __atomic_fetch_add(&mview_populate_parallel, 1, __ATOMIC_RELAXED);
@@ -1988,6 +2006,16 @@ bool populate_parallel(Internal_session *session, const Mview_def &def,
     work.fail(ER_CANT_CREATE_THREAD, "cannot start a thread to fill the view");
     std::lock_guard<std::mutex> guard(work.mutex);
     work.running -= workers - pool.size();
+    if (snapshot) work.snapshots_pending -= workers - pool.size();
+  }
+  if (snapshot) {
+    /* every session has its snapshot, as of the same moment: the base
+       tables are still locked.  Writers may go on now. */
+    {
+      std::unique_lock<std::mutex> guard(work.mutex);
+      work.changed.wait(guard, [&work] { return work.snapshots_pending == 0; });
+    }
+    if (locks->allow_writers(def.tables)) work.fail(thd);
   }
   {
     std::unique_lock<std::mutex> guard(work.mutex);
@@ -2063,7 +2091,10 @@ bool all_base_tables_warp(THD *thd, const Mview_def &def, bool *all) {
     const dd::Table *table = nullptr;
     if (thd->dd_client()->acquire(mt.db.c_str(), mt.table.c_str(), &table))
       return true;
-    if (table == nullptr || !is_warp(std::string(table->engine().c_str()))) {
+    /* The table of another materialized view changes by the daemon, not
+       by statements in the binary log: it stays locked. */
+    if (table == nullptr || !is_warp(std::string(table->engine().c_str())) ||
+        mview_kind_from_dd(*table) != MVIEW_NOT_A_MVIEW) {
       *all = false;
       return false;
     }
@@ -2071,35 +2102,59 @@ bool all_base_tables_warp(THD *thd, const Mview_def &def, bool *all) {
   return false;
 }
 
+/* The end of the binary log: file name without directories, offset */
+void binlog_end(std::string *file, ulonglong *position) {
+  file->clear();
+  *position = 0;
+  if (!mysql_bin_log.is_open()) return;
+  Log_info log_info;
+  mysql_bin_log.get_current_log(&log_info);
+  *file = log_info.log_file_name + dirname_length(log_info.log_file_name);
+  *position = log_info.pos;
+}
+
+/**
+  @param snapshot  a WARP view of WARP tables: the base tables are locked
+                   only while the snapshot is made and the binary log
+                   position is noted, which is returned in writers_file
+                   and writers_pos.  The rows of the view are those of the
+                   snapshot, exact as of that position; the WARP_MVIEW
+                   daemon applies the changes after it.
+*/
 bool populate(Internal_session *session, const Mview_def &def, bool empty,
-              Mview_locks *locks, bool snapshot = false) {
+              Mview_locks *locks, bool snapshot = false,
+              std::string *writers_file = nullptr,
+              ulonglong *writers_pos = nullptr) {
   const bool truncate = is_warp(def.engine);
   if (snapshot) {
-    /*
-      An aggregate WARP view of WARP tables: the base tables are locked only
-      while the snapshot is made and the binary log position is noted.  The
-      rows of the view are those of the snapshot, exact as of that position;
-      the WARP_MVIEW daemon applies the changes after it.  The tables are
-      emptied first (TRUNCATE commits, it would end the snapshot).
-    */
+    /* The tables are emptied first: TRUNCATE commits, it would end the
+       snapshot. */
     const std::string table = qualified(def.db, def.name);
-    const std::string state = qualified(def.state_db, def.state_name);
-    if (!empty && (session->run("TRUNCATE TABLE " + table) ||
-                   session->run("TRUNCATE TABLE " + state)))
+    if (!empty && session->run("TRUNCATE TABLE " + table)) return true;
+    if (def.is_aggregate && !empty &&
+        session->run("TRUNCATE TABLE " +
+                     qualified(def.state_db, def.state_name)))
       return true;
-    if (start_warp_snapshot(session->thd())) return true;
     std::string file;
     ulonglong position = 0;
-    if (mysql_bin_log.is_open()) {
-      Log_info log_info;
-      mysql_bin_log.get_current_log(&log_info);
-      file = log_info.log_file_name + dirname_length(log_info.log_file_name);
-      position = log_info.pos;
+    binlog_end(&file, &position);
+    *writers_file = file;
+    *writers_pos = position;
+    if (def.is_aggregate) {
+      if (start_warp_snapshot(session->thd())) return true;
+      if (session->run("INSERT INTO " +
+                       qualified(def.state_db, def.state_name) +
+                       " (binlog_file, binlog_pos) VALUES (" +
+                       string_literal(file) + ", " + std::to_string(position) +
+                       ")"))
+        return true;
+    } else {
+      /* the sessions that fill a join view take their own snapshots */
+      bool done = false;
+      if (populate_parallel(session, def, locks, &done, true)) return true;
+      if (done) return false;
+      if (start_warp_snapshot(session->thd())) return true;
     }
-    if (session->run("INSERT INTO " + state + " (binlog_file, binlog_pos) "
-                     "VALUES (" + string_literal(file) + ", " +
-                     std::to_string(position) + ")"))
-      return true;
     if (locks->allow_writers(def.tables)) return true;
     return session->run(insert_statement(def));
   }
@@ -2131,7 +2186,7 @@ bool populate(Internal_session *session, const Mview_def &def, bool empty,
      be filled by several sessions; DELETE keeps its rows locked. */
   if (!def.is_aggregate && (empty || truncate)) {
     bool done = false;
-    if (populate_parallel(session, def, locks, &done)) return true;
+    if (populate_parallel(session, def, locks, &done, false)) return true;
     if (done) return false;
   }
   return session->run(insert_statement(def));
@@ -3035,15 +3090,15 @@ bool Sql_cmd_refresh_mview::execute(THD *thd) {
     }
   }
 
-  /* The base tables do not change while the view is filled, or, for an
-     aggregate WARP view of WARP tables, while their snapshot is made. */
+  /* The base tables do not change while the view is filled, or, for a
+     WARP view of WARP tables, while their snapshot is made. */
   {
     std::vector<Lock_request> requests;
     add_base_tables(def, &requests);
     if (locks.lock(requests)) return true;
   }
   bool snapshot = false;
-  if (def.is_aggregate && is_warp(def.engine) && def.hidden_views.empty() &&
+  if (is_warp(def.engine) && def.hidden_views.empty() && def.owner.empty() &&
       all_base_tables_warp(thd, def, &snapshot))
     return true;
 
@@ -3052,7 +3107,12 @@ bool Sql_cmd_refresh_mview::execute(THD *thd) {
   bool failed;
   {
     Internal_session session(thd);
-    failed = populate(&session, def, false, &locks, snapshot);
+    std::string writers_file;
+    ulonglong writers_pos = 0;
+    failed = populate(&session, def, false, &locks, snapshot, &writers_file,
+                      &writers_pos);
+    def.writers_file = writers_file;
+    def.writers_pos = writers_pos;
   }
   if (!failed) failed = store_definition(thd, def, user_columns);
   if (failed) {
@@ -3094,6 +3154,9 @@ bool Sql_cmd_alter_mview::execute(THD *thd) {
 
   def.refresh_mode = m_mode;
   def.epoch = next_epoch(def.epoch);
+  /* the view is not filled: a daemon that starts to follow it refreshes it */
+  def.writers_file.clear();
+  def.writers_pos = 0;
   if (store_definition(thd, def, user_columns)) {
     commit_or_rollback(thd, true);
     return true;

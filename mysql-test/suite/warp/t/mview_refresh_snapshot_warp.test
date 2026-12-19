@@ -58,4 +58,46 @@ eval SELECT COUNT(*) AS missing FROM ($sel) q LEFT JOIN m ON m.g = q.g AND m.n =
 --enable_query_log
 
 DROP MATERIALIZED VIEW m;
+
+--echo #
+--echo # The same for a join view, filled by several sessions (each one reads
+--echo # the same snapshot) and by one
+--echo #
+DELETE FROM t WHERE id = 9999999;
+--let $jsel = SELECT t.id, t.g, t.x * u.y AS xy FROM t JOIN u ON u.k = t.k
+eval CREATE MATERIALIZED VIEW j ENGINE=WARP REFRESH MANUAL AS $jsel;
+--let $threads = 0
+while ($threads < 2)
+{
+  --connect (refresher, localhost, root,,)
+  if ($threads == 1) {
+    SET SESSION mview_populate_threads = 1;
+  }
+  --let $refresher_id = `SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID()`
+  --send REFRESH MATERIALIZED VIEW j
+
+  --connection default
+  --let $wait_condition = SELECT COUNT(*) > 0 FROM performance_schema.metadata_locks WHERE OWNER_THREAD_ID = $refresher_id AND OBJECT_SCHEMA = 'test' AND OBJECT_NAME = 't' AND LOCK_STATUS = 'GRANTED'
+  --let $wait_timeout = 60
+  --source include/wait_condition.inc
+  SET SESSION lock_wait_timeout = 2;
+  eval INSERT INTO t VALUES (999999$threads, 1, 1, 50);
+  --disable_query_log
+  eval SELECT COUNT(*) > 0 AS refresh_running FROM performance_schema.metadata_locks WHERE OWNER_THREAD_ID = $refresher_id AND OBJECT_SCHEMA = 'test' AND OBJECT_NAME = 'j';
+  --enable_query_log
+  SET SESSION lock_wait_timeout = DEFAULT;
+
+  --connection refresher
+  --reap
+  --disconnect refresher
+  --connection default
+  --echo # the view has the rows of the snapshot
+  --disable_query_log
+  eval SELECT COUNT(*) AS missing FROM ($jsel WHERE t.id <> 999999$threads) q LEFT JOIN j ON j.id = q.id AND j.xy <=> q.xy WHERE j.id IS NULL;
+  eval SELECT COUNT(*) AS extra FROM j WHERE NOT EXISTS (SELECT 1 FROM t JOIN u ON u.k = t.k WHERE t.id = j.id AND t.id <> 999999$threads);
+  --enable_query_log
+  eval DELETE FROM t WHERE id = 999999$threads;
+  --inc $threads
+}
+DROP MATERIALIZED VIEW j;
 DROP TABLE t, u;
