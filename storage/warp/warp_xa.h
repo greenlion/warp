@@ -550,26 +550,59 @@ static int warp_xa_end_by_xid(XID *xid, bool commit) {
     return 1;
   }
   const std::string log_name = warp_xa_trx_log(rec.trx_id);
+  /* The rows that the transaction deleted are read whole before anything
+     is changed.  A log that is missing or cut short does not say which rows
+     the transaction deleted: committing it would keep some of them (both
+     versions of an updated row, for example).  Nothing of it is applied: it
+     ends as if rolled back, and XA COMMIT fails (XAER_RMERR, "check your
+     data for consistency").  It cannot stay prepared: the server has
+     written the XA COMMIT to the binary log and committed the other
+     engines already, and an XA ROLLBACK after it would make a binary log
+     that crash recovery rejects. */
+  bool discarded = false;
+  std::vector<uint64_t> to_delete;
+  if(commit && (rec.flags & WARP_XA_HAS_DELETES) != 0) {
+    bool readable = true;
+    FILE *log = fopen(log_name.c_str(), "rb");
+    if(log == NULL) {
+      sql_print_error("WARP: the transaction log %s of a prepared transaction is "
+                      "missing", log_name.c_str());
+      readable = false;
+    } else {
+      char marker;
+      uint64_t rowid = 0;
+      while(fread(&marker, sizeof(marker), 1, log) == 1) {
+        if(marker != insert_marker && marker != delete_marker) continue;
+        if(fread(&rowid, sizeof(rowid), 1, log) != 1) {
+          sql_print_error("WARP: the transaction log %s of a prepared transaction "
+                          "is truncated", log_name.c_str());
+          readable = false;
+          break;
+        }
+        if(marker == delete_marker) to_delete.push_back(rowid);
+      }
+      if(readable && ferror(log)) {
+        sql_print_error("WARP: the transaction log %s of a prepared transaction "
+                        "cannot be read", log_name.c_str());
+        readable = false;
+      }
+      fclose(log);
+    }
+    if(!readable) {
+      sql_print_error("WARP: the prepared transaction %llu cannot be committed: "
+                      "the rows it deleted are not known.  None of its changes "
+                      "are applied, as if it was rolled back",
+                      (unsigned long long)rec.trx_id);
+      discarded = true;
+      commit = false;
+    }
+  }
   bool ok = true;
   commit_mtx.lock();
   if(commit) {
-    if((rec.flags & WARP_XA_HAS_DELETES) != 0) {
-      FILE *log = fopen(log_name.c_str(), "rb");
-      if(log == NULL) {
-        sql_print_error("WARP: the transaction log %s of a prepared transaction is "
-                        "missing", log_name.c_str());
-        ok = false;
-      } else {
-        char marker;
-        uint64_t rowid = 0;
-        while(fread(&marker, sizeof(marker), 1, log) == 1) {
-          if(marker != insert_marker && marker != delete_marker) continue;
-          if(fread(&rowid, sizeof(rowid), 1, log) != 1) break;
-          if(marker == delete_marker) warp_state->delete_bitmap->set_bit(rowid);
-        }
-        fclose(log);
-        if(warp_state->delete_bitmap->commit() != 0) ok = false;
-      }
+    if(!to_delete.empty()) {
+      for(const uint64_t rowid : to_delete) warp_state->delete_bitmap->set_bit(rowid);
+      if(warp_state->delete_bitmap->commit() != 0) ok = false;
     }
     if(ok && (warp_state->commit_bitmap->set_bit_direct(rec.trx_id, false) != 0 ||
               warp_state->commit_bitmap->sync_direct() != 0)) {
@@ -602,7 +635,7 @@ static int warp_xa_end_by_xid(XID *xid, bool commit) {
   sql_print_information("WARP: the transaction %llu that was prepared %s %s",
                         (unsigned long long)rec.trx_id, ok ? "was" : "could not be",
                         commit ? "committed" : "rolled back");
-  return ok ? 1 : -1;
+  return ok && !discarded ? 1 : -1;
 }
 
 /* the XIDs of the transactions and of the DDL statements that are in doubt:
