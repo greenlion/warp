@@ -1,0 +1,58 @@
+#
+# WARP_MVIEW daemon: the changed rows of a batch that need more memory
+# than warp_mview_batch_memory (1 MB here) are written to the delta
+# tables of the aggregate views while the binary log is read, with the
+# base tables locked and the snapshot of the views open, and freed
+# ("staged").  The views are changed incrementally, never refreshed
+# completely.  A batch whose staged rows cannot be used as they are is
+# read again from the binary log, without staging.
+#
+call mtr.add_suppression("WARP_MVIEW");
+call mtr.add_suppression("WARP LOCKWAIT");
+CREATE TABLE bd (id INT NOT NULL, region VARCHAR(10), PRIMARY KEY (id)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE bf (id INT NOT NULL, d_id INT, amount INT, note VARCHAR(40)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO bd VALUES (0, 'north'), (1, 'south'), (2, 'east'), (3, NULL), (4, 'west'), (5, 'north'), (6, 'south'), (7, 'east');
+CREATE MATERIALIZED VIEW b_join ENGINE=WARP AS SELECT d.region, COUNT(*) AS n, SUM(f.amount) AS s FROM bf f JOIN bd d ON f.d_id = d.id GROUP BY d.region;
+b_join: 0 rows, 0 missing, 0 extra
+SET SESSION cte_max_recursion_depth = 1000000;
+SET @apply_threads = @@global.warp_mview_apply_threads;
+# Staged by the daemon alone: many transactions, read while the daemon
+# is paused, so that they are one batch
+SET GLOBAL warp_mview_apply_threads = 1;
+SET GLOBAL warp_mview_enabled = OFF;
+SET GLOBAL warp_mview_enabled = ON;
+b_join: 5 rows, 0 missing, 0 extra
+# One transaction with more rows than fit: staged while it is read
+INSERT INTO bf WITH RECURSIVE n(x) AS (SELECT 2000000 UNION ALL SELECT x + 1 FROM n WHERE x < 2059999) SELECT x, x MOD 8, x MOD 1000, CONCAT('row ', x) FROM n;
+b_join: 5 rows, 0 missing, 0 extra
+# Updates and deletes
+UPDATE bf SET amount = amount + 1, d_id = (d_id + 1) MOD 8 WHERE id >= 2000000 AND id MOD 3 = 0;
+DELETE FROM bf WHERE id >= 2000000 AND id MOD 5 = 0;
+b_join: 5 rows, 0 missing, 0 extra
+# Staged by several sessions (the terms of the fact table), then the
+# dimension table changes in the same batch: the batch is read again
+SET GLOBAL warp_mview_apply_threads = 8;
+SET GLOBAL warp_mview_enabled = OFF;
+INSERT INTO bf WITH RECURSIVE n(x) AS (SELECT 3000000 UNION ALL SELECT x + 1 FROM n WHERE x < 3059999) SELECT x, x MOD 8, x MOD 1000, CONCAT('row ', x) FROM n;
+UPDATE bd SET region = 'centre' WHERE id = 2;
+SET GLOBAL warp_mview_enabled = ON;
+b_join: 6 rows, 0 missing, 0 extra
+# Staged by several sessions, nothing else changed
+INSERT INTO bf WITH RECURSIVE n(x) AS (SELECT 4000000 UNION ALL SELECT x + 1 FROM n WHERE x < 4059999) SELECT x, x MOD 8, x MOD 1000, CONCAT('row ', x) FROM n;
+b_join: 6 rows, 0 missing, 0 extra
+# Without a limit
+SET GLOBAL warp_mview_batch_memory = 0;
+INSERT INTO bf WITH RECURSIVE n(x) AS (SELECT 5000000 UNION ALL SELECT x + 1 FROM n WHERE x < 5059999) SELECT x, x MOD 8, x MOD 1000, CONCAT('row ', x) FROM n;
+b_join: 6 rows, 0 missing, 0 extra
+SET GLOBAL warp_mview_batch_memory = 1048576;
+staged
+1
+read_again
+1
+apply_errors
+0
+full_refreshes
+0
+SET GLOBAL warp_mview_apply_threads = @apply_threads;
+DROP MATERIALIZED VIEW b_join;
+DROP TABLE bf, bd;

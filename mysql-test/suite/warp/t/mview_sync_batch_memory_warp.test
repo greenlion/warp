@@ -1,0 +1,86 @@
+--echo #
+--echo # WARP_MVIEW daemon: the changed rows of a batch that need more memory
+--echo # than warp_mview_batch_memory (1 MB here) are written to the delta
+--echo # tables of the aggregate views while the binary log is read, with the
+--echo # base tables locked and the snapshot of the views open, and freed
+--echo # ("staged").  The views are changed incrementally, never refreshed
+--echo # completely.  A batch whose staged rows cannot be used as they are is
+--echo # read again from the binary log, without staging.
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--source include/not_valgrind.inc
+call mtr.add_suppression("WARP_MVIEW");
+call mtr.add_suppression("WARP LOCKWAIT");
+
+--let $wopt = ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+eval CREATE TABLE bd (id INT NOT NULL, region VARCHAR(10), PRIMARY KEY (id)) $wopt;
+eval CREATE TABLE bf (id INT NOT NULL, d_id INT, amount INT, note VARCHAR(40)) $wopt;
+INSERT INTO bd VALUES (0, 'north'), (1, 'south'), (2, 'east'), (3, NULL), (4, 'west'), (5, 'north'), (6, 'south'), (7, 'east');
+
+--let $sel_join = SELECT d.region, COUNT(*) AS n, SUM(f.amount) AS s FROM bf f JOIN bd d ON f.d_id = d.id GROUP BY d.region
+eval CREATE MATERIALIZED VIEW b_join ENGINE=WARP AS $sel_join;
+--let $mview = b_join
+--let $mview_select = $sel_join
+--source suite/warp/include/mview_sync_check.inc
+
+--let $stages_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Warp_mview_stages', Value, 1)
+--let $rereads_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Warp_mview_stage_rereads', Value, 1)
+--let $errors_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Warp_mview_apply_errors', Value, 1)
+--let $full_refreshes_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Warp_mview_full_refreshes', Value, 1)
+SET SESSION cte_max_recursion_depth = 1000000;
+SET @apply_threads = @@global.warp_mview_apply_threads;
+
+--echo # Staged by the daemon alone: many transactions, read while the daemon
+--echo # is paused, so that they are one batch
+SET GLOBAL warp_mview_apply_threads = 1;
+SET GLOBAL warp_mview_enabled = OFF;
+--let $i = 10
+while ($i)
+{
+  --disable_query_log
+  eval INSERT INTO bf WITH RECURSIVE n(x) AS (SELECT $i * 100000 UNION ALL SELECT x + 1 FROM n WHERE x < $i * 100000 + 4999) SELECT x, x MOD 8, x MOD 1000, CONCAT('row ', x) FROM n;
+  --enable_query_log
+  --dec $i
+}
+SET GLOBAL warp_mview_enabled = ON;
+--source suite/warp/include/mview_sync_check.inc
+
+--echo # One transaction with more rows than fit: staged while it is read
+INSERT INTO bf WITH RECURSIVE n(x) AS (SELECT 2000000 UNION ALL SELECT x + 1 FROM n WHERE x < 2059999) SELECT x, x MOD 8, x MOD 1000, CONCAT('row ', x) FROM n;
+--source suite/warp/include/mview_sync_check.inc
+
+--echo # Updates and deletes
+UPDATE bf SET amount = amount + 1, d_id = (d_id + 1) MOD 8 WHERE id >= 2000000 AND id MOD 3 = 0;
+DELETE FROM bf WHERE id >= 2000000 AND id MOD 5 = 0;
+--source suite/warp/include/mview_sync_check.inc
+
+--echo # Staged by several sessions (the terms of the fact table), then the
+--echo # dimension table changes in the same batch: the batch is read again
+SET GLOBAL warp_mview_apply_threads = 8;
+SET GLOBAL warp_mview_enabled = OFF;
+INSERT INTO bf WITH RECURSIVE n(x) AS (SELECT 3000000 UNION ALL SELECT x + 1 FROM n WHERE x < 3059999) SELECT x, x MOD 8, x MOD 1000, CONCAT('row ', x) FROM n;
+UPDATE bd SET region = 'centre' WHERE id = 2;
+SET GLOBAL warp_mview_enabled = ON;
+--source suite/warp/include/mview_sync_check.inc
+
+--echo # Staged by several sessions, nothing else changed
+INSERT INTO bf WITH RECURSIVE n(x) AS (SELECT 4000000 UNION ALL SELECT x + 1 FROM n WHERE x < 4059999) SELECT x, x MOD 8, x MOD 1000, CONCAT('row ', x) FROM n;
+--source suite/warp/include/mview_sync_check.inc
+
+--echo # Without a limit
+SET GLOBAL warp_mview_batch_memory = 0;
+INSERT INTO bf WITH RECURSIVE n(x) AS (SELECT 5000000 UNION ALL SELECT x + 1 FROM n WHERE x < 5059999) SELECT x, x MOD 8, x MOD 1000, CONCAT('row ', x) FROM n;
+--source suite/warp/include/mview_sync_check.inc
+SET GLOBAL warp_mview_batch_memory = 1048576;
+
+--disable_query_log
+eval SELECT VARIABLE_VALUE - $stages_before > 0 AS staged FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stages';
+eval SELECT VARIABLE_VALUE - $rereads_before > 0 AS read_again FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stage_rereads';
+eval SELECT VARIABLE_VALUE - $errors_before AS apply_errors FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_apply_errors';
+eval SELECT VARIABLE_VALUE - $full_refreshes_before AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--enable_query_log
+
+SET GLOBAL warp_mview_apply_threads = @apply_threads;
+DROP MATERIALIZED VIEW b_join;
+DROP TABLE bf, bd;
