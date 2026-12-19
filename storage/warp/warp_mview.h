@@ -168,6 +168,8 @@ class Cell {
   }
   /// The literals are the same
   bool same_literal(const Cell &other) const;
+  /// Memory of the literal outside the cell
+  size_t heap_bytes() const { return m_form == LONG_TEXT ? m_length : 0; }
 
  private:
   void release() {

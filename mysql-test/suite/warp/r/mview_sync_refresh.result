@@ -11,6 +11,7 @@ SHOW GLOBAL VARIABLES LIKE 'warp_mview%';
 Variable_name	Value
 warp_mview_adopt_refresh	ON
 warp_mview_apply_threads	8
+warp_mview_batch_memory	1073741824
 warp_mview_batch_rows	10000
 warp_mview_batch_transactions	1000
 warp_mview_decode_threads	8

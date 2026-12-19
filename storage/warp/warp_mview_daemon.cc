@@ -145,6 +145,7 @@ static unsigned long sv_lock_wait_timeout = 60;   /* seconds */
 static unsigned long sv_retry_limit = 3;
 static unsigned long sv_apply_threads = 8;
 static unsigned long sv_decode_threads = 8;
+static unsigned long long sv_batch_memory = 1ULL << 30;
 static unsigned long sv_pin_lock_wait_timeout = 1; /* seconds */
 static unsigned long sv_pin_duty_percent = 10;
 static unsigned long sv_pin_min_interval = 0; /* milliseconds */
@@ -196,6 +197,16 @@ static MYSQL_SYSVAR_ULONG(
     "daemon reads the binary log; the rows of a transaction are taken in "
     "the order of its events.  1: the daemon decodes the rows alone.",
     nullptr, nullptr, 8, 1, 64, 0);
+
+static MYSQL_SYSVAR_ULONGLONG(
+    batch_memory, sv_batch_memory, PLUGIN_VAR_RQCMDARG,
+    "Memory for the changed rows that the daemon has read from the binary "
+    "log and not applied, about.  When they need more, the base tables of "
+    "the aggregate materialized views are locked, and the changed rows are "
+    "written to the delta tables of the views as they are read and freed; "
+    "the views are changed when everything up to the position noted under "
+    "the lock is read.  0: no limit.",
+    nullptr, nullptr, 1ULL << 30, 0, ULLONG_MAX, 0);
 
 static MYSQL_SYSVAR_ULONG(
     idle_wait_timeout, sv_idle_wait_timeout, PLUGIN_VAR_RQCMDARG,
@@ -267,6 +278,10 @@ static std::atomic<unsigned long long> st_pin_wait_us{0};
 static std::atomic<unsigned long long> st_snapshots{0};
 static std::atomic<unsigned long long> st_full_refreshes{0};
 static std::atomic<unsigned long long> st_parallel_applies{0};
+/* times rows of a batch were written to delta tables and freed, and
+   batches read again because they could not be applied after that */
+static std::atomic<unsigned long long> st_stages{0};
+static std::atomic<unsigned long long> st_stage_rereads{0};
 static std::atomic<unsigned long long> st_apply_errors{0};
 static std::atomic<unsigned long long> st_stale_views{0};
 static std::atomic<unsigned long long> st_views{0};
@@ -355,6 +370,12 @@ static int show_full_refreshes(MYSQL_THD, SHOW_VAR *var, char *buff) {
 }
 static int show_parallel_applies(MYSQL_THD, SHOW_VAR *var, char *buff) {
   return show_number(st_parallel_applies.load(), var, buff);
+}
+static int show_stages(MYSQL_THD, SHOW_VAR *var, char *buff) {
+  return show_number(st_stages.load(), var, buff);
+}
+static int show_stage_rereads(MYSQL_THD, SHOW_VAR *var, char *buff) {
+  return show_number(st_stage_rereads.load(), var, buff);
 }
 static int show_apply_errors(MYSQL_THD, SHOW_VAR *var, char *buff) {
   return show_number(st_apply_errors.load(), var, buff);
@@ -631,6 +652,24 @@ static std::string trimmed(const char *text, size_t length) {
 /* The changes read from the binary log                                */
 /* ------------------------------------------------------------------ */
 
+/* The memory of a changed row, about: the row, its cells and the literals
+   that are not in their cells (see warp_mview_batch_memory) */
+static size_t row_bytes(const Row_change &row) {
+  size_t bytes = sizeof(Row_change) +
+                 (row.before.capacity() + row.after.capacity()) * sizeof(Cell);
+  if (!row.before.empty()) bytes += 16; /* the allocation */
+  if (!row.after.empty()) bytes += 16;
+  for (const std::vector<Cell> *image : {&row.before, &row.after})
+    for (const Cell &cell : *image) bytes += cell.heap_bytes();
+  return bytes;
+}
+
+static size_t rows_bytes(const std::vector<Row_change> &rows, size_t from) {
+  size_t bytes = 0;
+  for (size_t i = from; i < rows.size(); i++) bytes += row_bytes(rows[i]);
+  return bytes;
+}
+
 /**
   Changed rows per base table, in binary log order.  The cells of a row are
   the wanted columns of the table (Tracked_table::columns).
@@ -640,6 +679,11 @@ struct Table_changes {
   /// the columns of the table, ascending).
   std::vector<unsigned> columns;
   std::vector<Row_change> rows;
+  /// Memory of rows, about (row_bytes())
+  size_t bytes{0};
+  /// Rows before those in rows that were written to the delta tables of
+  /// the views that need them and freed (see Daemon::stage_rows()).
+  size_t staged{0};
 
   /// The cell position of a column of the table, -1 when it is not decoded.
   int slot(unsigned ordinal) const {
@@ -658,6 +702,8 @@ struct Changes {
   /// Changes that cannot be attributed to tables: refresh every view.
   bool refresh_all{false};
   size_t rows{0};
+  /// Memory of the rows of all tables, about (row_bytes())
+  size_t bytes{0};
 
   bool empty() const {
     return tables.empty() && refresh_tables.empty() && !refresh_all;
@@ -667,15 +713,23 @@ struct Changes {
     refresh_tables.clear();
     refresh_all = false;
     rows = 0;
+    bytes = 0;
   }
   /// Append the rows of a transaction, as transaction number `trx`.
   void merge(Changes *from, unsigned trx) {
     for (auto &entry : from->tables) {
       for (Row_change &row : entry.second.rows) row.trx = trx;
       Table_changes &to = tables[entry.first];
+      to.bytes += entry.second.bytes;
       if (to.rows.empty()) {
+        /* the rows that were staged before stay before them */
+        const size_t staged = to.staged + entry.second.staged;
+        const size_t bytes = to.bytes;
         to = std::move(entry.second);
+        to.staged = staged;
+        to.bytes = bytes;
       } else {
+        to.staged += entry.second.staged;
         /* at least doubled: a batch of many large transactions is not
            moved again for every one of them */
         const size_t need = to.rows.size() + entry.second.rows.size();
@@ -689,6 +743,7 @@ struct Changes {
                           from->refresh_tables.end());
     refresh_all = refresh_all || from->refresh_all;
     rows += from->rows;
+    bytes += from->bytes;
     from->clear();
   }
   /// The columns that are decoded for a table changed: move the cells.
@@ -734,6 +789,26 @@ struct Batch {
   /// Join views have the transactions before this one (Row_change::trx):
   /// the batch is applied in passes while it waits for a pin.
   unsigned join_applied_trx{0};
+  /// An aggregate view of the snapshot whose delta tables have rows of the
+  /// batch that were freed (see Daemon::stage_rows())
+  struct Staged_view {
+    /// the instance whose rows went through the helper sessions: their
+    /// terms are in the gd table; -1 when every changed instance is in its
+    /// delta table
+    int parallel{-1};
+    /// the instances with rows in their delta tables
+    std::set<size_t> instances;
+    size_t images{0};
+  };
+  std::map<size_t, Staged_view> staged_views;
+  /// Rows of the batch were freed: when it is not applied as it was read
+  /// it is read again (Daemon::read_batch_again()).
+  bool staged{false};
+  /// Staging failed: the batch must be read again.
+  bool stage_failed{false};
+  /// The reader stopped because the rows need more memory than
+  /// warp_mview_batch_memory: the base tables are locked for them.
+  bool memory_full{false};
   /* identifies the batch across the attempts to apply it */
   uint64_t id{0};
   void clear() {
@@ -1041,7 +1116,27 @@ class Daemon {
   bool row_is_after(const Row_change &row, int ordinal, my_off_t pos) const;
   bool read_view_position(size_t view, bool for_update, Sql_error *error);
   bool position_usable(size_t view) const;
-  size_t rows_after_position(size_t view) const;
+  size_t rows_after_position(size_t view, bool with_trx = false) const;
+  bool over_memory();
+  bool could_stage() const;
+  /* Memory of the rows that were left after the last time they were
+     staged (or the reader stopped for them): the next time is when there
+     is half of warp_mview_batch_memory more. */
+  size_t memory_floor{0};
+  /* rows of the transaction that is being read were staged */
+  bool trx_staged{false};
+  bool may_stage();
+  bool stage_table(const std::string &key, const std::vector<size_t> &views,
+                   bool *staged);
+  bool stage_rows();
+  bool table_stageable(const std::string &key,
+                       std::vector<size_t> *consumers) const;
+  bool view_stages_rows(size_t view) const;
+  void read_batch_again();
+  /* staging is off up to here: the batch is read again after it failed */
+  bool no_stage{false};
+  std::string no_stage_file;
+  my_off_t no_stage_pos{0};
   bool reads_base_tables(size_t view) const;
   bool view_is_pinned(size_t view) const;
   void views_needing_pin(std::set<std::string> *tables);
@@ -1065,14 +1160,16 @@ class Daemon {
                         const std::string &delta, bool old_only, int ordinal,
                         my_off_t pos, unsigned from_trx, size_t begin,
                         size_t end, size_t *rows, std::string *why_not,
-                        Sql_error *error);
+                        Sql_error *error,
+                        const Table_changes *source = nullptr);
   static std::string delta_table_sql(const Mview_table &table,
                                      const std::string &name, bool warp);
-  int parallel_instance(size_t view) const;
+  int parallel_instance(size_t view, bool with_trx = false) const;
   size_t agg_term_columns(const Mview_def &def) const;
   bool apply_delta_parallel(size_t view, size_t instance, int ordinal,
                             my_off_t pos, size_t *rows, std::string *why_not,
-                            Sql_error *error);
+                            Sql_error *error,
+                            const Table_changes *source = nullptr);
   bool start_helpers(size_t count, Sql_error *error);
   void run_on_helpers(size_t count,
                       const std::function<void(THD *, size_t)> &task);
@@ -1148,6 +1245,7 @@ class Daemon {
     std::vector<unsigned> columns;
     Rows_event_copy event;
     std::vector<Row_change> rows;
+    size_t bytes{0};  ///< of rows (row_bytes())
     std::string why;
     bool failed{false};
     bool done{false};       ///< under decoder.mutex
@@ -2499,6 +2597,9 @@ bool Daemon::next_file(std::string *why) {
 }
 
 void Daemon::discard_transaction() {
+  /* rows of it are in delta tables */
+  if (trx_staged) batch.stage_failed = true;
+  trx_staged = false;
   abandon_jobs();
   in_trx = false;
   trx.clear();
@@ -2521,6 +2622,7 @@ void Daemon::add_transaction(Changes *changes, long long when) {
 }
 
 void Daemon::commit_transaction(long long when) {
+  trx_staged = false;
   finish_jobs(0);
   trx_row_events = 0;
   add_transaction(&trx, when);
@@ -2593,6 +2695,9 @@ void Daemon::process_rows(Rows_log_event *ev) {
           undecodable(key, why);
         } else {
           trx.rows += rows.size() - before;
+          const size_t bytes = rows_bytes(rows, before);
+          changes.bytes += bytes;
+          trx.bytes += bytes;
         }
       }
     }
@@ -2605,7 +2710,8 @@ void Daemon::process_rows(Rows_log_event *ev) {
 void Daemon::undecodable(const std::string &key, const std::string &why) {
   auto table = trx.tables.find(key);
   if (table != trx.tables.end()) {
-    trx.rows -= table->second.rows.size();
+    trx.rows -= table->second.rows.size() + table->second.staged;
+    trx.bytes -= table->second.bytes;
     trx.tables.erase(table);
   }
   trx.refresh_tables.insert(key);
@@ -2627,6 +2733,8 @@ void Daemon::take_job_rows(Decode_job *job) {
   Table_changes &changes = trx.tables[job->key];
   changes.columns = job->columns;
   trx.rows += job->rows.size();
+  changes.bytes += job->bytes;
+  trx.bytes += job->bytes;
   if (changes.rows.empty()) {
     changes.rows = std::move(job->rows);
     return;
@@ -2703,6 +2811,7 @@ void Daemon::decoder_main() {
       lock.unlock();
       job->failed = decode_rows_copy(*job->map, &job->event, job->columns,
                                      &job->rows, &job->why);
+      if (!job->failed) job->bytes = rows_bytes(job->rows, 0);
       std::vector<unsigned char>().swap(job->event.images);
       lock.lock();
     }
@@ -3006,6 +3115,27 @@ Daemon::Read_result Daemon::read_batch(std::string *why) {
           (batch.close || batch.changes.rows >= sv_batch_rows ||
            batch.transactions >= sv_batch_transactions))
         return Read_result::BATCH;
+    }
+    /* The rows need more memory than warp_mview_batch_memory: with the
+       tables locked and the snapshot open they go to the delta tables;
+       without, the reader stops (also in a transaction) for the lock. */
+    if (batch.stage_failed && batch.staged)
+      return Read_result::BATCH; /* not at the target: read again */
+    if (over_memory() && may_stage()) {
+      if (target_set) {
+        if (snapshot_open && stage_rows()) {
+          if (batch.staged) return Read_result::BATCH;
+          /* nothing was staged: the batch stays in memory */
+          batch.stage_failed = false;
+          no_stage = true;
+          no_stage_file = target_file;
+          no_stage_pos = target_pos;
+        }
+      } else if (could_stage()) {
+        batch.memory_full = true;
+        memory_floor = batch.changes.bytes + trx.bytes;
+        return Read_result::BATCH;
+      }
     }
   }
 }
@@ -3754,7 +3884,7 @@ bool Daemon::position_usable(size_t view) const {
 }
 
 /* The rows of the batch that the view has not applied */
-size_t Daemon::rows_after_position(size_t view) const {
+size_t Daemon::rows_after_position(size_t view, bool with_trx) const {
   const View_rt &v = rt[view];
   const bool usable = position_usable(view);
   const int ordinal = usable ? file_ordinal(v.pos_file) : -1;
@@ -3763,8 +3893,18 @@ size_t Daemon::rows_after_position(size_t view) const {
   for (const Mview_table &table : views[view].tables) {
     const std::string key = table_key(table.db, table.table);
     if (!seen.insert(key).second) continue;
+    /* with_trx: also the rows of the transaction that is being read (a
+       large one: the tables are locked before it is read to its end) */
+    if (with_trx) {
+      auto changes = trx.tables.find(key);
+      if (changes != trx.tables.end())
+        count += changes->second.rows.size() + changes->second.staged;
+    }
     auto changes = batch.changes.tables.find(key);
     if (changes == batch.changes.tables.end()) continue;
+    /* staged: written to the delta tables of the views that had not
+       applied them */
+    count += changes->second.staged;
     for (const Row_change &row : changes->second.rows)
       if (!usable || row_is_after(row, ordinal, v.pos)) count++;
   }
@@ -3815,7 +3955,7 @@ void Daemon::views_needing_pin(std::set<std::string> *tables) {
     }
     if (!views[i].is_aggregate || !rt[i].maintained || rt[i].needs_refresh)
       continue;
-    if (!reads_base_tables(i) || rows_after_position(i) == 0) continue;
+    if (!reads_base_tables(i) || rows_after_position(i, true) == 0) continue;
     add(i);
   }
 }
@@ -4017,6 +4157,295 @@ void Daemon::release_pin() {
   (start_helpers()).  Rows read after the lock do not make a batch one for
   several sessions: it is applied by the working session alone.
 */
+/* ------------------------------------------------------------------ */
+/* Staging: the rows of a large batch go to the delta tables           */
+/* ------------------------------------------------------------------ */
+
+/*
+  The changed rows of a batch are kept in memory until the views are
+  changed.  When they need more than warp_mview_batch_memory, the reader
+  stops, the base tables of the aggregate views are locked and the snapshot
+  of the views is opened (as for every batch of these views), and the
+  reader goes on up to the position noted under the lock.  While it reads,
+  the rows are written to the delta tables of the views of the snapshot
+  that need them, in the transaction of the snapshot, and freed: the rows
+  of the instance of a view that went through the helper sessions as
+  their terms of the change (in gd), the others as they are.  When
+  everything is read, apply_agg_once() adds the rows that are left and
+  changes the view, as for a batch that was kept whole.
+
+  Only the rows of a table whose every view that is followed is such an
+  aggregate view are staged.  When the batch cannot be applied as it was
+  read (an error, the snapshot was given up, a change of a view), the
+  freed rows are not there any more: the batch is read again from where
+  it started, without staging (read_batch_again()).
+*/
+
+bool Daemon::over_memory() {
+  if (sv_batch_memory == 0) return false;
+  const size_t bytes = batch.changes.bytes + trx.bytes;
+  if (bytes < memory_floor) memory_floor = bytes;
+  return bytes > sv_batch_memory &&
+         bytes >= memory_floor + sv_batch_memory / 2;
+}
+
+/* Rows in memory could be staged with the tables locked: the reader stops
+   for the lock.  (Which views are in the snapshot is known under it.) */
+bool Daemon::could_stage() const {
+  for (const Changes *changes : {&batch.changes, &trx}) {
+    if (changes == &trx && !xa_xid.empty()) continue;
+    for (const auto &entry : changes->tables) {
+      if (entry.second.rows.empty() || is_hidden_table(entry.first)) continue;
+      bool any = false, all = true;
+      for (size_t i = 0; i < views.size() && all; i++) {
+        if (!rt[i].maintained || rt[i].needs_refresh) continue;
+        bool uses = false;
+        for (const Mview_table &table : views[i].tables)
+          uses = uses || table_key(table.db, table.table) == entry.first;
+        if (!uses) continue;
+        any = true;
+        all = views[i].is_aggregate && views[i].delta_capable &&
+              rt[i].snapshot_class && !rt[i].no_snapshot &&
+              reads_base_tables(i) && rt[i].deps.empty() && !has_readers(i);
+      }
+      if (any && all) return true;
+    }
+  }
+  return false;
+}
+
+/* Staging is not off: not while a batch that failed is read again */
+bool Daemon::may_stage() {
+  if (!no_stage) return true;
+  if (!reader) return false;
+  const int order = compare_log_name(linfo.log_file_name,
+                                     no_stage_file.c_str());
+  if (order > 0 || (order == 0 && reader->position() > no_stage_pos))
+    no_stage = false;
+  return !no_stage;
+}
+
+/* Every followed view of the table can have the rows of the table staged:
+   the aggregate views of the snapshot that are changed by deltas.
+   consumers: those views. */
+bool Daemon::table_stageable(const std::string &key,
+                             std::vector<size_t> *consumers) const {
+  consumers->clear();
+  if (is_hidden_table(key)) return false;
+  for (size_t i = 0; i < views.size(); i++) {
+    if (!rt[i].maintained || rt[i].needs_refresh) continue;
+    bool uses = false;
+    for (const Mview_table &table : views[i].tables)
+      uses = uses || table_key(table.db, table.table) == key;
+    if (!uses) continue;
+    const bool in_snapshot =
+        std::find(snapshot_views.begin(), snapshot_views.end(), i) !=
+        snapshot_views.end();
+    if (!views[i].is_aggregate || !views[i].delta_capable || !in_snapshot ||
+        !rt[i].deps.empty() || has_readers(i))
+      return false;
+    consumers->push_back(i);
+  }
+  return true;
+}
+
+/* A table of the view had rows staged (they are freed) */
+bool Daemon::view_stages_rows(size_t view) const {
+  for (const Mview_table &table : views[view].tables) {
+    auto entry = batch.changes.tables.find(table_key(table.db, table.table));
+    if (entry != batch.changes.tables.end() && entry->second.staged > 0)
+      return true;
+  }
+  return false;
+}
+
+/* Write the rows of a table that are in memory to the delta tables of its
+   views (see table_stageable()).  staged: they were (and are freed). */
+bool Daemon::stage_table(const std::string &key,
+                         const std::vector<size_t> &consumers, bool *staged) {
+  *staged = false;
+  /* The rows of an XA transaction wait for its XA COMMIT; those of
+     another transaction are staged before its end is read: when it ends
+     with a ROLLBACK the batch is read again (discard_transaction()). */
+  Changes *const trx_source = xa_xid.empty() ? &trx : nullptr;
+  Sql_error error;
+  const int end_ordinal = file_ordinal(batch.end_file);
+  /* the views that have no rows staged yet: their position and empty
+     delta tables first */
+  for (size_t view : consumers) {
+    if (batch.staged_views.count(view)) continue;
+    const Mview_def &def = views[view];
+    View_rt &v = rt[view];
+    const size_t n = def.tables.size();
+    mview_set_maintenance_mode(thd, true);
+    if (exec("USE " + qi(def.db), &error) ||
+        read_view_position(view, true, &error))
+      return true;
+    /* The rows of the transaction that is being read are after the
+       position of the view: it is not after the end of the batch. */
+    if (!position_usable(view) || !batch.has_end) return false;
+    const int ordinal = file_ordinal(v.pos_file);
+    if (ordinal > end_ordinal ||
+        (ordinal == end_ordinal && v.pos > batch.end_pos))
+      return false;
+    for (size_t t = 0; t < v.tmp_tables.size(); t++) {
+      const bool exists = t < n || (t < n + 3 && def.delta_capable) ||
+                          (t == n + 3 && !def.group_exprs.empty());
+      if (!exists) continue;
+      if (t < n ? clear_delta_table(view, def.tables[t], v.tmp_tables[t],
+                                    &error)
+                : exec("DELETE FROM " + v.tmp_tables[t], &error))
+        return true;
+    }
+    /* The rows of one instance go through the helper sessions when the
+       other instances have none (see parallel_instance()). */
+    Batch::Staged_view staged_view;
+    int instance = -1;
+    bool others = false;
+    for (size_t t = 0; t < n; t++) {
+      const std::string table = table_key(def.tables[t].db, def.tables[t].table);
+      if (table == key) {
+        others = others || instance >= 0;
+        instance = static_cast<int>(t);
+        continue;
+      }
+      for (const Changes *changes : {&batch.changes, &trx}) {
+        auto entry = changes->tables.find(table);
+        if (entry != changes->tables.end() &&
+            entry->second.rows.size() + entry->second.staged > 0)
+          others = true;
+      }
+    }
+    if (!others && instance >= 0 && !helpers.threads.empty() && v.warp_delta)
+      staged_view.parallel = instance;
+    batch.staged_views[view] = staged_view;
+    /* its delta tables are not filled again: from here on the batch is
+       read again when it is not applied */
+    batch.staged = true;
+  }
+
+  for (size_t view : consumers) {
+    const Mview_def &def = views[view];
+    View_rt &v = rt[view];
+    Batch::Staged_view &staged_view = batch.staged_views[view];
+    const int ordinal = file_ordinal(v.pos_file);
+    for (size_t t = 0; t < def.tables.size(); t++) {
+      if (table_key(def.tables[t].db, def.tables[t].table) != key) continue;
+      /* the terms of the instance of the helper sessions are in gd: the
+         change of the view is computed with no other instance changed */
+      if (staged_view.parallel >= 0 &&
+          static_cast<size_t>(staged_view.parallel) != t) {
+        log_limited(INFORMATION_LEVEL, "stage " + v.name,
+                    "materialized view " + v.name +
+                        ": another table changed in a batch whose rows were "
+                        "staged; the batch is read again");
+        return true;
+      }
+      for (Changes *changes : {&batch.changes, trx_source}) {
+        if (changes == nullptr) continue;
+        auto entry = changes->tables.find(key);
+        if (entry == changes->tables.end() || entry->second.rows.empty())
+          continue;
+        /* a row of the transaction that is being read is after the
+           position of the view (row_is_after()) */
+        if (changes == &trx)
+          for (Row_change &row : entry->second.rows) row.trx = ~0U;
+        size_t rows = 0;
+        std::string why;
+        const bool failed =
+            static_cast<int>(t) == staged_view.parallel
+                ? apply_delta_parallel(view, t, ordinal, v.pos, &rows, &why,
+                                       &error, &entry->second)
+                : fill_delta_range(thd, view, t, v.tmp_tables[t], false,
+                                   ordinal, v.pos, 0, 0,
+                                   ~static_cast<size_t>(0), &rows, &why,
+                                   &error, &entry->second);
+        if (failed || !why.empty()) {
+          if (failed)
+            log_limited(WARNING_LEVEL, "stage " + v.name,
+                        "materialized view " + v.name +
+                            ": cannot stage the changed rows of a batch, it "
+                            "is read again: " +
+                            std::to_string(error.code) + " " + error.message);
+          return true;
+        }
+        staged_view.images += rows;
+        staged_view.instances.insert(t);
+      }
+    }
+  }
+
+  /* freed */
+  for (Changes *changes : {&batch.changes, trx_source}) {
+    if (changes == nullptr) continue;
+    auto entry = changes->tables.find(key);
+    if (entry == changes->tables.end()) continue;
+    Table_changes &table = entry->second;
+    if (changes == &trx && !table.rows.empty()) trx_staged = true;
+    table.staged += table.rows.size();
+    changes->bytes -= table.bytes;
+    table.bytes = 0;
+    std::vector<Row_change>().swap(table.rows);
+  }
+  batch.staged = true;
+  *staged = true;
+  return false;
+}
+
+/* Stage what can be staged (see above).  Returns true when it failed: the
+   batch must be read again. */
+bool Daemon::stage_rows() {
+  set_state("staging changed rows");
+  if (in_trx) finish_jobs(0);
+  load_index_files();
+  trx_ordinals.clear();
+  for (const auto &end : batch.trx_ends)
+    trx_ordinals.push_back(file_ordinal(end.first));
+  std::set<std::string> keys;
+  for (const Changes *changes : {&batch.changes, &trx}) {
+    if (changes == &trx && !xa_xid.empty()) continue;
+    for (const auto &entry : changes->tables)
+      if (!entry.second.rows.empty()) keys.insert(entry.first);
+  }
+  size_t staged_tables = 0;
+  for (const std::string &key : keys) {
+    std::vector<size_t> consumers;
+    if (!table_stageable(key, &consumers)) continue;
+    bool staged = false;
+    if (stage_table(key, consumers, &staged)) {
+      batch.stage_failed = true;
+      return true;
+    }
+    if (staged) staged_tables++;
+  }
+  if (staged_tables > 0) st_stages.fetch_add(1);
+  memory_floor = batch.changes.bytes + trx.bytes;
+  set_state("reading the binary log");
+  return false;
+}
+
+/* The batch cannot be applied as it was read, and rows of it were freed:
+   it is read again from where it starts, without staging up to where the
+   reader is. */
+void Daemon::read_batch_again() {
+  release_pin();
+  no_stage = true;
+  no_stage_file = linfo.log_file_name;
+  no_stage_pos = reader ? reader->position() : 0;
+  discard_transaction();
+  batch.clear();
+  batch_deferred = false;
+  for (View_rt &view : rt) {
+    view.consumed.clear();
+    view.tmp_ready = false;
+  }
+  refreshed.clear();
+  st_stage_rereads.fetch_add(1);
+  std::string why;
+  if (open_reader(saved_file.c_str(), saved_pos, &why))
+    lost_position(why.c_str());
+}
+
 void Daemon::begin_snapshot() {
   snapshot_views.clear();
   bool others = false;
@@ -4035,7 +4464,7 @@ void Daemon::begin_snapshot() {
     }
     if (!views[i].is_aggregate || !rt[i].maintained || rt[i].needs_refresh)
       continue;
-    if (!reads_base_tables(i) || rows_after_position(i) == 0) continue;
+    if (!reads_base_tables(i) || rows_after_position(i, true) == 0) continue;
     if (rt[i].snapshot_class && !rt[i].no_snapshot)
       snapshot_views.push_back(i);
     else
@@ -4077,7 +4506,14 @@ void Daemon::begin_snapshot() {
   }
   /* parallel_instance() before snapshot_open: the sessions are needed */
   for (size_t view : snapshot_views) {
-    if (!views[view].is_aggregate || parallel_instance(view) < 0) continue;
+    /* also when the rows are staged: most of them are read under the
+       snapshot */
+    const bool staging = batch.memory_full && views[view].is_aggregate &&
+                         views[view].delta_capable && rt[view].warp_delta &&
+                         sv_apply_threads > 1;
+    if (!views[view].is_aggregate ||
+        (parallel_instance(view, true) < 0 && !staging))
+      continue;
     Sql_error helper_error;
     if (start_helpers(sv_apply_threads, &helper_error))
       log_limited(WARNING_LEVEL, "helpers" + std::to_string(helper_error.code),
@@ -4805,18 +5241,22 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
                               const std::string &delta, bool old_only,
                               int ordinal, my_off_t pos, unsigned from_trx,
                               size_t begin, size_t end, size_t *rows,
-                              std::string *why_not, Sql_error *error) {
+                              std::string *why_not, Sql_error *error,
+                              const Table_changes *source) {
   const Mview_table &table = views[view].tables[instance];
   *rows = 0;
-  auto changes = batch.changes.tables.find(table_key(table.db, table.table));
-  if (changes == batch.changes.tables.end()) return false;
-  const std::vector<Row_change> &all = changes->second.rows;
+  if (source == nullptr) {
+    auto changes = batch.changes.tables.find(table_key(table.db, table.table));
+    if (changes == batch.changes.tables.end()) return false;
+    source = &changes->second;
+  }
+  const std::vector<Row_change> &all = source->rows;
   if (end > all.size()) end = all.size();
 
   std::vector<int> slots;
   std::string head = "INSERT INTO " + delta + " (";
   for (size_t k = 0; k < table.ref_columns.size(); k++) {
-    const int slot = changes->second.slot(table.ref_ordinals[k]);
+    const int slot = source->slot(table.ref_ordinals[k]);
     if (slot < 0) {
       *why_not = "column " + table.ref_columns[k] + " of " + table.table +
                  " was not read from the binary log";
@@ -5061,19 +5501,24 @@ static const size_t PARALLEL_BATCH_ROWS = 100000;
    part of a batch, see apply_delta_parallel */
 static const long long DELTA_PARTITION_ROWS = 65000;
 
-int Daemon::parallel_instance(size_t view) const {
+int Daemon::parallel_instance(size_t view, bool with_trx) const {
   const Mview_def &def = views[view];
   if (snapshot_open ? helpers.threads.empty() : sv_apply_threads <= 1)
     return -1;
   if (!rt[view].warp_delta || !def.delta_capable) return -1;
   int found = -1;
   for (size_t t = 0; t < def.tables.size(); t++) {
-    auto changes = batch.changes.tables.find(
-        table_key(def.tables[t].db, def.tables[t].table));
-    if (changes == batch.changes.tables.end() || changes->second.rows.empty())
-      continue;
+    const std::string key = table_key(def.tables[t].db, def.tables[t].table);
+    size_t rows = 0;
+    for (const Changes *changes : {&batch.changes, &trx}) {
+      if (changes == &trx && !with_trx) continue;
+      auto entry = changes->tables.find(key);
+      if (entry != changes->tables.end())
+        rows += entry->second.rows.size() + entry->second.staged;
+    }
+    if (rows == 0) continue;
     if (found >= 0) return -1;
-    if (changes->second.rows.size() < 2 * PARALLEL_BATCH_ROWS) return -1;
+    if (rows < 2 * PARALLEL_BATCH_ROWS) return -1;
     found = static_cast<int>(t);
   }
   return found;
@@ -5098,15 +5543,20 @@ int Daemon::parallel_instance(size_t view) const {
 */
 bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
                                   my_off_t pos, size_t *rows,
-                                  std::string *why_not, Sql_error *error) {
+                                  std::string *why_not, Sql_error *error,
+                                  const Table_changes *source) {
   const Mview_def &def = views[view];
   const View_rt &v = rt[view];
   const size_t n = def.tables.size();
   const Mview_table &table = def.tables[instance];
   *rows = 0;
-  auto changes = batch.changes.tables.find(table_key(table.db, table.table));
-  if (changes == batch.changes.tables.end()) return false;
-  const size_t total = changes->second.rows.size();
+  if (source == nullptr) {
+    auto changes = batch.changes.tables.find(table_key(table.db, table.table));
+    if (changes == batch.changes.tables.end()) return false;
+    source = &changes->second;
+  }
+  const size_t total = source->rows.size();
+  if (total == 0) return false;
   const size_t batches = (total + PARALLEL_BATCH_ROWS - 1) / PARALLEL_BATCH_ROWS;
   const bool in_snapshot = snapshot_open;
   const size_t sessions = std::min<size_t>(
@@ -5185,7 +5635,7 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
       bad = fill_delta_range(session, view, instance, delta, false, ordinal,
                              pos, 0, at * PARALLEL_BATCH_ROWS,
                              std::min(total, (at + 1) * PARALLEL_BATCH_ROWS),
-                             &images, &why, &mine);
+                             &images, &why, &mine, source);
       shared.images.fetch_add(images);
       if (!why.empty()) break;
     }
@@ -5661,18 +6111,35 @@ bool Daemon::apply_agg_once(size_t view, Sql_error *error,
     return commit ? exec("COMMIT", error) : false;
   }
 
+  /* rows of the batch that were freed are in the delta tables (and the
+     terms of the instance of the helper sessions in gd): see stage_rows() */
+  const Batch::Staged_view *staged = nullptr;
+  {
+    auto entry = batch.staged_views.find(view);
+    if (entry != batch.staged_views.end()) staged = &entry->second;
+  }
+  if (staged == nullptr && batch.staged && view_stages_rows(view)) {
+    /* its rows were freed without it: cannot happen, the batch is read
+       again */
+    error->code = ER_INTERNAL_ERROR;
+    error->message = "changed rows of the batch were staged without view " +
+                     v.name;
+    return true;
+  }
   for (size_t t = 0; t < v.tmp_tables.size(); t++) {
     const bool exists = t < n || (t < n + 3 && def.delta_capable) ||
                         (t == n + 3 && !def.group_exprs.empty());
     if (!exists) continue;
+    if (staged != nullptr && t <= n) continue; /* delta tables and gd */
     if (t < n ? clear_delta_table(view, def.tables[t], v.tmp_tables[t], error)
               : exec("DELETE FROM " + v.tmp_tables[t], error))
       return true;
   }
   std::vector<size_t> changed;
-  size_t images = 0;
+  size_t images = staged != nullptr ? staged->images : 0;
   /* the changed rows of this table instance are loaded by several sessions */
-  const int parallel = parallel_instance(view);
+  const int parallel =
+      staged != nullptr ? staged->parallel : parallel_instance(view);
   for (size_t t = 0; t < n; t++) {
     if (static_cast<int>(t) == parallel) {
       changed.push_back(t);
@@ -5686,8 +6153,17 @@ bool Daemon::apply_agg_once(size_t view, Sql_error *error,
       *outcome = Agg_outcome::NEED_REFRESH;
       return false;
     }
-    if (rows > 0) changed.push_back(t);
+    if (rows > 0 || (staged != nullptr && staged->instances.count(t)))
+      changed.push_back(t);
     images += rows;
+  }
+  if (staged != nullptr && parallel >= 0 && changed.size() > 1) {
+    /* the terms in gd are of the change of one instance alone */
+    error->code = ER_INTERNAL_ERROR;
+    error->message = "materialized view " + v.name +
+                     ": another table changed in a batch whose rows were "
+                     "staged";
+    return true;
   }
 
   if (!changed.empty()) {
@@ -6169,14 +6645,16 @@ void Daemon::run(const void *stack_base) {
     std::chrono::steady_clock::duration pin_wait{};
     if (!read_failed) {
       std::set<std::string> pin_tables;
-      if (batch.has_work() &&
+      if ((batch.has_work() || batch.memory_full) &&
           mview_registry_version.load() == registry_version && !batch.reload)
         views_needing_pin(&pin_tables);
       /* Over the allowance of lock time the tables are still locked when
          they are free right now (no writer waits for that): the views
-         catch up as soon as the writers pause. */
+         catch up as soon as the writers pause.  Not when the rows need
+         more memory than they may have: they are staged under the lock. */
       const bool pin_paid =
-          !pin_tables.empty() && pin_allowed(&pin_wait);
+          !pin_tables.empty() &&
+          (batch.memory_full || pin_allowed(&pin_wait));
       if (!pin_tables.empty()) {
         if (acquire_pin(pin_tables, !pin_paid)) {
           if (should_stop()) break;
@@ -6198,6 +6676,11 @@ void Daemon::run(const void *stack_base) {
           }
         }
       }
+    }
+    if (batch.staged && !pinned) {
+      /* rows were staged in the snapshot that was given up */
+      read_batch_again();
+      continue;
     }
     if (read_failed) {
       /* e.g. RESET BINARY LOGS AND GTIDS: try the position of the last
@@ -6225,6 +6708,11 @@ void Daemon::run(const void *stack_base) {
     if (pinned || refresh_pending || !batch_deferred || pass_mark != partial_mark) {
       const auto apply_start = std::chrono::steady_clock::now();
       applied = apply_batch(!pinned);
+      if (applied != Apply_result::OK && applied != Apply_result::STOP &&
+          batch.staged) {
+        read_batch_again();
+        continue;
+      }
       release_pin();
       st_apply_us.fetch_add(
           std::chrono::duration_cast<std::chrono::microseconds>(
@@ -6365,6 +6853,7 @@ SYS_VAR *warp_mview_system_variables[] = {
     MYSQL_SYSVAR(in_list_chunk_size),
     MYSQL_SYSVAR(apply_threads),
     MYSQL_SYSVAR(decode_threads),
+    MYSQL_SYSVAR(batch_memory),
     MYSQL_SYSVAR(idle_wait_timeout),
     MYSQL_SYSVAR(lock_wait_timeout),
     MYSQL_SYSVAR(retry_limit),
@@ -6411,6 +6900,10 @@ SHOW_VAR warp_mview_status_variables[] = {
     {"Warp_mview_parallel_applies",
      (char *)&warp_mview::show_parallel_applies, SHOW_FUNC,
      SHOW_SCOPE_GLOBAL},
+    {"Warp_mview_stages", (char *)&warp_mview::show_stages, SHOW_FUNC,
+     SHOW_SCOPE_GLOBAL},
+    {"Warp_mview_stage_rereads", (char *)&warp_mview::show_stage_rereads,
+     SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_mview_apply_errors", (char *)&warp_mview::show_apply_errors,
      SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_mview_maintained_views", (char *)&warp_mview::show_views, SHOW_FUNC,
