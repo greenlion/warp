@@ -75,6 +75,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <charconv>
 #include <cinttypes>
 #include <condition_variable>
 #include <cstdarg>
@@ -99,6 +100,7 @@
 #include "mysql_com.h"
 #include "mysqld_error.h"
 #include "sql/binlog.h"
+#include "sql/field.h"
 #include "sql/binlog/decompressing_event_object_istream.h"
 #include "sql/binlog_index.h"
 #include "sql/binlog_reader.h"
@@ -414,6 +416,32 @@ static std::string qi(const std::string &name) {
 
 static std::string qname(const std::string &db, const std::string &name) {
   return qi(db) + "." + qi(name);
+}
+
+/* The schema and the name of a qname() */
+static void split_qname(const std::string &qualified, std::string *db,
+                        std::string *name) {
+  std::string *out = db;
+  db->clear();
+  name->clear();
+  for (size_t i = 0; i < qualified.size(); i++) {
+    if (qualified[i] != '`') {
+      if (qualified[i] == '.') out = name;
+      continue;
+    }
+    /* a quoted part: `` is one ` */
+    for (i++; i < qualified.size(); i++) {
+      if (qualified[i] == '`') {
+        if (i + 1 < qualified.size() && qualified[i + 1] == '`') {
+          out->push_back('`');
+          i++;
+          continue;
+        }
+        break;
+      }
+      out->push_back(qualified[i]);
+    }
+  }
 }
 
 /* The key of a base table in the maps: schema, 0 byte, table */
@@ -4559,6 +4587,26 @@ bool Daemon::fill_delta(size_t view, size_t instance,
 /* The images of the changes [begin, end) of the table instance, in a
    session of the thread that calls: the sessions of apply_delta_parallel()
    load a part of the changes each.  The batch is only read. */
+/* A literal of the binary log that is an integer: its value */
+static bool integer_literal(const Cell &cell, longlong *value,
+                            bool *is_unsigned) {
+  const char *begin = cell.literal.data();
+  const char *end = begin + cell.literal.size();
+  if (begin == end) return false;
+  std::from_chars_result r = std::from_chars(begin, end, *value);
+  if (r.ec == std::errc() && r.ptr == end) {
+    *is_unsigned = false;
+    return true;
+  }
+  if (*begin == '-') return false;
+  ulonglong u = 0;
+  r = std::from_chars(begin, end, u);
+  if (r.ec != std::errc() || r.ptr != end) return false;
+  *value = static_cast<longlong>(u);
+  *is_unsigned = true;
+  return true;
+}
+
 bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
                               const std::string &delta, bool old_only,
                               int ordinal, my_off_t pos, unsigned from_trx,
@@ -4589,8 +4637,116 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
   /* Every statement that inserts into a WARP table writes its rows to the
      column files: many rows in a statement, not a file write for a few. */
   if (rt[view].warp_delta && chunk < 100000) chunk = 100000;
-  std::string sql;
-  size_t pending = 0;
+
+  /* The rows of the next statement: an image and its sign.  When all their
+     cells are integers (or NULL) they are written to the delta table, a
+     temporary table of the session, by its handler: as the applier of row
+     events does, without an INSERT statement whose values are parsed (that
+     was more than half of the time of the sessions that apply a large
+     batch).  Otherwise they are inserted as text. */
+  const size_t width = slots.size() + 1;
+  std::string delta_db, delta_name;
+  split_qname(delta, &delta_db, &delta_name);
+  struct Pending_row {
+    const std::vector<Cell> *cells;
+    int sign;
+  };
+  std::vector<Pending_row> pending;
+  pending.reserve(std::min(chunk, end - begin) + 1);
+  bool all_integers = true;
+
+  auto insert_text = [&](size_t from, size_t to) {
+    std::string sql = head;
+    for (size_t r = from; r < to; r++) {
+      if (r > from) sql.push_back(',');
+      sql.push_back('(');
+      for (int slot : slots) {
+        sql += (*pending[r].cells)[static_cast<size_t>(slot)].literal;
+        sql.push_back(',');
+      }
+      sql += pending[r].sign < 0 ? "-1)" : "1)";
+    }
+    return exec_on(session, sql, error, nullptr, nullptr);
+  };
+  auto insert_direct = [&]() {
+    if (current_thd != session) session->store_globals();
+    st_statements.fetch_add(1);
+    session->reset_for_next_command();
+    session->set_time();
+    lex_start(session);
+    session->lex->sql_command = SQLCOM_INSERT;
+    Table_ref tables(delta_db.c_str(), delta_db.length(), delta_name.c_str(),
+                     delta_name.length(), delta_name.c_str(), TL_WRITE);
+    /* the temporary table first: open_tables() only locks it */
+    bool failed = open_temporary_table(session, &tables);
+    if (!failed && tables.table == nullptr) {
+      my_error(ER_NO_SUCH_TABLE, MYF(0), delta_db.c_str(), delta_name.c_str());
+      failed = true;
+    }
+    failed = failed || open_and_lock_tables(session, &tables, 0);
+    TABLE *t = failed ? nullptr : tables.table;
+    if (!failed && t->s->fields != width) {
+      my_error(ER_COL_COUNT_DOESNT_MATCH_CORRUPTED_V2, MYF(0), delta_db.c_str(),
+               delta_name.c_str(), static_cast<int>(width),
+               static_cast<int>(t->s->fields));
+      failed = true;
+    }
+    if (!failed) {
+      t->use_all_columns();
+      t->file->ha_start_bulk_insert(pending.size());
+      for (const Pending_row &row : pending) {
+        restore_record(t, s->default_values);
+        for (size_t k = 0; k < width; k++) {
+          Field *field = t->field[k];
+          longlong value = row.sign;
+          bool is_unsigned = false;
+          if (k < slots.size()) {
+            const Cell &cell = (*row.cells)[static_cast<size_t>(slots[k])];
+            if (cell.state == Cell_state::SQL_NULL) {
+              field->set_null();
+              continue;
+            }
+            integer_literal(cell, &value, &is_unsigned);
+          }
+          field->set_notnull();
+          field->store(value, is_unsigned);
+        }
+        const int code = t->file->ha_write_row(t->record[0]);
+        if (code != 0) {
+          t->file->print_error(code, MYF(0));
+          failed = true;
+          break;
+        }
+      }
+      const int code = t->file->ha_end_bulk_insert();
+      if (code != 0 && !failed) {
+        t->file->print_error(code, MYF(0));
+        failed = true;
+      }
+    }
+    if (failed && error != nullptr) {
+      Diagnostics_area *da = session->get_stmt_da();
+      error->code = da->is_error() ? da->mysql_errno() : ER_UNKNOWN_ERROR;
+      error->message = da->is_error()
+                           ? std::string(da->message_text())
+                           : "cannot write to " + delta;
+    }
+    if (failed)
+      trans_rollback_stmt(session);
+    else
+      failed = trans_commit_stmt(session);
+    close_thread_tables(session);
+    session->clear_error();
+    return failed;
+  };
+  auto flush = [&]() {
+    const bool failed =
+        all_integers ? insert_direct() : insert_text(0, pending.size());
+    pending.clear();
+    all_integers = true;
+    return failed;
+  };
+
   for (size_t at = begin; at < end; at++) {
     const Row_change &row = all[at];
     if ((row.trx < from_trx && !row.synthetic) ||
@@ -4617,7 +4773,6 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
     for (int image = 0; image < 2; image++) {
       if (image == 0 ? !has_old : !has_new) continue;
       const std::vector<Cell> &cells = image == 0 ? row.before : row.after;
-      std::string tuple = "(";
       for (size_t k = 0; k < slots.size(); k++) {
         const size_t s = static_cast<size_t>(slots[k]);
         if (s >= cells.size() || cells[s].state == Cell_state::ABSENT) {
@@ -4631,23 +4786,19 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
                      ": " + cells[s].literal;
           return false;
         }
-        tuple += cells[s].literal + ",";
+        if (all_integers && cells[s].state != Cell_state::SQL_NULL) {
+          longlong value;
+          bool is_unsigned;
+          if (!integer_literal(cells[s], &value, &is_unsigned))
+            all_integers = false;
+        }
       }
-      tuple += image == 0 ? "-1)" : "1)";
-      if (pending == 0)
-        sql = head;
-      else
-        sql.push_back(',');
-      sql += tuple;
+      pending.push_back({&cells, image == 0 ? -1 : 1});
       (*rows)++;
-      if (++pending == chunk) {
-        if (exec_on(session, sql, error, nullptr, nullptr)) return true;
-        pending = 0;
-      }
+      if (pending.size() == chunk && flush()) return true;
     }
   }
-  if (pending > 0 && exec_on(session, sql, error, nullptr, nullptr))
-    return true;
+  if (!pending.empty() && flush()) return true;
   return false;
 }
 
