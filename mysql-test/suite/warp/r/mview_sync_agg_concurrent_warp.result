@@ -29,16 +29,16 @@ IF i MOD 3 = 0 THEN
 INSERT INTO u (t_g, y) VALUES ((seed * 3 + i) MOD 9, i MOD 5);
 END IF;
 IF i MOD 4 = 0 THEN
-UPDATE t SET x = x + 1, g = (g + 1) MOD 7 WHERE id MOD 11 = (seed + i) MOD 11 AND id MOD 3 = seed MOD 3;
+UPDATE t SET x = x + 1, g = (g + 1) MOD 7 WHERE id MOD 11 = (seed + i) MOD 11;
 END IF;
 IF i MOD 5 = 0 THEN
 START TRANSACTION;
-DELETE FROM t WHERE id MOD 13 = (seed + i) MOD 13 AND id > 4 AND id MOD 3 = seed MOD 3;
+DELETE FROM t WHERE id MOD 13 = (seed + i) MOD 13 AND id > 4;
 UPDATE u SET y = y + 1 WHERE id MOD 3 = seed MOD 3;
 COMMIT;
 END IF;
 IF i MOD 7 = 0 THEN
-DELETE FROM u WHERE id MOD 17 = (seed + i) MOD 17 AND id MOD 3 = seed MOD 3;
+DELETE FROM u WHERE id MOD 17 = (seed + i) MOD 17;
 END IF;
 SET i = i + 1;
 END WHILE;

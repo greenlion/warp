@@ -1,0 +1,66 @@
+--echo #
+--echo # A row that a transaction updates or deletes while another one waits
+--echo # for its lock: when the waiting transaction gets the lock the row it read
+--echo # is not the current one any more.  It is rolled back (as for a deadlock)
+--echo # instead of changing the old version of the row.
+--echo #
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+call mtr.add_suppression("WARP LOCKWAIT");
+--enable_query_log
+CREATE TABLE tk (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=WARP;
+CREATE TABLE tn (id INT NOT NULL, v INT) ENGINE=WARP;
+INSERT INTO tk VALUES (1, 10), (2, 20);
+INSERT INTO tn VALUES (1, 10), (2, 20);
+--connect (other, localhost, root,,)
+--connection default
+
+--let $i = 0
+while ($i < 4)
+{
+  if ($i == 0) {
+    --let $first = UPDATE tk SET v = v + 1 WHERE id = 1
+    --let $second = UPDATE tk SET v = v + 10 WHERE id = 1
+    --let $check = SELECT id, v FROM tk ORDER BY id, v
+  }
+  if ($i == 1) {
+    --let $first = UPDATE tn SET v = v + 1 WHERE id = 1
+    --let $second = UPDATE tn SET v = v + 10 WHERE id = 1
+    --let $check = SELECT id, v FROM tn ORDER BY id, v
+  }
+  if ($i == 2) {
+    --let $first = UPDATE tn SET v = v + 1 WHERE id = 2
+    --let $second = DELETE FROM tn WHERE id = 2
+    --let $check = SELECT id, v FROM tn ORDER BY id, v
+  }
+  if ($i == 3) {
+    --let $first = DELETE FROM tk WHERE id = 2
+    --let $second = UPDATE tk SET v = v + 10 WHERE id = 2
+    --let $check = SELECT id, v FROM tk ORDER BY id, v
+  }
+  --echo # $first, then $second
+  BEGIN;
+  eval $first;
+  --connection other
+  BEGIN;
+  --send_eval $second
+  --connection default
+  --let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info = '$second'
+  --source include/wait_condition.inc
+  COMMIT;
+  --connection other
+  --error ER_LOCK_DEADLOCK
+  --reap
+  ROLLBACK;
+  --connection default
+  eval $check;
+  --inc $i
+}
+
+--echo # the transaction that was rolled back can be retried
+--connection other
+UPDATE tk SET v = v + 10 WHERE id = 1;
+SELECT id, v FROM tk ORDER BY id, v;
+--disconnect other
+--connection default
+DROP TABLE tk, tn;

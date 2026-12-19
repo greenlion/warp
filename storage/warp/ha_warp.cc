@@ -1933,6 +1933,28 @@ int ha_warp::write_row_impl(uchar *buf) {
 // InnoDB.  A history lock is also taken on the row.  During future
 // scans this verion of the row will not be visible to this or 
 // newer transactions and will be visible to older transactions.
+
+/* The row was read, then locked.  The transaction that held its lock may
+   have deleted it, or updated it (a delete and an insert of the new
+   version, under another row id), and committed while this one waited.
+   Then the row that was read is not the current one any more: changing it
+   would bring a deleted row back, or keep both versions of an updated row
+   (a duplicate key, or a lost update without one).  WARP cannot find the
+   new version for the server to check the WHERE clause against again, so
+   the transaction is rolled back, as for a deadlock, and can be retried. */
+bool ha_warp::row_replaced_while_locking(uint64_t rowid, warp_trx *trx) {
+  bool replaced = warp_state->delete_bitmap->is_set(rowid);
+  if(!replaced) {
+    const uint64_t deleter = warp_state->get_history_lock(rowid);
+    replaced = deleter != 0 && deleter != trx->trx_id &&
+               warp_state->is_trx_committed(deleter);
+  }
+  if(replaced) {
+    thd_mark_transaction_to_rollback(table->in_use, true);
+  }
+  return replaced;
+}
+
 int ha_warp::update_row(const uchar *old_data, uchar *new_data) {
   DBUG_ENTER("ha_warp::update_row");
   auto current_trx = trx_for_write();
@@ -1952,6 +1974,9 @@ int ha_warp::update_row(const uchar *old_data, uchar *new_data) {
   /* if deadlock or lock timeout return the error*/
   if(lock_taken != LOCK_EX) {
     DBUG_RETURN(lock_taken);
+  }
+  if(row_replaced_while_locking(current_rowid, current_trx)) {
+    DBUG_RETURN(HA_ERR_LOCK_DEADLOCK);
   }
 
   // current_rowid will be changed by write_row so save the 
@@ -2012,6 +2037,9 @@ int ha_warp::delete_row(const uchar *buf) {
   /* if deadlock or lock timeout return the error*/
   if(lock_taken != LOCK_EX) {
     DBUG_RETURN(lock_taken);
+  }
+  if(row_replaced_while_locking(current_rowid, current_trx)) {
+    DBUG_RETURN(HA_ERR_LOCK_DEADLOCK);
   }
   /* the keys of the deleted row stay locked until the transaction ends, see
      update_row */
