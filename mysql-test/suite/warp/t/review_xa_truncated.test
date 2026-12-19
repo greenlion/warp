@@ -1,0 +1,41 @@
+--source include/have_log_bin.inc
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+call mtr.add_suppression("WARP LOCKWAIT");
+call mtr.add_suppression("lock wait timeout");
+call mtr.add_suppression("Found [0-9]+ prepared XA transactions");
+call mtr.add_suppression("transaction log .* of a prepared transaction is truncated");
+call mtr.add_suppression("prepared transaction [0-9]+ cannot be committed");
+call mtr.add_suppression("XAER_RMERR");
+--enable_query_log
+# A prepared transaction whose transaction log was cut short while the
+# server was down is not committed in part: which rows it deleted is not
+# known.  XA COMMIT fails and none of its changes are applied.  It is not
+# left prepared: the server has logged the XA COMMIT already.
+CREATE TABLE t1 (id INT NOT NULL, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1,10),(2,20),(3,30);
+XA START 'cut';
+DELETE FROM t1 WHERE id IN (2,3);
+XA END 'cut';
+XA PREPARE 'cut';
+--source include/shutdown_mysqld.inc
+--echo # the last record of the transaction log loses half of its row id
+--perl
+use strict;
+my $dir = "$ENV{MYSQLTEST_VARDIR}/mysqld.1/data";
+my @logs = glob("$dir/*.txlog");
+die "expected one transaction log, found " . scalar(@logs) unless @logs == 1;
+my $size = -s $logs[0];
+truncate($logs[0], $size - 4) or die "truncate: $!";
+EOF
+--source include/start_mysqld.inc
+--error ER_XAER_RMERR
+XA COMMIT 'cut';
+--echo # it is over, and none of its deletes were applied
+XA RECOVER;
+SELECT id, v FROM t1 ORDER BY id;
+--echo # its locks are released
+SET SESSION warp_lock_wait_timeout=1;
+DELETE FROM t1 WHERE id = 2;
+SELECT id, v FROM t1 ORDER BY id;
+DROP TABLE t1;
