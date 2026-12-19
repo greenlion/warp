@@ -1,0 +1,61 @@
+--echo #
+--echo # REFRESH MATERIALIZED VIEW of an aggregate WARP view of WARP tables
+--echo # locks the base tables only while it makes a snapshot of them: writers
+--echo # are not blocked while the view is filled, and the view has the rows
+--echo # of the snapshot.
+--echo #
+--source include/have_log_bin.inc
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+--enable_query_log
+
+SET SESSION cte_max_recursion_depth = 10000000;
+CREATE TABLE t (id INT, g INT, k INT, x INT) ENGINE=WARP;
+CREATE TABLE u (k INT, y INT) ENGINE=WARP;
+INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000000)
+  SELECT i, i MOD 200000, i MOD 1000, i MOD 97 FROM s;
+INSERT INTO u WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 999)
+  SELECT i, i MOD 13 FROM s;
+--let $sel = SELECT t.g, COUNT(*) AS n, SUM(t.x * u.y) AS s FROM t JOIN u ON u.k = t.k GROUP BY t.g
+eval CREATE MATERIALIZED VIEW m ENGINE=WARP REFRESH MANUAL AS $sel;
+
+--connect (refresher, localhost, root,,)
+--let $refresher_id = `SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID = CONNECTION_ID()`
+--send REFRESH MATERIALIZED VIEW m
+
+--connection default
+--echo # the REFRESH has locked the base tables (and made its snapshot)
+--let $wait_condition = SELECT COUNT(*) > 0 FROM performance_schema.metadata_locks WHERE OWNER_THREAD_ID = $refresher_id AND OBJECT_SCHEMA = 'test' AND OBJECT_NAME = 't' AND LOCK_STATUS = 'GRANTED'
+--let $wait_timeout = 60
+--source include/wait_condition.inc
+
+--echo # a writer is not blocked while the view is filled
+SET SESSION lock_wait_timeout = 2;
+INSERT INTO t VALUES (9999999, 1, 1, 50);
+--disable_query_log
+eval SELECT COUNT(*) AS refresh_running FROM performance_schema.metadata_locks WHERE OWNER_THREAD_ID = $refresher_id AND OBJECT_SCHEMA = 'test' AND OBJECT_NAME = 'm' AND LOCK_TYPE = 'EXCLUSIVE';
+--enable_query_log
+SET SESSION lock_wait_timeout = DEFAULT;
+
+--connection refresher
+--reap
+--disconnect refresher
+--connection default
+
+--echo # the view has the rows of the snapshot: not the row written after it
+--let $sel_before = SELECT t.g, COUNT(*) AS n, SUM(t.x * u.y) AS s FROM t JOIN u ON u.k = t.k WHERE t.id <> 9999999 GROUP BY t.g
+--disable_query_log
+eval SELECT COUNT(*) AS missing FROM ($sel_before) q LEFT JOIN m ON m.g = q.g AND m.n = q.n AND m.s <=> q.s WHERE m.g IS NULL;
+eval SELECT COUNT(*) AS extra FROM m LEFT JOIN ($sel_before) q ON m.g = q.g AND m.n = q.n AND m.s <=> q.s WHERE q.g IS NULL;
+--enable_query_log
+SELECT n, s FROM m WHERE g = 1;
+
+--echo # a REFRESH after the write has it
+REFRESH MATERIALIZED VIEW m;
+SELECT n, s FROM m WHERE g = 1;
+--disable_query_log
+eval SELECT COUNT(*) AS missing FROM ($sel) q LEFT JOIN m ON m.g = q.g AND m.n = q.n AND m.s <=> q.s WHERE m.g IS NULL;
+--enable_query_log
+
+DROP MATERIALIZED VIEW m;
+DROP TABLE t, u;

@@ -1,0 +1,39 @@
+#
+# REFRESH MATERIALIZED VIEW of an aggregate WARP view of WARP tables
+# locks the base tables only while it makes a snapshot of them: writers
+# are not blocked while the view is filled, and the view has the rows
+# of the snapshot.
+#
+SET SESSION cte_max_recursion_depth = 10000000;
+CREATE TABLE t (id INT, g INT, k INT, x INT) ENGINE=WARP;
+CREATE TABLE u (k INT, y INT) ENGINE=WARP;
+INSERT INTO t WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000000)
+SELECT i, i MOD 200000, i MOD 1000, i MOD 97 FROM s;
+INSERT INTO u WITH RECURSIVE s(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM s WHERE i < 999)
+SELECT i, i MOD 13 FROM s;
+CREATE MATERIALIZED VIEW m ENGINE=WARP REFRESH MANUAL AS SELECT t.g, COUNT(*) AS n, SUM(t.x * u.y) AS s FROM t JOIN u ON u.k = t.k GROUP BY t.g;
+REFRESH MATERIALIZED VIEW m;
+# the REFRESH has locked the base tables (and made its snapshot)
+# a writer is not blocked while the view is filled
+SET SESSION lock_wait_timeout = 2;
+INSERT INTO t VALUES (9999999, 1, 1, 50);
+refresh_running
+1
+SET SESSION lock_wait_timeout = DEFAULT;
+# the view has the rows of the snapshot: not the row written after it
+missing
+0
+extra
+0
+SELECT n, s FROM m WHERE g = 1;
+n	s
+10	447
+# a REFRESH after the write has it
+REFRESH MATERIALIZED VIEW m;
+SELECT n, s FROM m WHERE g = 1;
+n	s
+11	497
+missing
+0
+DROP MATERIALIZED VIEW m;
+DROP TABLE t, u;

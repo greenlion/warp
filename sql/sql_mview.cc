@@ -182,6 +182,9 @@ struct Lock_request {
   internal statements commit and release the transactional locks of the
   session.
 */
+void add_once(std::vector<Lock_request> *requests, const char *db,
+              const char *name, enum_mdl_type type);
+
 class Mview_locks {
  public:
   explicit Mview_locks(THD *thd) : m_thd(thd) {}
@@ -218,6 +221,33 @@ class Mview_locks {
                                          m_thd->variables.lock_wait_timeout))
       return true;
     for (MDL_request *r : all) m_tickets.push_back(r->ticket);
+    return false;
+  }
+
+  /**
+    Let other sessions write the tables again: their shared read-only locks
+    become shared read locks, which only DDL statements wait for.  The
+    caller has made a snapshot of the tables.
+  */
+  bool allow_writers(const std::vector<Mview_table> &tables) {
+    std::vector<Lock_request> requests;
+    for (const Mview_table &mt : tables)
+      add_once(&requests, mt.db.c_str(), mt.table.c_str(), MDL_SHARED_READ);
+    if (lock(requests)) return true;
+    for (auto it = m_tickets.begin(); it != m_tickets.end();) {
+      const MDL_key *key = (*it)->get_key();
+      bool base = false;
+      if (key->mdl_namespace() == MDL_key::TABLE &&
+          (*it)->get_type() == MDL_SHARED_READ_ONLY)
+        for (const Mview_table &mt : tables)
+          if (mt.db == key->db_name() && mt.table == key->name()) base = true;
+      if (base) {
+        m_thd->mdl_context.release_lock(*it);
+        it = m_tickets.erase(it);
+      } else {
+        ++it;
+      }
+    }
     return false;
   }
 
@@ -2002,9 +2032,77 @@ bool populate_parallel(Internal_session *session, const Mview_def &def,
   caller commits or rolls back (WARP empties with TRUNCATE, which commits:
   it does not reclaim the space of deleted rows otherwise).
 */
+/**
+  Start the WARP transaction of the session with a REPEATABLE READ snapshot
+  of the WARP tables as they are now, which lasts until the transaction
+  commits (see warp_start_consistent_snapshot).  Only WARP's: the other
+  engines of the transaction (the data dictionary) are not affected.
+*/
+bool start_warp_snapshot(THD *thd) {
+  const LEX_CSTRING name = {STRING_WITH_LEN("WARP")};
+  plugin_ref plugin = ha_resolve_by_name_raw(thd, name);
+  if (plugin == nullptr) return true;
+  handlerton *hton = plugin_data<handlerton *>(plugin);
+  bool failed = true;
+  if (hton != nullptr && hton->start_consistent_snapshot != nullptr) {
+    const enum_tx_isolation isolation = thd->tx_isolation;
+    thd->tx_isolation = ISO_REPEATABLE_READ;
+    failed = hton->start_consistent_snapshot(hton, thd) != 0;
+    thd->tx_isolation = isolation;
+  }
+  plugin_unlock(thd, plugin);
+  if (failed && !thd->is_error())
+    my_error(ER_UNKNOWN_ERROR, MYF(0));
+  return failed;
+}
+
+/** All the base tables of the view are WARP tables. */
+bool all_base_tables_warp(THD *thd, const Mview_def &def, bool *all) {
+  *all = !def.tables.empty();
+  for (const Mview_table &mt : def.tables) {
+    const dd::Table *table = nullptr;
+    if (thd->dd_client()->acquire(mt.db.c_str(), mt.table.c_str(), &table))
+      return true;
+    if (table == nullptr || !is_warp(std::string(table->engine().c_str()))) {
+      *all = false;
+      return false;
+    }
+  }
+  return false;
+}
+
 bool populate(Internal_session *session, const Mview_def &def, bool empty,
-              Mview_locks *locks) {
+              Mview_locks *locks, bool snapshot = false) {
   const bool truncate = is_warp(def.engine);
+  if (snapshot) {
+    /*
+      An aggregate WARP view of WARP tables: the base tables are locked only
+      while the snapshot is made and the binary log position is noted.  The
+      rows of the view are those of the snapshot, exact as of that position;
+      the WARP_MVIEW daemon applies the changes after it.  The tables are
+      emptied first (TRUNCATE commits, it would end the snapshot).
+    */
+    const std::string table = qualified(def.db, def.name);
+    const std::string state = qualified(def.state_db, def.state_name);
+    if (!empty && (session->run("TRUNCATE TABLE " + table) ||
+                   session->run("TRUNCATE TABLE " + state)))
+      return true;
+    if (start_warp_snapshot(session->thd())) return true;
+    std::string file;
+    ulonglong position = 0;
+    if (mysql_bin_log.is_open()) {
+      Log_info log_info;
+      mysql_bin_log.get_current_log(&log_info);
+      file = log_info.log_file_name + dirname_length(log_info.log_file_name);
+      position = log_info.pos;
+    }
+    if (session->run("INSERT INTO " + state + " (binlog_file, binlog_pos) "
+                     "VALUES (" + string_literal(file) + ", " +
+                     std::to_string(position) + ")"))
+      return true;
+    if (locks->allow_writers(def.tables)) return true;
+    return session->run(insert_statement(def));
+  }
   if (!empty) {
     const std::string table = qualified(def.db, def.name);
     if (session->run(truncate ? "TRUNCATE TABLE " + table
@@ -2937,19 +3035,24 @@ bool Sql_cmd_refresh_mview::execute(THD *thd) {
     }
   }
 
-  /* The base tables do not change while the view is filled. */
+  /* The base tables do not change while the view is filled, or, for an
+     aggregate WARP view of WARP tables, while their snapshot is made. */
   {
     std::vector<Lock_request> requests;
     add_base_tables(def, &requests);
     if (locks.lock(requests)) return true;
   }
+  bool snapshot = false;
+  if (def.is_aggregate && is_warp(def.engine) && def.hidden_views.empty() &&
+      all_base_tables_warp(thd, def, &snapshot))
+    return true;
 
   def.epoch = next_epoch(def.epoch);
   def.unfilled = false;
   bool failed;
   {
     Internal_session session(thd);
-    failed = populate(&session, def, false, &locks);
+    failed = populate(&session, def, false, &locks, snapshot);
   }
   if (!failed) failed = store_definition(thd, def, user_columns);
   if (failed) {
