@@ -2,8 +2,8 @@
 
 ## WARP 2.0 beta 7 (2026-12-06)
 
-Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 22 commits on
-`trunk`, through `1e115a1e3dc`. Every change is also on the `9.7` branch.
+Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 30 commits on
+`trunk`, through `eac2b6c4555`. Every change is also on the `9.7` branch.
 
 ### Highlights
 
@@ -36,6 +36,13 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 22 commits on
 - **Concurrent UPDATE and DELETE of one row are safe**: a statement that
   waited for a row that another transaction changed is rolled back instead
   of writing a second version of the row.
+- **The WARP_MVIEW daemon keeps up with bulk loads, in bounded memory.** With
+  an aggregate view of the Q4.1 query of the Star Schema Benchmark, the load
+  of the fact table at scale factor 10 (60 million rows, 16 sessions,
+  16.5 s) is in the view 25.6 s after the load began instead of 73 s, and
+  the server needs at most 10 GB instead of 26 GB. The memory of the changed
+  rows that the daemon holds is limited by `warp_mview_batch_memory`
+  whatever the size of the load or of a transaction.
 
 ### Upgrade notes
 
@@ -76,6 +83,17 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 22 commits on
   Applications that relied on seeing them must use READ COMMITTED.
 - **`warp_lock_wait_timeout` is exact**: a timeout of two seconds expired
   after about 1.4 seconds before.
+- **The WARP_MVIEW daemon locks the base tables of aggregate views for a
+  large backlog without waiting for its allowance of lock time**
+  (`warp_mview_pin_duty_percent`): when the changed rows that it has read
+  need more than half of `warp_mview_batch_memory` (default 1 GB), it locks
+  them at once, only for as long as it takes to open its snapshot. Set
+  `warp_mview_batch_memory = 0` for the behaviour of beta 6 (no limit).
+- **The daemon uses more threads**: `warp_mview_decode_threads` (default 8)
+  decode the row events of a large transaction, and a large batch of an
+  aggregate view applied in a snapshot uses `warp_mview_apply_threads`
+  sessions (default 8), which hold a snapshot each while the batch is
+  applied.
 
 ### New features
 
@@ -219,6 +237,67 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 22 commits on
   snapshot in its transaction and starts again when the views changed.
   Otherwise it applied the changes to the contents from before the REFRESH.
 
+#### Large batches of the daemon
+
+Measured with the load of `lineorder` of the Star Schema Benchmark at scale
+factor 10 (60 million rows, 16 `LOAD DATA` sessions, 16.5 s) and a WARP
+aggregate view of query Q4.1 (a join of the fact table with four dimension
+tables): the time from the start of the load until the view has every row,
+and the most memory the server used. The view equals its query after every
+run; no view was refreshed completely.
+
+| Commit | View current after | Server memory |
+|---|---|---|
+| `b11a66f8979` | 73 s | |
+| `25baa208a03` | 60 s | |
+| `d02b11592e2` | 41 s | |
+| `f905ec128fc` | 29 s | 26 GB |
+| `c4e07f1a41b` | 27 s | 17 GB |
+| `7cf230235e6` | 33 s | 7 GB |
+| `eac2b6c4555` | 25.6 s | 10 GB |
+
+- **A large batch in a snapshot is applied by several sessions**
+  (`b11a66f8979`). The `warp_mview_apply_threads` sessions open their
+  snapshots with the one of the daemon, while the base tables are still
+  locked: they see the tables as the daemon does, and writers go on while
+  the sessions apply the batch. Before, a view applied in a snapshot was
+  applied by the daemon alone.
+- **The binary log is read faster** (`25baa208a03`): the rows of a batch are
+  added to it without moving the earlier ones again, and integers are
+  written as text without `snprintf`.
+- **The rows of a delta table are written through its handler**
+  (`d02b11592e2`) when all their values are integers or NULL, as the applier
+  of row events does, instead of with `INSERT` statements whose values were
+  parsed. A prepared statement was tried and was slower.
+- **The row events of a large transaction are decoded by several threads**
+  (`f905ec128fc`, `warp_mview_decode_threads`). The first events of a
+  transaction are decoded by the daemon; the rows of the transaction are
+  taken in the order of its events.
+- **A changed column takes 16 bytes instead of 40** (`c4e07f1a41b`): an
+  integer is kept as its value, a short literal in place, a longer one in
+  memory of its own.
+- **The memory of a batch is bounded** (`7cf230235e6`,
+  `warp_mview_batch_memory`). When the changed rows that the daemon has
+  read need more, it locks the base tables of the aggregate views, opens
+  their snapshot and reads on up to the position noted under the lock;
+  meanwhile the rows are written to the delta tables of the views and freed
+  ("staged"). The views are changed incrementally when everything is read,
+  never refreshed completely for this. Rows are staged only for tables whose
+  every followed view is an aggregate view of the snapshot changed by
+  deltas (tested with WARP views of WARP tables); the rows of an XA
+  transaction wait for its `XA COMMIT`.
+  A batch whose staged rows cannot be used as they are (an error, the
+  snapshot was given up, a transaction that ends with `ROLLBACK`) is read
+  again from the binary log without staging (`Warp_mview_stage_rereads`).
+- **Staging does not stop the reader** (`eac2b6c4555`): the rows of the
+  table that goes through the `warp_mview_apply_threads` sessions are loaded
+  into their delta tables by a thread of its own while the binary log is
+  read, and the change of the view is computed once, when everything is
+  read.
+- **Fix** (`f905ec128fc`): a copied row event whose column bitmaps were
+  cleared decoded empty rows without end, until the server ran out of
+  memory. A row image that does not advance is an error now.
+
 ### Bug fixes
 
 - **A write that waited for a row lock changed a row that another transaction
@@ -305,10 +384,15 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 22 commits on
   `warp.consistent_snapshot`, `warp.mview_sync_agg_concurrent_warp`,
   `warp.mview_sync_join_concurrent_warp`, `warp.mview_sync_stale_refresh_warp`
   and `warp.mview_refresh_snapshot_warp`.
+- `warp.mview_sync_parallel_snapshot_warp`: a large batch applied by several
+  sessions in the snapshot while a writer changes the dimension table.
+- `warp.mview_sync_batch_memory_warp`: staging with a limit of 1 MB, by the
+  daemon alone and by several sessions, many transactions and one large one,
+  updates and deletes, a batch that is read again, no limit.
 - `warp.mview_cte_shapes*` wait for the daemon at their end
   (`d6616096ade`): the daemon read the `DROP TABLE` of one test late and
   refreshed the same-named views of the next one.
-- The suites: 145 tests of WARP pass on `trunk` and `9.7`.
+- The suites: 147 tests of WARP pass on `trunk` and `9.7`.
 
 ### New variables and status counters
 
@@ -316,6 +400,10 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 22 commits on
 |---|---|---|
 | `warp_atomic_ddl` | variable, set at startup | ON |
 | `warp_ddl_pause` | variable, for tests | 0 |
+| `warp_mview_decode_threads` | variable | 8 |
+| `warp_mview_batch_memory` | variable, bytes | 1073741824 (1 GB) |
+| `Warp_mview_stages` | status counter | |
+| `Warp_mview_stage_rereads` | status counter | |
 
 ## WARP 2.0 beta 6 (2026-12-06)
 
