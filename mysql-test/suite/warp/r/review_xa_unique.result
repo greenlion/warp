@@ -1,0 +1,13 @@
+# restart
+id	v
+1	10
+5	50
+id	v
+1	10
+ERROR 23000: Duplicate entry '5' for key 't1.PRIMARY'
+id	v
+1	10
+5	50
+id	v
+1	10
+7	72

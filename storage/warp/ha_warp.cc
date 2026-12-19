@@ -5245,6 +5245,10 @@ bool ha_warp::build_unique_cache() {
   memcpy(scratch.data(), table->s->default_values, table->s->reclength);
   bool ok = true;
   std::string image;
+  /* the keys of the rows of recovered prepared transactions are locked
+     again for them (see warp_xa_restore_key_locks) */
+  const std::unordered_set<uint64_t> in_doubt = warp_xa_recovered_in_doubt();
+  std::vector<std::pair<uint64_t, uint64_t>> key_locks;
   try {
     warp_table_read_lock data_lock(share->data_dir_name);
     ibis::table *base = ibis::mensa::create(share->data_dir_name);
@@ -5268,6 +5272,9 @@ bool ha_warp::build_unique_cache() {
              unique_key_image(k, scratch.data(), &image)) {
             share->unique_caches[unique_key_columns(k)].sorted.push_back(
                 warp_unique_entry{image, r, t});
+            if(!in_doubt.empty() && in_doubt.count(t) != 0) {
+              key_locks.emplace_back(t, unique_key_lock(k, scratch.data()));
+            }
           }
         }
       }
@@ -5288,6 +5295,7 @@ bool ha_warp::build_unique_cache() {
   for(auto &cache : share->unique_caches) {
     std::sort(cache.second.sorted.begin(), cache.second.sorted.end());
   }
+  warp_xa_restore_key_locks(key_locks);
   share->unique_cache_built = true;
   return true;
 }
@@ -5334,6 +5342,15 @@ void ha_warp::remember_unique_keys(const uchar *record) {
    exists is the duplicate.
    --------------------------------------------------------------------- */
 int ha_warp::check_unique_keys(uchar *record) {
+  /* The cache is built before the keys are locked: building it locks the
+     keys of recovered prepared transactions again, which this insert must
+     wait for. */
+  {
+    std::lock_guard<std::mutex> build_guard(share->unique_mtx);
+    if(!share->unique_cache_built && !build_unique_cache()) {
+      return HA_ERR_INTERNAL_ERROR;
+    }
+  }
   int rc = lock_unique_keys(record);
   if(rc != 0) {
     return rc;

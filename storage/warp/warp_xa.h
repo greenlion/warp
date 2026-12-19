@@ -401,6 +401,39 @@ static std::string warp_xa_trx_log(uint64_t trx_id) {
    their history locks are removed if it is rolled back. */
 static std::map<uint64_t, std::vector<uint64_t>> warp_xa_recovered_deletes;
 
+/* The prepared transactions that were found when the server started and
+   are still in doubt. */
+static std::unordered_set<uint64_t> warp_xa_recovered_in_doubt() {
+  std::unordered_set<uint64_t> ids;
+  std::lock_guard<std::mutex> guard(warp_xa_mtx);
+  for(const warp_xa_record &rec : warp_xa_in_doubt) {
+    if(rec.trx == nullptr) ids.insert(rec.trx_id);
+  }
+  return ids;
+}
+
+/* The locks of the unique keys of the rows that a recovered prepared
+   transaction inserted (transaction id, lock id).  They are a hash of the
+   table and the key values, so they are made when the keys of the table are
+   first read (ha_warp::build_unique_cache), not when the server starts.  A
+   transaction that was resolved in the meantime gets none: its locks are
+   freed when it is resolved, under warp_xa_mtx, after it is taken off the
+   list. */
+static void warp_xa_restore_key_locks(const std::vector<std::pair<uint64_t, uint64_t>> &locks) {
+  if(locks.empty()) return;
+  std::lock_guard<std::mutex> guard(warp_xa_mtx);
+  for(const auto &lock : locks) {
+    bool in_doubt = false;
+    for(const warp_xa_record &rec : warp_xa_in_doubt) {
+      if(rec.trx == nullptr && rec.trx_id == lock.first) {
+        in_doubt = true;
+        break;
+      }
+    }
+    if(in_doubt) warp_state->restore_row_lock(lock.second, lock.first);
+  }
+}
+
 /* The locks of a prepared transaction live in memory and are gone after a
    restart.  The rows it deleted or updated are locked again, exclusively,
    and get their history locks back, before any session can write: until
