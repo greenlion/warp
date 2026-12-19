@@ -251,6 +251,71 @@ static void append_integer(std::string *out, T v) {
   out->append(buf, r.ptr);
 }
 
+/* An integer column (TINYINT .. BIGINT): its value */
+static bool field_integer(const Table_map_info &map, unsigned col,
+                          const uchar *ptr, uint32 size, longlong *value,
+                          bool *is_unsigned, std::string *why) {
+  if (map.is_unsigned[col] < 0) {
+    *why = "the signedness of the column is not in the table map";
+    return true;
+  }
+  *is_unsigned = map.is_unsigned[col] == 1;
+  if (*is_unsigned) {
+    ulonglong v = 0;
+    switch (size) {
+      case 1:
+        v = ptr[0];
+        break;
+      case 2:
+        v = uint2korr(ptr);
+        break;
+      case 3:
+        v = uint3korr(ptr);
+        break;
+      case 4:
+        v = uint4korr(ptr);
+        break;
+      case 8:
+        v = uint8korr(ptr);
+        break;
+      default:
+        *why = "unexpected integer size";
+        return true;
+    }
+    *value = static_cast<longlong>(v);
+  } else {
+    longlong v = 0;
+    switch (size) {
+      case 1:
+        v = static_cast<signed char>(ptr[0]);
+        break;
+      case 2:
+        v = sint2korr(ptr);
+        break;
+      case 3:
+        v = sint3korr(ptr);
+        break;
+      case 4:
+        v = sint4korr(ptr);
+        break;
+      case 8:
+        v = sint8korr(ptr);
+        break;
+      default:
+        *why = "unexpected integer size";
+        return true;
+    }
+    *value = v;
+  }
+  return false;
+}
+
+static bool is_integer_column_type(enum_field_types type) {
+  return type == MYSQL_TYPE_TINY || type == MYSQL_TYPE_SHORT ||
+         type == MYSQL_TYPE_INT24 || type == MYSQL_TYPE_LONG ||
+         type == MYSQL_TYPE_LONGLONG;
+}
+
 static bool field_literal(const Table_map_info &map, unsigned col,
                           const uchar *ptr, uint32 size, std::string *out,
                           bool *exact, std::string *why) {
@@ -265,58 +330,13 @@ static bool field_literal(const Table_map_info &map, unsigned col,
     case MYSQL_TYPE_INT24:
     case MYSQL_TYPE_LONG:
     case MYSQL_TYPE_LONGLONG: {
-      if (map.is_unsigned[col] < 0) {
-        *why = "the signedness of the column is not in the table map";
-        return true;
-      }
-      const bool uns = map.is_unsigned[col] == 1;
-      if (uns) {
-        ulonglong v = 0;
-        switch (size) {
-          case 1:
-            v = ptr[0];
-            break;
-          case 2:
-            v = uint2korr(ptr);
-            break;
-          case 3:
-            v = uint3korr(ptr);
-            break;
-          case 4:
-            v = uint4korr(ptr);
-            break;
-          case 8:
-            v = uint8korr(ptr);
-            break;
-          default:
-            *why = "unexpected integer size";
-            return true;
-        }
+      longlong v = 0;
+      bool uns = false;
+      if (field_integer(map, col, ptr, size, &v, &uns, why)) return true;
+      if (uns)
+        append_integer(out, static_cast<ulonglong>(v));
+      else
         append_integer(out, v);
-      } else {
-        longlong v = 0;
-        switch (size) {
-          case 1:
-            v = static_cast<signed char>(ptr[0]);
-            break;
-          case 2:
-            v = sint2korr(ptr);
-            break;
-          case 3:
-            v = sint3korr(ptr);
-            break;
-          case 4:
-            v = sint4korr(ptr);
-            break;
-          case 8:
-            v = sint8korr(ptr);
-            break;
-          default:
-            *why = "unexpected integer size";
-            return true;
-        }
-        append_integer(out, v);
-      }
       return false;
     }
 
@@ -634,21 +654,88 @@ static const uchar *walk_image(const Table_map_info &map, const uchar *ptr,
       Cell &cell = (*cells)[k];
       if (is_null) {
         cell.state = Cell_state::SQL_NULL;
-        cell.literal = "NULL";
-      } else {
-        std::string reason;
-        if (field_literal(map, static_cast<unsigned>(i), ptr, size,
-                          &cell.literal, &cell.exact, &reason)) {
+        cell.set_text("NULL", 4);
+        continue;
+      }
+      std::string reason;
+      if (is_integer_column_type(map.def->type(static_cast<uint>(i)))) {
+        /* the value itself, no text */
+        longlong value = 0;
+        bool is_unsigned = false;
+        if (field_integer(map, static_cast<unsigned>(i), ptr, size, &value,
+                          &is_unsigned, &reason)) {
           cell.state = Cell_state::UNSUPPORTED;
-          cell.literal = reason;
+          cell.set_text(reason);
         } else {
           cell.state = Cell_state::VALUE;
+          cell.set_integer(value, is_unsigned);
         }
+        continue;
+      }
+      std::string literal;
+      if (field_literal(map, static_cast<unsigned>(i), ptr, size, &literal,
+                        &cell.exact, &reason)) {
+        cell.state = Cell_state::UNSUPPORTED;
+        cell.set_text(reason);
+      } else {
+        cell.state = Cell_state::VALUE;
+        cell.set_text(literal);
       }
     }
     ptr += size;
   }
   return ptr;
+}
+
+void Cell::set_text(const char *text, size_t length) {
+  release();
+  m_length = static_cast<unsigned>(length);
+  if (length <= sizeof(m_value.text)) {
+    if (length > 0) memcpy(m_value.text, text, length);
+    m_form = SHORT_TEXT;
+  } else {
+    m_value.heap = new char[length];
+    memcpy(m_value.heap, text, length);
+    m_form = LONG_TEXT;
+  }
+}
+
+void Cell::copy_from(const Cell &other) {
+  state = other.state;
+  exact = other.exact;
+  if (other.m_form == LONG_TEXT) {
+    m_form = SIGNED_INTEGER;
+    set_text(other.m_value.heap, other.m_length);
+  } else {
+    m_value = other.m_value;
+    m_length = other.m_length;
+    m_form = other.m_form;
+  }
+}
+
+void Cell::append_literal(std::string *out) const {
+  switch (m_form) {
+    case SIGNED_INTEGER:
+      append_integer(out, m_value.integer);
+      break;
+    case UNSIGNED_INTEGER:
+      append_integer(out, static_cast<ulonglong>(m_value.integer));
+      break;
+    case SHORT_TEXT:
+    case LONG_TEXT:
+      out->append(text(), m_length);
+      break;
+  }
+}
+
+bool Cell::same_literal(const Cell &other) const {
+  if (is_integer() && other.is_integer())
+    return m_value.integer == other.m_value.integer &&
+           (m_value.integer >= 0 || m_form == other.m_form);
+  if (!is_integer() && !other.is_integer())
+    return m_length == other.m_length &&
+           memcmp(text(), other.text(), m_length) == 0;
+  return literal() == other.literal();
 }
 
 /* The rows of a row event: its type, column count, column bitmaps and the

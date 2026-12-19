@@ -3133,14 +3133,17 @@ void Daemon::make_key_sets(std::map<std::string, Key_sets> *keys,
             else if (cell->state == Cell_state::SQL_NULL)
               sets.why = "a primary key column is NULL";
             else if (cell->state == Cell_state::UNSUPPORTED)
-              sets.why = cell->literal;
+              sets.why = cell->literal();
             else
               sets.why = "a row key column has no exact literal (FLOAT)";
             break;
           }
           if (null_value) (image == 0 ? old_null : new_null) = true;
           if (k) key.push_back(',');
-          key.append(null_value ? std::string("NULL") : cell->literal);
+          if (null_value)
+            key.append("NULL");
+          else
+            cell->append_literal(&key);
         }
       }
       if (sets.bad) break;
@@ -4417,10 +4420,10 @@ bool Daemon::cascade_capture(size_t view, bool before, const std::string &alias,
     for (size_t k = 0; k < cells.size() && k < row.size(); k++) {
       if (row[k].first) {
         cells[k].state = Cell_state::SQL_NULL;
-        cells[k].literal = "NULL";
+        cells[k].set_text("NULL", 4);
       } else {
         cells[k].state = Cell_state::VALUE;
-        cells[k].literal = row[k].second;
+        cells[k].set_text(row[k].second);
         cells[k].exact = v.cascade_columns[k].exact;
       }
     }
@@ -4774,8 +4777,15 @@ bool Daemon::fill_delta(size_t view, size_t instance,
 /* A literal of the binary log that is an integer: its value */
 static bool integer_literal(const Cell &cell, longlong *value,
                             bool *is_unsigned) {
-  const char *begin = cell.literal.data();
-  const char *end = begin + cell.literal.size();
+  if (cell.is_integer()) {
+    *value = cell.integer();
+    *is_unsigned = cell.is_unsigned();
+    return true;
+  }
+  /* a literal of a BIT, ENUM or SET column is a number too */
+  const std::string literal = cell.literal();
+  const char *begin = literal.data();
+  const char *end = begin + literal.size();
   if (begin == end) return false;
   std::from_chars_result r = std::from_chars(begin, end, *value);
   if (r.ec == std::errc() && r.ptr == end) {
@@ -4845,7 +4855,7 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
       if (r > from) sql.push_back(',');
       sql.push_back('(');
       for (int slot : slots) {
-        sql += (*pending[r].cells)[static_cast<size_t>(slot)].literal;
+        (*pending[r].cells)[static_cast<size_t>(slot)].append_literal(&sql);
         sql.push_back(',');
       }
       sql += pending[r].sign < 0 ? "-1)" : "1)";
@@ -4945,7 +4955,7 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
         const size_t s = static_cast<size_t>(slot);
         if (s >= row.before.size() || s >= row.after.size() ||
             row.before[s].state != row.after[s].state ||
-            row.before[s].literal != row.after[s].literal) {
+            !row.before[s].same_literal(row.after[s])) {
           same = false;
           break;
         }
@@ -4967,7 +4977,7 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
         }
         if (cells[s].state == Cell_state::UNSUPPORTED) {
           *why_not = "column " + table.ref_columns[k] + " of " + table.table +
-                     ": " + cells[s].literal;
+                     ": " + cells[s].literal();
           return false;
         }
         if (all_integers && cells[s].state != Cell_state::SQL_NULL) {

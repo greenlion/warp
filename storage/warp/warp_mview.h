@@ -96,14 +96,100 @@ enum class Cell_state : unsigned char {
   UNSUPPORTED  ///< No literal for this type; literal says why.
 };
 
-/** One column of one row image. */
-struct Cell {
+/**
+  One column of one row image: its SQL literal.  A batch holds a cell for
+  every wanted column of every changed row, so a cell is small (16 bytes):
+  an integer is kept as its value, a literal of up to 8 bytes in the cell,
+  a longer one in memory of its own.
+*/
+class Cell {
+ private:
+  /* first: the 8 bytes, then the small members (16 bytes in all) */
+  enum Form : unsigned char {
+    SIGNED_INTEGER,
+    UNSIGNED_INTEGER,
+    SHORT_TEXT,  ///< in m_value.text
+    LONG_TEXT    ///< in m_value.heap
+  };
+  union {
+    long long integer;
+    char text[8];
+    char *heap;
+  } m_value;
+  unsigned m_length{0};
+
+ public:
   Cell_state state{Cell_state::ABSENT};
   /// False when the literal does not compare equal to the stored value
   /// (FLOAT), so it must not be used to find the row.
   bool exact{true};
-  std::string literal;
+
+  Cell() { m_value.integer = 0; }
+  ~Cell() { release(); }
+  Cell(const Cell &other) { copy_from(other); }
+  Cell(Cell &&other) noexcept { move_from(&other); }
+  Cell &operator=(const Cell &other) {
+    if (this != &other) {
+      release();
+      copy_from(other);
+    }
+    return *this;
+  }
+  Cell &operator=(Cell &&other) noexcept {
+    if (this != &other) {
+      release();
+      move_from(&other);
+    }
+    return *this;
+  }
+
+  /// The literal is this text (an SQL literal, "NULL", or why there is none)
+  void set_text(const char *text, size_t length);
+  void set_text(const std::string &text) { set_text(text.data(), text.size()); }
+  /// The literal is this integer
+  void set_integer(long long value, bool is_unsigned) {
+    release();
+    m_value.integer = value;
+    m_length = 0;
+    m_form = is_unsigned ? UNSIGNED_INTEGER : SIGNED_INTEGER;
+  }
+  bool is_integer() const {
+    return m_form == SIGNED_INTEGER || m_form == UNSIGNED_INTEGER;
+  }
+  bool is_unsigned() const { return m_form == UNSIGNED_INTEGER; }
+  long long integer() const { return m_value.integer; }
+  /// Append the literal to out
+  void append_literal(std::string *out) const;
+  /// The literal
+  std::string literal() const {
+    std::string out;
+    append_literal(&out);
+    return out;
+  }
+  /// The literals are the same
+  bool same_literal(const Cell &other) const;
+
+ private:
+  void release() {
+    if (m_form == LONG_TEXT) delete[] m_value.heap;
+    m_form = SIGNED_INTEGER;
+  }
+  void copy_from(const Cell &other);
+  void move_from(Cell *other) {
+    state = other->state;
+    exact = other->exact;
+    m_value = other->m_value;
+    m_length = other->m_length;
+    m_form = other->m_form;
+    other->m_form = SIGNED_INTEGER;
+  }
+  const char *text() const {
+    return m_form == LONG_TEXT ? m_value.heap : m_value.text;
+  }
+
+  Form m_form{SIGNED_INTEGER};
 };
+static_assert(sizeof(Cell) == 16, "a cell of a row image is 16 bytes");
 
 /**
   One changed row: the wanted columns of its before and after image.
