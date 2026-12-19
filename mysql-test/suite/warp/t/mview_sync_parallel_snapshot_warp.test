@@ -1,0 +1,86 @@
+--echo #
+--echo # WARP_MVIEW daemon: a large batch of one WARP table of an aggregate view
+--echo # that joins other WARP tables is applied in a consistent snapshot, by
+--echo # several sessions (warp_mview_apply_threads).  The sessions open their
+--echo # snapshots with the one of the daemon, while the base tables are
+--echo # locked: the rows that writers change while the batch is applied are
+--echo # not seen by them, and are applied with the next batch.
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--source include/not_valgrind.inc
+call mtr.add_suppression("WARP_MVIEW");
+call mtr.add_suppression("WARP LOCKWAIT");
+
+--let $wopt = ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+eval CREATE TABLE pd (id INT NOT NULL, region VARCHAR(10), PRIMARY KEY (id)) $wopt;
+eval CREATE TABLE pf (id INT NOT NULL, d_id INT, amount INT) $wopt;
+INSERT INTO pd VALUES (0, 'north'), (1, 'south'), (2, 'east'), (3, NULL), (4, 'west'), (5, 'north'), (6, 'south'), (7, 'east');
+
+--let $sel_join = SELECT d.region, COUNT(*) AS n, SUM(f.amount) AS s FROM pf f JOIN pd d ON f.d_id = d.id GROUP BY d.region
+eval CREATE MATERIALIZED VIEW p_join ENGINE=WARP AS $sel_join;
+--let $mview = p_join
+--let $mview_select = $sel_join
+--source suite/warp/include/mview_sync_check.inc
+
+delimiter |;
+# Waits until the daemon opened its snapshot (and released the lock of the
+# base tables), then moves the rows of the dimension table between the
+# groups of the view while the sessions apply the batch: in the snapshot
+# the rows of the batch are joined to the dimension table as it was.
+CREATE PROCEDURE writer(snapshots BIGINT, rounds INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE CONTINUE HANDLER FOR 1213, 1205 BEGIN END;
+  WHILE i < 30000 AND (SELECT VARIABLE_VALUE + 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_pin_snapshots') <= snapshots DO
+    DO SLEEP(0.001);
+    SET i = i + 1;
+  END WHILE;
+  SET i = 0;
+  WHILE i < rounds DO
+    UPDATE pd SET region = ELT(1 + (i MOD 4), 'north', 'south', 'east', 'west') WHERE id = i MOD 8;
+    INSERT INTO pf VALUES (1000000 + i, i MOD 8, i);
+    SET i = i + 1;
+  END WHILE;
+END|
+delimiter ;|
+
+--let $parallel_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Warp_mview_parallel_applies', Value, 1)
+--let $snapshots_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Warp_mview_pin_snapshots', Value, 1)
+--let $errors_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Warp_mview_apply_errors', Value, 1)
+--let $full_refreshes_before = query_get_value(SHOW GLOBAL STATUS LIKE 'Warp_mview_full_refreshes', Value, 1)
+SET SESSION cte_max_recursion_depth = 1000000;
+--connect (w1, localhost, root,,)
+--connection default
+
+--let $round = 3
+while ($round)
+{
+  --echo # 250000 rows are inserted by one statement, then the dimension
+  --echo # table changes while they are applied
+  --let $from = `SELECT $round * 1000000 + 1`
+  --let $snapshots = query_get_value(SHOW GLOBAL STATUS LIKE 'Warp_mview_pin_snapshots', Value, 1)
+  --connection w1
+  --disable_query_log
+  --send_eval CALL writer($snapshots, 200)
+  --enable_query_log
+  --connection default
+  eval INSERT INTO pf WITH RECURSIVE n(x) AS (SELECT $from UNION ALL SELECT x + 1 FROM n WHERE x < $from + 249999) SELECT x, x MOD 8, x MOD 1000 FROM n;
+  --connection w1
+  --reap
+  --connection default
+  --source suite/warp/include/mview_sync_check.inc
+  --dec $round
+}
+
+--disable_query_log
+eval SELECT VARIABLE_VALUE - $parallel_before > 0 AS applied_by_several_sessions FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_parallel_applies';
+eval SELECT VARIABLE_VALUE - $snapshots_before > 0 AS applied_in_a_snapshot FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_pin_snapshots';
+eval SELECT VARIABLE_VALUE - $errors_before AS apply_errors FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_apply_errors';
+eval SELECT VARIABLE_VALUE - $full_refreshes_before AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--enable_query_log
+
+--disconnect w1
+DROP PROCEDURE writer;
+DROP MATERIALIZED VIEW p_join;
+DROP TABLE pf, pd;

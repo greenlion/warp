@@ -76,6 +76,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -1031,6 +1032,11 @@ class Daemon {
   bool apply_delta_parallel(size_t view, size_t instance, int ordinal,
                             my_off_t pos, size_t *rows, std::string *why_not,
                             Sql_error *error);
+  bool start_helpers(size_t count, Sql_error *error);
+  void run_on_helpers(size_t count,
+                      const std::function<void(THD *, size_t)> &task);
+  void stop_helpers();
+  void helper_main(size_t me);
   std::string agg_term(size_t view, const std::string &from,
                        const std::string &weight, bool single) const;
   bool apply_delta(size_t view, const std::vector<size_t> &changed,
@@ -1109,6 +1115,25 @@ class Daemon {
      base tables of snapshot_views are read */
   bool snapshot_open{false};
   std::vector<size_t> snapshot_views;
+  /* Sessions of threads of their own that opened a snapshot while the base
+     tables were locked, as the working session did: they see what it sees,
+     and apply the changed rows of a large batch of a view of the snapshot
+     (apply_delta_parallel).  Started by begin_snapshot(), ended with the
+     snapshot (stop_helpers()). */
+  struct Helpers {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<std::thread> threads;
+    size_t started{0};  ///< threads that opened their snapshot or failed
+    bool failed{false};
+    Sql_error error;
+    bool quit{false};
+    /* the task: run by the sessions 0 .. task_count - 1 */
+    unsigned long long generation{0};
+    size_t task_count{0};
+    size_t done{0};
+    const std::function<void(THD *, size_t)> *task{nullptr};
+  } helpers;
   std::chrono::steady_clock::time_point pin_requested{};
   std::chrono::steady_clock::time_point pin_granted{};
   /* allowance of lock time (see warp_mview_pin_duty_percent) */
@@ -3753,6 +3778,7 @@ void Daemon::release_pin() {
     exec("ROLLBACK");
     snapshot_open = false;
   }
+  stop_helpers();
   snapshot_views.clear();
   unlock_base_tables();
   pinned_tables.clear();
@@ -3765,6 +3791,12 @@ void Daemon::release_pin() {
   the tables as of the position that was noted, so the lock is not needed
   any more for these views; it is released at once when no other view
   needs it.
+
+  When the batch read so far has the changed rows of a view of the
+  snapshot that are applied by several sessions (parallel_instance()), the
+  sessions open their snapshots too before the lock is released
+  (start_helpers()).  Rows read after the lock do not make a batch one for
+  several sessions: it is applied by the working session alone.
 */
 void Daemon::begin_snapshot() {
   snapshot_views.clear();
@@ -3823,6 +3855,18 @@ void Daemon::begin_snapshot() {
                 "cannot open a consistent snapshot: " +
                     std::to_string(error.code) + " " + error.message);
     return;
+  }
+  /* parallel_instance() before snapshot_open: the sessions are needed */
+  for (size_t view : snapshot_views) {
+    if (!views[view].is_aggregate || parallel_instance(view) < 0) continue;
+    Sql_error helper_error;
+    if (start_helpers(sv_apply_threads, &helper_error))
+      log_limited(WARNING_LEVEL, "helpers" + std::to_string(helper_error.code),
+                  "cannot open the snapshots of the sessions that apply a "
+                  "large batch, one session applies it: " +
+                      std::to_string(helper_error.code) + " " +
+                      helper_error.message);
+    break;
   }
   snapshot_open = true;
   st_snapshots.fetch_add(1);
@@ -3888,6 +3932,7 @@ Apply_result Daemon::apply_snapshot_group() {
   }
   if (!failed && exec("COMMIT", &error)) failed = true;
   snapshot_open = false;
+  stop_helpers();
   if (failed) {
     rollback();
     for (size_t view : snapshot_views) {
@@ -4660,7 +4705,8 @@ size_t Daemon::agg_term_columns(const Mview_def &def) const {
    delta tables are WARP tables, the changes of the view are sums of the
    changes of parts of the rows, one table instance has changes (the terms
    of two changed instances join the changed rows of the one to those of
-   the other) and they are many. */
+   the other) and they are many.  In a snapshot only when the sessions
+   opened theirs with it (see begin_snapshot()). */
 static const size_t PARALLEL_BATCH_ROWS = 100000;
 /* the rows of a partition of the delta table of a session that applies a
    part of a batch, see apply_delta_parallel */
@@ -4668,9 +4714,9 @@ static const long long DELTA_PARTITION_ROWS = 65000;
 
 int Daemon::parallel_instance(size_t view) const {
   const Mview_def &def = views[view];
-  if (sv_apply_threads <= 1 || !rt[view].warp_delta || !def.delta_capable ||
-      snapshot_open)
+  if (snapshot_open ? helpers.threads.empty() : sv_apply_threads <= 1)
     return -1;
+  if (!rt[view].warp_delta || !def.delta_capable) return -1;
   int found = -1;
   for (size_t t = 0; t < def.tables.size(); t++) {
     auto changes = batch.changes.tables.find(
@@ -4693,8 +4739,10 @@ int Daemon::parallel_instance(size_t view) const {
   of the change of the groups from it, as apply_delta() does from the
   delta table of the daemon, and gives the rows back: the change of a group
   is the sum of its terms, they are inserted into gd by the daemon.  The
-  sessions read the base tables while the daemon has them locked (or the
-  view reads none), so they see what the daemon sees.
+  sessions see what the daemon sees: with the base tables locked by the
+  daemon (or a view that reads none) they are sessions made for the batch,
+  in a snapshot they are the sessions that opened theirs with it
+  (start_helpers()).
 
   @param[out] rows     images loaded
   @param[out] why_not  set when the images cannot be used (see fill_delta)
@@ -4711,7 +4759,9 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
   if (changes == batch.changes.tables.end()) return false;
   const size_t total = changes->second.rows.size();
   const size_t batches = (total + PARALLEL_BATCH_ROWS - 1) / PARALLEL_BATCH_ROWS;
-  const size_t sessions = std::min<size_t>(sv_apply_threads, batches);
+  const bool in_snapshot = snapshot_open;
+  const size_t sessions = std::min<size_t>(
+      in_snapshot ? helpers.threads.size() : sv_apply_threads, batches);
 
   /* the statements of every session */
   const std::string &delta = v.tmp_tables[instance];
@@ -4722,25 +4772,35 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
       hex_select(agg_term(view, substitute(def, sources), weight, true),
                  agg_term_columns(def));
   const std::string timeout = std::to_string(sv_lock_wait_timeout);
-  const std::vector<std::string> setup = {
-      "SET NAMES utf8mb4",
-      "SET SESSION sql_log_bin = 0",
-      "SET SESSION sql_mode = ''",
-      "SET SESSION time_zone = '+00:00'",
-      "SET SESSION transaction_isolation = 'READ-COMMITTED'",
-      "SET SESSION autocommit = 0",
-      "SET SESSION lock_wait_timeout = " + timeout,
-      "SET SESSION warp_lock_wait_timeout = " + timeout,
-      /* The delta table of the session is written with small partitions:
-         the engine reads the partitions of a table with a thread each, so
-         the statement that joins the delta table with the other tables runs
-         on more threads.  The variable is of the session, which ends when
-         its part of the batch is applied. */
-      "SET SESSION warp_partition_max_rows = " +
-          std::to_string(DELTA_PARTITION_ROWS),
-      "USE " + qi(def.db),
-      delta_table_sql(table, delta, true),
-  };
+  /* A session in the snapshot has the settings of start_helpers() and may
+     have the delta table of another view of the snapshot. */
+  const std::vector<std::string> setup =
+      in_snapshot
+          ? std::vector<std::string>{
+                "USE " + qi(def.db),
+                "DROP TEMPORARY TABLE IF EXISTS " + delta,
+                delta_table_sql(table, delta, true),
+            }
+          : std::vector<std::string>{
+                "SET NAMES utf8mb4",
+                "SET SESSION sql_log_bin = 0",
+                "SET SESSION sql_mode = ''",
+                "SET SESSION time_zone = '+00:00'",
+                "SET SESSION transaction_isolation = 'READ-COMMITTED'",
+                "SET SESSION autocommit = 0",
+                "SET SESSION lock_wait_timeout = " + timeout,
+                "SET SESSION warp_lock_wait_timeout = " + timeout,
+                /* The delta table of the session is written with small
+                   partitions: the engine reads the partitions of a table
+                   with a thread each, so the statement that joins the delta
+                   table with the other tables runs on more threads.  The
+                   variable is of the session, which ends when its part of
+                   the batch is applied. */
+                "SET SESSION warp_partition_max_rows = " +
+                    std::to_string(DELTA_PARTITION_ROWS),
+                "USE " + qi(def.db),
+                delta_table_sql(table, delta, true),
+            };
 
   struct Shared {
     std::atomic<size_t> next{0};
@@ -4753,10 +4813,8 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
   } shared;
   shared.results.resize(sessions);
 
-  auto work = [&](size_t me) {
-    my_thread_init();
-    int stack_base;
-    THD *session = make_session(&stack_base);
+  /* the part of session me; session is nullptr when it was not made */
+  auto apply_part = [&](THD *session, size_t me) {
     Sql_error mine;
     std::string why;
     bool bad = session == nullptr;
@@ -4764,7 +4822,6 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
       mine.code = ER_OUT_OF_RESOURCES;
       mine.message = "no session for the changed rows of a materialized view";
     } else {
-      mview_set_maintenance_mode(session, true);
       for (const std::string &sql : setup) {
         if (exec_on(session, sql, &mine, nullptr, nullptr)) {
           bad = true;
@@ -4792,20 +4849,35 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
       if (!why.empty() && shared.why.empty()) shared.why = why;
       if (bad) shared.failed.store(true);
     }
-    if (session != nullptr) {
-      exec_on(session, "ROLLBACK", nullptr, nullptr, nullptr);
-      session->store_globals();
-      session->get_protocol_classic()->end_net();
-      session->release_resources();
-      Global_THD_manager::get_instance()->remove_thd(session);
-      delete session;
-    }
-    my_thread_end();
   };
 
-  std::vector<std::thread> threads;
-  for (size_t i = 0; i < sessions; i++) threads.emplace_back(work, i);
-  for (std::thread &thread : threads) thread.join();
+  if (in_snapshot) {
+    run_on_helpers(sessions, [&](THD *session, size_t me) {
+      apply_part(session, me);
+      exec_on(session, "DROP TEMPORARY TABLE IF EXISTS " + delta, nullptr,
+              nullptr, nullptr);
+    });
+  } else {
+    auto work = [&](size_t me) {
+      my_thread_init();
+      int stack_base;
+      THD *session = make_session(&stack_base);
+      if (session != nullptr) mview_set_maintenance_mode(session, true);
+      apply_part(session, me);
+      if (session != nullptr) {
+        exec_on(session, "ROLLBACK", nullptr, nullptr, nullptr);
+        session->store_globals();
+        session->get_protocol_classic()->end_net();
+        session->release_resources();
+        Global_THD_manager::get_instance()->remove_thd(session);
+        delete session;
+      }
+      my_thread_end();
+    };
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < sessions; i++) threads.emplace_back(work, i);
+    for (std::thread &thread : threads) thread.join();
+  }
   thd->store_globals();
 
   *rows = shared.images.load();
@@ -4829,6 +4901,132 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
     if (insert_rows(result, head, error)) return true;
   st_parallel_applies.fetch_add(1);
   return false;
+}
+
+/**
+  Start count sessions, each in a thread of its own, that open a
+  transaction with a consistent snapshot.  Called by the working session
+  with the base tables locked, after it opened its own: the snapshots are
+  the same.  Returns when every session has its snapshot; on an error none
+  is left.
+*/
+bool Daemon::start_helpers(size_t count, Sql_error *error) {
+  stop_helpers();
+  {
+    std::lock_guard<std::mutex> guard(helpers.mutex);
+    helpers.started = 0;
+    helpers.failed = false;
+    helpers.error = Sql_error();
+    helpers.quit = false;
+    helpers.task_count = helpers.done = 0;
+    helpers.task = nullptr;
+  }
+  for (size_t i = 0; i < count; i++)
+    helpers.threads.emplace_back(&Daemon::helper_main, this, i);
+  bool failed;
+  {
+    std::unique_lock<std::mutex> lock(helpers.mutex);
+    helpers.cv.wait(lock, [&] { return helpers.started == count; });
+    failed = helpers.failed;
+    if (failed && error != nullptr) *error = helpers.error;
+  }
+  thd->store_globals();
+  if (failed) stop_helpers();
+  return failed;
+}
+
+/* Run task on the sessions 0 .. count - 1 and wait for them. */
+void Daemon::run_on_helpers(size_t count,
+                            const std::function<void(THD *, size_t)> &task) {
+  std::unique_lock<std::mutex> lock(helpers.mutex);
+  helpers.task = &task;
+  helpers.task_count = count;
+  helpers.done = 0;
+  helpers.generation++;
+  helpers.cv.notify_all();
+  helpers.cv.wait(lock, [&] { return helpers.done == count; });
+  helpers.task = nullptr;
+}
+
+/* The sessions roll back and end. */
+void Daemon::stop_helpers() {
+  if (helpers.threads.empty()) return;
+  {
+    std::lock_guard<std::mutex> guard(helpers.mutex);
+    helpers.quit = true;
+  }
+  helpers.cv.notify_all();
+  for (std::thread &thread : helpers.threads) thread.join();
+  helpers.threads.clear();
+  thd->store_globals();
+}
+
+void Daemon::helper_main(size_t me) {
+  my_thread_init();
+  int stack_base;
+  THD *session = make_session(&stack_base);
+  Sql_error error;
+  bool bad = session == nullptr;
+  if (bad) {
+    error.code = ER_OUT_OF_RESOURCES;
+    error.message = "no session for a snapshot of a materialized view";
+  } else {
+    mview_set_maintenance_mode(session, true);
+    const std::string timeout = std::to_string(sv_lock_wait_timeout);
+    for (const std::string &sql : {
+             std::string("SET NAMES utf8mb4"),
+             std::string("SET SESSION sql_log_bin = 0"),
+             std::string("SET SESSION sql_mode = ''"),
+             std::string("SET SESSION time_zone = '+00:00'"),
+             std::string("SET SESSION transaction_isolation = "
+                         "'REPEATABLE-READ'"),
+             std::string("SET SESSION autocommit = 0"),
+             "SET SESSION lock_wait_timeout = " + timeout,
+             "SET SESSION warp_lock_wait_timeout = " + timeout,
+             /* see apply_delta_parallel */
+             "SET SESSION warp_partition_max_rows = " +
+                 std::to_string(DELTA_PARTITION_ROWS),
+             std::string("START TRANSACTION WITH CONSISTENT SNAPSHOT"),
+         }) {
+      if (exec_on(session, sql, &error, nullptr, nullptr)) {
+        bad = true;
+        break;
+      }
+    }
+  }
+  {
+    std::unique_lock<std::mutex> lock(helpers.mutex);
+    if (bad && !helpers.failed) {
+      helpers.failed = true;
+      helpers.error = error;
+    }
+    helpers.started++;
+    helpers.cv.notify_all();
+    unsigned long long seen = helpers.generation;
+    while (!bad) {
+      helpers.cv.wait(lock, [&] {
+        return helpers.quit || helpers.generation != seen;
+      });
+      if (helpers.quit) break;
+      seen = helpers.generation;
+      if (me >= helpers.task_count) continue;
+      const std::function<void(THD *, size_t)> *task = helpers.task;
+      lock.unlock();
+      (*task)(session, me);
+      lock.lock();
+      helpers.done++;
+      helpers.cv.notify_all();
+    }
+  }
+  if (session != nullptr) {
+    exec_on(session, "ROLLBACK", nullptr, nullptr, nullptr);
+    session->store_globals();
+    session->get_protocol_classic()->end_net();
+    session->release_resources();
+    Global_THD_manager::get_instance()->remove_thd(session);
+    delete session;
+  }
+  my_thread_end();
 }
 
 bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
