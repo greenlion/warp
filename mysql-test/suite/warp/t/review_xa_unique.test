@@ -1,0 +1,45 @@
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+--source include/have_log_bin.inc
+call mtr.add_suppression("WARP LOCKWAIT");
+call mtr.add_suppression("lock wait timeout");
+call mtr.add_suppression("Found [0-9]+ prepared XA transactions");
+# The key of a row that a prepared transaction inserted stays locked after
+# a restart: no other transaction may insert the same key before the
+# prepared transaction is resolved.
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=WARP;
+CREATE TABLE t2 (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1,10);
+INSERT INTO t2 VALUES (1,10);
+XA START 'commit_me';
+INSERT INTO t1 VALUES (5,50);
+XA END 'commit_me';
+XA PREPARE 'commit_me';
+connect (other, localhost, root,,);
+XA START 'roll_me_back';
+INSERT INTO t2 VALUES (7,70);
+XA END 'roll_me_back';
+XA PREPARE 'roll_me_back';
+disconnect other;
+connection default;
+--source include/restart_mysqld.inc
+--disable_query_log
+SET SESSION warp_lock_wait_timeout=1;
+--disable_result_log
+--error 0,ER_GET_ERRNO,ER_LOCK_WAIT_TIMEOUT,ER_DUP_ENTRY
+INSERT INTO t1 VALUES (5,51);
+--error 0,ER_GET_ERRNO,ER_LOCK_WAIT_TIMEOUT,ER_DUP_ENTRY
+INSERT INTO t2 VALUES (7,71);
+--enable_result_log
+XA COMMIT 'commit_me';
+XA ROLLBACK 'roll_me_back';
+SELECT id,v FROM t1 ORDER BY id,v;
+SELECT id,v FROM t2 ORDER BY id,v;
+# after the resolution: a duplicate of the committed key, and the key of the
+# rolled back insert is free
+--error ER_DUP_ENTRY
+INSERT INTO t1 VALUES (5,52);
+INSERT INTO t2 VALUES (7,72);
+SELECT id,v FROM t1 ORDER BY id,v;
+SELECT id,v FROM t2 ORDER BY id,v;
+DROP TABLE t1, t2;
