@@ -639,7 +639,11 @@ struct Changes {
       if (to.rows.empty()) {
         to = std::move(entry.second);
       } else {
-        to.rows.reserve(to.rows.size() + entry.second.rows.size());
+        /* at least doubled: a batch of many large transactions is not
+           moved again for every one of them */
+        const size_t need = to.rows.size() + entry.second.rows.size();
+        if (need > to.rows.capacity())
+          to.rows.reserve(std::max(need, 2 * to.rows.capacity()));
         for (Row_change &row : entry.second.rows)
           to.rows.push_back(std::move(row));
       }
