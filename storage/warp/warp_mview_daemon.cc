@@ -652,6 +652,20 @@ static std::string trimmed(const char *text, size_t length) {
 /* The changes read from the binary log                                */
 /* ------------------------------------------------------------------ */
 
+/* Where the transactions of a batch end, as the reader knew it when rows
+   were handed to a thread of their own (see Daemon::Stage_job) */
+struct Trx_ends {
+  std::vector<int> ordinals;   ///< file_ordinal() of the file
+  std::vector<my_off_t> ends;  ///< position in the file
+  /* as Daemon::row_is_after() */
+  bool row_is_after(unsigned trx, int ordinal, my_off_t pos) const {
+    if (trx >= ordinals.size()) return true;
+    if (ordinals[trx] != ordinal)
+      return ordinals[trx] > ordinal || ordinals[trx] < 0;
+    return ends[trx] > pos;
+  }
+};
+
 /* The memory of a changed row, about: the row, its cells and the literals
    that are not in their cells (see warp_mview_batch_memory) */
 static size_t row_bytes(const Row_change &row) {
@@ -799,6 +813,9 @@ struct Batch {
     /// the instances with rows in their delta tables
     std::set<size_t> instances;
     size_t images{0};
+    /// the helper sessions have their delta tables of parallel (staged
+    /// rows are in them; the terms are computed at the end)
+    bool helper_tables{false};
   };
   std::map<size_t, Staged_view> staged_views;
   /// Rows of the batch were freed: when it is not applied as it was read
@@ -1133,6 +1150,35 @@ class Daemon {
                        std::vector<size_t> *consumers) const;
   bool view_stages_rows(size_t view) const;
   void read_batch_again();
+  /*
+    Rows that go through the helper sessions while the reader goes on (see
+    "Staging"): moved out of the batch, staged by a thread of their own,
+    whose terms the daemon inserts into gd when the job is finished.  One
+    job at a time.
+  */
+  struct Stage_job {
+    struct Part {
+      size_t view;
+      size_t instance;
+      int ordinal;
+      my_off_t pos;
+      size_t source;  ///< in sources
+      bool create{false};  ///< the delta tables of the sessions are made
+      size_t images{0};
+      std::vector<std::vector<Result_row>> terms;
+    };
+    std::vector<Part> parts;
+    std::vector<std::unique_ptr<Table_changes>> sources;
+    Trx_ends ends;
+    std::thread thread;
+    bool running{false};
+    bool failed{false};
+    std::string why;
+    Sql_error error;
+  } stage_job;
+  void run_stage_job();
+  void wait_stage_job();
+  bool finish_stage_job();
   /* staging is off up to here: the batch is read again after it failed */
   bool no_stage{false};
   std::string no_stage_file;
@@ -1161,15 +1207,28 @@ class Daemon {
                         my_off_t pos, unsigned from_trx, size_t begin,
                         size_t end, size_t *rows, std::string *why_not,
                         Sql_error *error,
-                        const Table_changes *source = nullptr);
+                        const Table_changes *source = nullptr,
+                        const Trx_ends *ends = nullptr);
   static std::string delta_table_sql(const Mview_table &table,
                                      const std::string &name, bool warp);
   int parallel_instance(size_t view, bool with_trx = false) const;
   size_t agg_term_columns(const Mview_def &def) const;
+  /* What the sessions of parallel_terms() do with their delta tables */
+  enum class Parallel_mode {
+    WHOLE,  ///< made, filled, the terms computed, dropped
+    STAGE,  ///< made the first time (create), filled, kept (no terms)
+    FINAL   ///< made the first time (create), filled, terms, dropped
+  };
   bool apply_delta_parallel(size_t view, size_t instance, int ordinal,
                             my_off_t pos, size_t *rows, std::string *why_not,
                             Sql_error *error,
-                            const Table_changes *source = nullptr);
+                            Parallel_mode mode = Parallel_mode::WHOLE,
+                            bool create = true);
+  bool parallel_terms(size_t view, size_t instance, int ordinal, my_off_t pos,
+                      const Table_changes *source, const Trx_ends *ends,
+                      Parallel_mode mode, bool create, size_t *rows,
+                      std::string *why_not, Sql_error *error,
+                      std::vector<std::vector<Result_row>> *terms);
   bool start_helpers(size_t count, Sql_error *error);
   void run_on_helpers(size_t count,
                       const std::function<void(THD *, size_t)> &task);
@@ -4131,6 +4190,13 @@ void Daemon::unlock_base_tables() {
 }
 
 void Daemon::release_pin() {
+  if (stage_job.running) {
+    /* its rows are not used: the batch is read again */
+    wait_stage_job();
+    stage_job.parts.clear();
+    stage_job.sources.clear();
+    batch.stage_failed = true;
+  }
   target_set = false;
   limit_set = false;
   if (snapshot_open) {
@@ -4185,8 +4251,9 @@ bool Daemon::over_memory() {
   if (sv_batch_memory == 0) return false;
   const size_t bytes = batch.changes.bytes + trx.bytes;
   if (bytes < memory_floor) memory_floor = bytes;
-  return bytes > sv_batch_memory &&
-         bytes >= memory_floor + sv_batch_memory / 2;
+  /* half of it: the rows of the stage job are in memory too */
+  return bytes > sv_batch_memory / 2 &&
+         bytes >= memory_floor + sv_batch_memory / 4;
 }
 
 /* Rows in memory could be staged with the tables locked: the reader stops
@@ -4324,6 +4391,8 @@ bool Daemon::stage_table(const std::string &key,
     batch.staged = true;
   }
 
+  /* the parts of the stage job: source 0 the batch, 1 the transaction */
+  std::vector<Stage_job::Part> async;
   for (size_t view : consumers) {
     const Mview_def &def = views[view];
     View_rt &v = rt[view];
@@ -4350,16 +4419,25 @@ bool Daemon::stage_table(const std::string &key,
            position of the view (row_is_after()) */
         if (changes == &trx)
           for (Row_change &row : entry->second.rows) row.trx = ~0U;
+        if (static_cast<int>(t) == staged_view.parallel) {
+          /* by the stage job, while the reader goes on */
+          Stage_job::Part part;
+          part.view = view;
+          part.instance = t;
+          part.ordinal = ordinal;
+          part.pos = v.pos;
+          part.source = changes == &trx ? 1 : 0;
+          part.create = !staged_view.helper_tables;
+          staged_view.helper_tables = true;
+          async.push_back(std::move(part));
+          staged_view.instances.insert(t);
+          continue;
+        }
         size_t rows = 0;
         std::string why;
-        const bool failed =
-            static_cast<int>(t) == staged_view.parallel
-                ? apply_delta_parallel(view, t, ordinal, v.pos, &rows, &why,
-                                       &error, &entry->second)
-                : fill_delta_range(thd, view, t, v.tmp_tables[t], false,
-                                   ordinal, v.pos, 0, 0,
-                                   ~static_cast<size_t>(0), &rows, &why,
-                                   &error, &entry->second);
+        const bool failed = fill_delta_range(
+            thd, view, t, v.tmp_tables[t], false, ordinal, v.pos, 0, 0,
+            ~static_cast<size_t>(0), &rows, &why, &error, &entry->second);
         if (failed || !why.empty()) {
           if (failed)
             log_limited(WARNING_LEVEL, "stage " + v.name,
@@ -4375,8 +4453,10 @@ bool Daemon::stage_table(const std::string &key,
     }
   }
 
-  /* freed */
-  for (Changes *changes : {&batch.changes, trx_source}) {
+  /* freed, or moved to the stage job */
+  size_t moved_to[2] = {~size_t{0}, ~size_t{0}};
+  for (size_t kind = 0; kind < 2; kind++) {
+    Changes *changes = kind == 0 ? &batch.changes : trx_source;
     if (changes == nullptr) continue;
     auto entry = changes->tables.find(key);
     if (entry == changes->tables.end()) continue;
@@ -4385,7 +4465,22 @@ bool Daemon::stage_table(const std::string &key,
     table.staged += table.rows.size();
     changes->bytes -= table.bytes;
     table.bytes = 0;
+    bool needed = false;
+    for (const Stage_job::Part &part : async)
+      needed = needed || part.source == kind;
+    if (needed && !table.rows.empty()) {
+      std::unique_ptr<Table_changes> moved(new Table_changes);
+      moved->columns = table.columns;
+      moved->rows.swap(table.rows);
+      moved_to[kind] = stage_job.sources.size();
+      stage_job.sources.push_back(std::move(moved));
+    }
     std::vector<Row_change>().swap(table.rows);
+  }
+  for (Stage_job::Part &part : async) {
+    if (moved_to[part.source] == ~size_t{0}) continue;
+    part.source = moved_to[part.source];
+    stage_job.parts.push_back(std::move(part));
   }
   batch.staged = true;
   *staged = true;
@@ -4395,12 +4490,18 @@ bool Daemon::stage_table(const std::string &key,
 /* Stage what can be staged (see above).  Returns true when it failed: the
    batch must be read again. */
 bool Daemon::stage_rows() {
+  /* the one before first: one job at a time */
+  if (finish_stage_job()) return true;
   set_state("staging changed rows");
   if (in_trx) finish_jobs(0);
   load_index_files();
   trx_ordinals.clear();
   for (const auto &end : batch.trx_ends)
     trx_ordinals.push_back(file_ordinal(end.first));
+  stage_job.ends.ordinals = trx_ordinals;
+  stage_job.ends.ends.clear();
+  for (const auto &end : batch.trx_ends)
+    stage_job.ends.ends.push_back(end.second);
   std::set<std::string> keys;
   for (const Changes *changes : {&batch.changes, &trx}) {
     if (changes == &trx && !xa_xid.empty()) continue;
@@ -4414,14 +4515,98 @@ bool Daemon::stage_rows() {
     bool staged = false;
     if (stage_table(key, consumers, &staged)) {
       batch.stage_failed = true;
+      stage_job.parts.clear();
+      stage_job.sources.clear();
       return true;
     }
     if (staged) staged_tables++;
+  }
+  if (!stage_job.parts.empty()) {
+    stage_job.running = true;
+    stage_job.thread = std::thread(&Daemon::run_stage_job, this);
+  } else {
+    stage_job.sources.clear();
   }
   if (staged_tables > 0) st_stages.fetch_add(1);
   memory_floor = batch.changes.bytes + trx.bytes;
   set_state("reading the binary log");
   return false;
+}
+
+/* The thread of the stage job: the terms of every part, in order */
+void Daemon::run_stage_job() {
+  my_thread_init();
+  for (Stage_job::Part &part : stage_job.parts) {
+    if (stop_requested.load()) {
+      stage_job.failed = true;
+      stage_job.error.code = ER_QUERY_INTERRUPTED;
+      stage_job.error.message = "the materialized view daemon is stopping";
+      break;
+    }
+    std::string why;
+    if (parallel_terms(part.view, part.instance, part.ordinal, part.pos,
+                       stage_job.sources[part.source].get(), &stage_job.ends,
+                       Parallel_mode::STAGE, part.create, &part.images, &why,
+                       &stage_job.error, &part.terms)) {
+      stage_job.failed = true;
+      break;
+    }
+    if (!why.empty()) {
+      stage_job.why = why;
+      break;
+    }
+  }
+  my_thread_end();
+}
+
+/* The thread of the stage job has ended (its work is not used) */
+void Daemon::wait_stage_job() {
+  if (!stage_job.running) return;
+  stage_job.thread.join();
+  stage_job.running = false;
+  thd->store_globals();
+}
+
+/* Wait for the stage job and insert its terms into gd.  Returns true when
+   it failed: the batch must be read again. */
+bool Daemon::finish_stage_job() {
+  if (!stage_job.running) return false;
+  set_state("staging changed rows");
+  wait_stage_job();
+  bool failed = stage_job.failed || !stage_job.why.empty();
+  Sql_error error = stage_job.error;
+  if (!failed) {
+    for (Stage_job::Part &part : stage_job.parts) {
+      auto staged = batch.staged_views.find(part.view);
+      if (staged != batch.staged_views.end())
+        staged->second.images += part.images;
+      if (part.terms.empty()) continue;
+      const std::string head =
+          "INSERT INTO " + rt[part.view].tmp_tables[views[part.view].tables.size()] +
+          " VALUES ";
+      for (const std::vector<Result_row> &result : part.terms)
+        if (insert_rows(result, head, &error)) {
+          failed = true;
+          break;
+        }
+      if (failed) break;
+      st_parallel_applies.fetch_add(1);
+    }
+  }
+  if (failed) {
+    if (stage_job.failed || error.code != 0)
+      log_limited(WARNING_LEVEL, "stage job",
+                  "cannot stage the changed rows of a batch, it is read "
+                  "again: " +
+                      std::to_string(error.code) + " " + error.message);
+    batch.stage_failed = true;
+  }
+  stage_job.parts.clear();
+  stage_job.sources.clear();
+  stage_job.failed = false;
+  stage_job.why.clear();
+  stage_job.error = Sql_error();
+  return failed;
 }
 
 /* The batch cannot be applied as it was read, and rows of it were freed:
@@ -5242,7 +5427,8 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
                               int ordinal, my_off_t pos, unsigned from_trx,
                               size_t begin, size_t end, size_t *rows,
                               std::string *why_not, Sql_error *error,
-                              const Table_changes *source) {
+                              const Table_changes *source,
+                              const Trx_ends *ends) {
   const Mview_table &table = views[view].tables[instance];
   *rows = 0;
   if (source == nullptr) {
@@ -5384,7 +5570,8 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
   for (size_t at = begin; at < end; at++) {
     const Row_change &row = all[at];
     if ((row.trx < from_trx && !row.synthetic) ||
-        !row_is_after(row, ordinal, pos))
+        !(ends != nullptr ? ends->row_is_after(row.trx, ordinal, pos)
+                          : row_is_after(row, ordinal, pos)))
       continue;
     const bool has_old = row.kind != Row_change::INSERT;
     const bool has_new = row.kind != Row_change::DELETE && !old_only;
@@ -5544,10 +5731,35 @@ int Daemon::parallel_instance(size_t view, bool with_trx) const {
 bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
                                   my_off_t pos, size_t *rows,
                                   std::string *why_not, Sql_error *error,
-                                  const Table_changes *source) {
+                                  Parallel_mode mode, bool create) {
+  std::vector<std::vector<Result_row>> terms;
+  const bool failed =
+      parallel_terms(view, instance, ordinal, pos, nullptr, nullptr, mode,
+                     create, rows, why_not, error, &terms);
+  thd->store_globals();
+  if (failed || !why_not->empty() || terms.empty()) return failed;
+  const std::string head =
+      "INSERT INTO " + rt[view].tmp_tables[views[view].tables.size()] +
+      " VALUES ";
+  for (const std::vector<Result_row> &result : terms)
+    if (insert_rows(result, head, error)) return true;
+  st_parallel_applies.fetch_add(1);
+  return false;
+}
+
+/* The terms of apply_delta_parallel(), computed by the sessions.  Uses no
+   session of the daemon: the thread of a stage job calls it while the
+   daemon reads the binary log.  ends: the ends of the transactions of the
+   batch (nullptr: the reader's). */
+bool Daemon::parallel_terms(size_t view, size_t instance, int ordinal,
+                            my_off_t pos, const Table_changes *source,
+                            const Trx_ends *ends, Parallel_mode mode,
+                            bool create, size_t *rows, std::string *why_not,
+                            Sql_error *error,
+                            std::vector<std::vector<Result_row>> *terms) {
+  terms->clear();
   const Mview_def &def = views[view];
   const View_rt &v = rt[view];
-  const size_t n = def.tables.size();
   const Mview_table &table = def.tables[instance];
   *rows = 0;
   if (source == nullptr) {
@@ -5556,11 +5768,19 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
     source = &changes->second;
   }
   const size_t total = source->rows.size();
-  if (total == 0) return false;
+  /* staged: the delta tables of the sessions have rows already */
+  const bool staged = mode != Parallel_mode::WHOLE;
+  if (total == 0 && (!staged || (mode == Parallel_mode::STAGE && !create)))
+    return false;
+  const bool compute = mode != Parallel_mode::STAGE;
   const size_t batches = (total + PARALLEL_BATCH_ROWS - 1) / PARALLEL_BATCH_ROWS;
   const bool in_snapshot = snapshot_open;
-  const size_t sessions = std::min<size_t>(
-      in_snapshot ? helpers.threads.size() : sv_apply_threads, batches);
+  /* staged: every session has (or makes) a delta table, in the snapshot */
+  const size_t sessions =
+      staged ? helpers.threads.size()
+             : std::min<size_t>(
+                   in_snapshot ? helpers.threads.size() : sv_apply_threads,
+                   batches);
 
   /* the statements of every session */
   const std::string &delta = v.tmp_tables[instance];
@@ -5575,11 +5795,12 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
      have the delta table of another view of the snapshot. */
   const std::vector<std::string> setup =
       in_snapshot
-          ? std::vector<std::string>{
-                "USE " + qi(def.db),
-                "DROP TEMPORARY TABLE IF EXISTS " + delta,
-                delta_table_sql(table, delta, true),
-            }
+          ? (create ? std::vector<std::string>{
+                          "USE " + qi(def.db),
+                          "DROP TEMPORARY TABLE IF EXISTS " + delta,
+                          delta_table_sql(table, delta, true),
+                      }
+                    : std::vector<std::string>{"USE " + qi(def.db)})
           : std::vector<std::string>{
                 "SET NAMES utf8mb4",
                 "SET SESSION sql_log_bin = 0",
@@ -5635,11 +5856,11 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
       bad = fill_delta_range(session, view, instance, delta, false, ordinal,
                              pos, 0, at * PARALLEL_BATCH_ROWS,
                              std::min(total, (at + 1) * PARALLEL_BATCH_ROWS),
-                             &images, &why, &mine, source);
+                             &images, &why, &mine, source, ends);
       shared.images.fetch_add(images);
       if (!why.empty()) break;
     }
-    if (!bad && why.empty() && !shared.failed.load() &&
+    if (compute && !bad && why.empty() && !shared.failed.load() &&
         !stop_requested.load())
       bad = exec_rows_on(session, select, &mine, &shared.results[me]);
     if (bad || !why.empty()) {
@@ -5653,8 +5874,10 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
   if (in_snapshot) {
     run_on_helpers(sessions, [&](THD *session, size_t me) {
       apply_part(session, me);
-      exec_on(session, "DROP TEMPORARY TABLE IF EXISTS " + delta, nullptr,
-              nullptr, nullptr);
+      /* staged rows stay for the terms that are computed at the end */
+      if (compute)
+        exec_on(session, "DROP TEMPORARY TABLE IF EXISTS " + delta, nullptr,
+                nullptr, nullptr);
     });
   } else {
     auto work = [&](size_t me) {
@@ -5677,7 +5900,6 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
     for (size_t i = 0; i < sessions; i++) threads.emplace_back(work, i);
     for (std::thread &thread : threads) thread.join();
   }
-  thd->store_globals();
 
   *rows = shared.images.load();
   if (shared.failed.load()) {
@@ -5695,10 +5917,7 @@ bool Daemon::apply_delta_parallel(size_t view, size_t instance, int ordinal,
     }
     return true;
   }
-  const std::string head = "INSERT INTO " + v.tmp_tables[n] + " VALUES ";
-  for (const std::vector<Result_row> &result : shared.results)
-    if (insert_rows(result, head, error)) return true;
-  st_parallel_applies.fetch_add(1);
+  if (compute) *terms = std::move(shared.results);
   return false;
 }
 
@@ -6173,8 +6392,13 @@ bool Daemon::apply_agg_once(size_t view, Sql_error *error,
     }
     if (parallel >= 0) {
       size_t rows = 0;
-      if (apply_delta_parallel(view, static_cast<size_t>(parallel), ordinal,
-                               v.pos, &rows, why, error))
+      /* staged: the sessions have rows in their delta tables, the terms
+         of all of them are computed now */
+      if (apply_delta_parallel(
+              view, static_cast<size_t>(parallel), ordinal, v.pos, &rows, why,
+              error,
+              staged != nullptr ? Parallel_mode::FINAL : Parallel_mode::WHOLE,
+              staged == nullptr || !staged->helper_tables))
         return true;
       if (!why->empty()) {
         *outcome = Agg_outcome::NEED_REFRESH;
@@ -6254,6 +6478,9 @@ Apply_result Daemon::apply_agg_view(size_t view) {
   RESTART  apply the same batch again (the registry is loaded first)
 */
 Apply_result Daemon::apply_batch(bool allow_defer) {
+  /* the terms of the last stage job are in gd first */
+  if (finish_stage_job() || (batch.staged && batch.stage_failed))
+    return Apply_result::RESTART; /* read again */
   set_state("applying changes");
   st_caught_up.store(false);
 
@@ -6745,6 +6972,7 @@ void Daemon::run(const void *stack_base) {
   }
 
   set_state("stopping");
+  release_pin();
   stop_decoders();
   /* an open transaction is rolled back; the batch is read again */
   for (THD *session : {thd, lock_thd}) session->killed = THD::NOT_KILLED;
