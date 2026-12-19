@@ -2,8 +2,8 @@
 
 ## WARP 2.0 beta 7 (2026-12-06)
 
-Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 7 commits on
-`trunk`, through `2cf4877acdc`. Every change is also on the `9.7` branch.
+Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 22 commits on
+`trunk`, through `1e115a1e3dc`. Every change is also on the `9.7` branch.
 
 ### Highlights
 
@@ -22,6 +22,20 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 7 commits on
 - **Savepoints**: `SAVEPOINT` and `ROLLBACK TO SAVEPOINT` work in a
   transaction with tables of WARP.
 - **`CREATE TABLE ... SELECT` into a WARP table works with GTIDs.**
+- **REPEATABLE READ is a real snapshot**: the rows of a transaction that
+  commits after a REPEATABLE READ transaction began are not seen by it, and
+  `START TRANSACTION WITH CONSISTENT SNAPSHOT` takes a WARP snapshot.
+- **Writers are not blocked while a materialized view of WARP tables is
+  refreshed.** `REFRESH MATERIALIZED VIEW` of a WARP view of WARP tables, an
+  aggregate or a join view, locks the base tables only while it makes its
+  snapshot. The WARP_MVIEW daemon updates WARP aggregate views and WARP
+  join views with a WHERE from a snapshot instead of locking their base
+  tables for the whole update.
+- **Prepared XA transactions keep their locks across a restart**, row locks
+  and unique key locks, and a damaged log is never partly committed.
+- **Concurrent UPDATE and DELETE of one row are safe**: a statement that
+  waited for a row that another transaction changed is rolled back instead
+  of writing a second version of the row.
 
 ### Upgrade notes
 
@@ -49,6 +63,19 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 7 commits on
   undone by beta 7, its log has another format.
 - New files in the data directory: `warp_xa.log`, and `warp_ddl.<n>.log`
   while a DDL statement runs.
+- **An UPDATE or DELETE can fail with `ER_LOCK_DEADLOCK`** (1213) where it
+  wrote a wrong row before: when it waited for the lock of a row that the
+  other transaction updated or deleted and committed. The transaction is
+  rolled back; retry it, as after any deadlock.
+- **`DELETE` without `WHERE` deletes the rows one by one** in the
+  transaction of the statement; it emptied the table at once before, which
+  other sessions saw before the COMMIT. Use `TRUNCATE TABLE` to empty a
+  table fast.
+- **REPEATABLE READ and SERIALIZABLE transactions see fewer rows**: those of
+  transactions that were open when they began stay invisible until they end.
+  Applications that relied on seeing them must use READ COMMITTED.
+- **`warp_lock_wait_timeout` is exact**: a timeout of two seconds expired
+  after about 1.4 seconds before.
 
 ### New features
 
@@ -169,6 +196,71 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 7 commits on
 - **Fix**: the daemon forgot that a view had to be refreshed (a view that is
   SYNCHRONOUS again after `ALTER MATERIALIZED VIEW`) when the list of the
   views changed again before the refresh was done.
+- **REFRESH of an aggregate WARP view of WARP tables does not block writers**
+  (`5b39a128f25`). The view and state tables are emptied, a WARP snapshot is
+  started, the binary log position is noted, and the base tables are
+  unlocked (DDL still waits) before the view is filled from the snapshot.
+- **The same for join views** (`1e115a1e3dc`). The parallel fill keeps
+  working: every fill session starts its snapshot while the base tables
+  are still locked. Views that read other materialized views, views with
+  common table expressions or derived tables, views with tables of
+  other engines and `CREATE MATERIALIZED VIEW` keep the locks.
+- **A REFRESH records where it let writers in** (`1e115a1e3dc`): in the
+  definition (`writers_file`, `writers_pos`). When a stale view is refreshed
+  and the daemon has read past that position, it may have skipped changes of
+  the view, and it refreshes the view again.
+- **The daemon updates WARP aggregate views of WARP tables from a consistent
+  snapshot** (`f84ba4ebf14`), as it did for InnoDB views: the base tables
+  are locked only while the snapshot is made. **WARP join views with a
+  WHERE** are updated in the same snapshot (`1e115a1e3dc`); InnoDB join views
+  keep the lock (InnoDB reads `INSERT ... SELECT` with locking reads).
+- **A REFRESH that commits while the daemon makes its snapshot is not
+  missed** (`1e115a1e3dc`): the daemon takes the lock of every view of the
+  snapshot in its transaction and starts again when the views changed.
+  Otherwise it applied the changes to the contents from before the REFRESH.
+
+### Bug fixes
+
+- **A write that waited for a row lock changed a row that another transaction
+  had replaced** (`c22c6582268`). An UPDATE wrote a second version of the row
+  (a spurious duplicate key, or two rows and a lost update without a unique
+  key), an UPDATE of a deleted row brought it back, and a DELETE of an
+  updated row deleted the old version and kept the new one. The transaction
+  is rolled back with `ER_LOCK_DEADLOCK`.
+- **REPEATABLE READ saw the commits of older transactions**
+  (`1ee2f455f83`). A writer that began before a REPEATABLE READ transaction
+  and committed during it became visible in its middle: two reads returned
+  `(1,2)` and then `(1,3,4)`. Its deletes too. The parallel aggregation, the
+  parallel join and star queries use the same snapshot.
+- **`START TRANSACTION WITH CONSISTENT SNAPSHOT` did not take a WARP
+  snapshot** (`9bb575acbcb`): WARP made it when the transaction first read a
+  WARP table, so rows committed in between were seen.
+- **`DELETE` without `WHERE` was not transactional** (`b21edcc43f9`): other
+  sessions saw the table empty before the COMMIT, and with
+  `warp_atomic_ddl = OFF` a ROLLBACK did not bring the rows back.
+  `ALTER TABLE ... TRUNCATE PARTITION` still recreates the partition.
+- **Prepared XA transactions lost their row locks at a restart**
+  (`505ca67a65c`). Another session could update a row that the prepared
+  transaction had updated; after `XA COMMIT` the row was there twice.
+- **Prepared XA transactions lost their unique key locks at a restart**
+  (`5812158ea66`). Another session could insert the key of a row the prepared
+  transaction had inserted; after `XA COMMIT` the table had two rows with one
+  PRIMARY KEY.
+- **`XA COMMIT` of a recovered transaction with a damaged log committed part
+  of it** (`f831b22d704`) and reported success: the deletes after the damaged
+  record were lost, and an updated row could keep its old and new versions.
+  The whole log is read first; nothing is applied when it is damaged.
+- **A lock upgrade did not check every holder** (`c8c6ca7bd93`): two sessions
+  could hold `LOCK IN SHARE MODE` on a row, and one of them could then take
+  `FOR UPDATE` while the other still held its lock.
+- **Row lock waits timed out early and could not be killed** (`4d7950b222f`):
+  a second of `warp_lock_wait_timeout` was counted as 100 million
+  nanoseconds, and the first retry, which does not sleep, was counted too.
+  A killed session went on waiting.
+- **Parallel string MIN and MAX ignored the collation** (`fe3518810df`): with
+  a binary PAD SPACE collation `'a'` sorted before `'a'` followed by a tab,
+  and serial and parallel queries returned opposite values. Also in the
+  parallel join aggregation.
 
 ### Code cleanup
 
@@ -206,7 +298,17 @@ Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 7 commits on
 - `warp.mview_cte_rewrite`: the query rewrite with hidden views.
 - `warp.mview_sync_stddev_innodb`, `_warp`: the standard deviation and the
   variance through changes, NULL values, groups of one row and of none.
-- The suites: 127 tests of WARP and 16 of RAPID pass on `trunk` and `9.7`.
+- New: `warp.review_delete`, `warp.review_delete_off`, `warp.review_timeout`,
+  `warp.review_upgrade`, `warp.review_collation`, `warp.review_snapshot`,
+  `warp.review_xa`, `warp.review_xa_unique`, `warp.review_xa_truncated`,
+  `warp.review_null_join` (`fbc34d7ee90`), `warp.review_update_conflict`,
+  `warp.consistent_snapshot`, `warp.mview_sync_agg_concurrent_warp`,
+  `warp.mview_sync_join_concurrent_warp`, `warp.mview_sync_stale_refresh_warp`
+  and `warp.mview_refresh_snapshot_warp`.
+- `warp.mview_cte_shapes*` wait for the daemon at their end
+  (`d6616096ade`): the daemon read the `DROP TABLE` of one test late and
+  refreshed the same-named views of the next one.
+- The suites: 145 tests of WARP pass on `trunk` and `9.7`.
 
 ### New variables and status counters
 
