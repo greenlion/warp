@@ -81,6 +81,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -143,6 +144,7 @@ static unsigned long sv_idle_wait_timeout = 1000; /* milliseconds */
 static unsigned long sv_lock_wait_timeout = 60;   /* seconds */
 static unsigned long sv_retry_limit = 3;
 static unsigned long sv_apply_threads = 8;
+static unsigned long sv_decode_threads = 8;
 static unsigned long sv_pin_lock_wait_timeout = 1; /* seconds */
 static unsigned long sv_pin_duty_percent = 10;
 static unsigned long sv_pin_min_interval = 0; /* milliseconds */
@@ -186,6 +188,13 @@ static MYSQL_SYSVAR_ULONG(
     "batch changed many rows of one table: every session loads batches of "
     "the changed rows and computes their part of the change of the view. "
     "1: the daemon applies the rows alone.",
+    nullptr, nullptr, 8, 1, 64, 0);
+
+static MYSQL_SYSVAR_ULONG(
+    decode_threads, sv_decode_threads, PLUGIN_VAR_RQCMDARG,
+    "Threads that decode the row events of a large transaction while the "
+    "daemon reads the binary log; the rows of a transaction are taken in "
+    "the order of its events.  1: the daemon decodes the rows alone.",
     nullptr, nullptr, 8, 1, 64, 0);
 
 static MYSQL_SYSVAR_ULONG(
@@ -1127,8 +1136,41 @@ class Daemon {
   Changes trx;
   std::string xa_xid;
   std::map<std::string, Changes> xa_prepared;
-  std::unordered_map<unsigned long long, std::unique_ptr<Table_map_info>>
+  std::unordered_map<unsigned long long, std::shared_ptr<Table_map_info>>
       table_maps;
+  /* The row events of a large transaction are decoded by decoder threads
+     (warp_mview_decode_threads): the reader copies an event into a job and
+     goes on; the rows of the jobs are taken in the order of the events,
+     at the latest when the transaction ends (finish_jobs()). */
+  struct Decode_job {
+    std::shared_ptr<Table_map_info> map;
+    std::string key;
+    std::vector<unsigned> columns;
+    Rows_event_copy event;
+    std::vector<Row_change> rows;
+    std::string why;
+    bool failed{false};
+    bool done{false};       ///< under decoder.mutex
+    bool abandoned{false};  ///< under decoder.mutex
+  };
+  struct Decoder {
+    std::mutex mutex;
+    std::condition_variable work_cv, done_cv;
+    std::deque<std::shared_ptr<Decode_job>> queue;
+    std::vector<std::thread> threads;
+    bool quit{false};
+  } decoder;
+  /* the jobs of the transaction being read whose rows are not taken yet */
+  std::deque<std::shared_ptr<Decode_job>> trx_jobs;
+  /* the row events of tracked tables in the transaction being read */
+  unsigned long trx_row_events{0};
+  void start_decoders();
+  void stop_decoders();
+  void decoder_main();
+  void take_job_rows(Decode_job *job);
+  void finish_jobs(size_t keep, bool wait = true);
+  void abandon_jobs();
+  void undecodable(const std::string &key, const std::string &why);
   std::set<std::string> logged_undecodable;
 
   Batch batch;
@@ -2457,6 +2499,7 @@ bool Daemon::next_file(std::string *why) {
 }
 
 void Daemon::discard_transaction() {
+  abandon_jobs();
   in_trx = false;
   trx.clear();
   xa_xid.clear();
@@ -2478,6 +2521,8 @@ void Daemon::add_transaction(Changes *changes, long long when) {
 }
 
 void Daemon::commit_transaction(long long when) {
+  finish_jobs(0);
+  trx_row_events = 0;
   add_transaction(&trx, when);
   in_trx = false;
   xa_xid.clear();
@@ -2502,6 +2547,13 @@ void Daemon::process_table_map(Table_map_log_event *ev) {
   table_maps[id] = std::move(info);
 }
 
+/* The first row events of a transaction are decoded by the reader: a
+   small transaction is not handed to other threads. */
+static const unsigned long INLINE_ROW_EVENTS = 8;
+/* Jobs of a transaction whose rows are not taken yet, at most: the reader
+   waits for the oldest one beyond them. */
+static const size_t MAX_PENDING_JOBS = 1024;
+
 void Daemon::process_rows(Rows_log_event *ev) {
   const unsigned long long id = ev->get_table_id().id();
   auto map = table_maps.find(id);
@@ -2509,27 +2561,156 @@ void Daemon::process_rows(Rows_log_event *ev) {
     const std::string key = table_key(map->second->db, map->second->table);
     auto table = tracked.find(key);
     if (table != tracked.end() && !trx.refresh_tables.count(key)) {
-      Table_changes &changes = trx.tables[key];
-      changes.columns = table->second.columns;
-      std::vector<Row_change> &rows = changes.rows;
-      const size_t before = rows.size();
-      std::string why;
-      if (decode_rows(*map->second, ev, table->second.columns, &rows, &why)) {
-        rows.resize(before);
-        trx.rows -= before;
-        trx.tables.erase(key);
-        trx.refresh_tables.insert(key);
-        if (logged_undecodable.insert(key).second)
-          wmv_log(WARNING_LEVEL,
-                  "the row events of %s cannot be decoded (%s); its "
-                  "materialized views are refreshed completely",
-                  printable_key(key).c_str(), why.c_str());
+      trx_row_events++;
+      if (sv_decode_threads > 1 &&
+          (!trx_jobs.empty() || trx_row_events > INLINE_ROW_EVENTS)) {
+        start_decoders();
+        auto job = std::make_shared<Decode_job>();
+        job->map = map->second;
+        job->key = key;
+        job->columns = table->second.columns;
+        copy_rows_event(ev, &job->event);
+        {
+          std::lock_guard<std::mutex> guard(decoder.mutex);
+          decoder.queue.push_back(job);
+        }
+        decoder.work_cv.notify_one();
+        trx_jobs.push_back(std::move(job));
+        /* the rows that are decoded already; at most MAX_PENDING_JOBS
+           events are kept */
+        finish_jobs(trx_jobs.size(), false);
+        if (trx_jobs.size() > MAX_PENDING_JOBS)
+          finish_jobs(MAX_PENDING_JOBS / 2);
       } else {
-        trx.rows += rows.size() - before;
+        Table_changes &changes = trx.tables[key];
+        changes.columns = table->second.columns;
+        std::vector<Row_change> &rows = changes.rows;
+        const size_t before = rows.size();
+        std::string why;
+        if (decode_rows(*map->second, ev, table->second.columns, &rows,
+                        &why)) {
+          rows.resize(before);
+          undecodable(key, why);
+        } else {
+          trx.rows += rows.size() - before;
+        }
       }
     }
   }
   if (ev->get_flags(Rows_log_event::STMT_END_F)) table_maps.clear();
+}
+
+/* The rows of a table of the transaction cannot be decoded: its views are
+   refreshed completely, its rows are not needed. */
+void Daemon::undecodable(const std::string &key, const std::string &why) {
+  auto table = trx.tables.find(key);
+  if (table != trx.tables.end()) {
+    trx.rows -= table->second.rows.size();
+    trx.tables.erase(table);
+  }
+  trx.refresh_tables.insert(key);
+  if (logged_undecodable.insert(key).second)
+    wmv_log(WARNING_LEVEL,
+            "the row events of %s cannot be decoded (%s); its "
+            "materialized views are refreshed completely",
+            printable_key(key).c_str(), why.c_str());
+}
+
+/* The rows of a decoded job go to the transaction, after those of the
+   events before it. */
+void Daemon::take_job_rows(Decode_job *job) {
+  if (trx.refresh_tables.count(job->key)) return;
+  if (job->failed) {
+    undecodable(job->key, job->why);
+    return;
+  }
+  Table_changes &changes = trx.tables[job->key];
+  changes.columns = job->columns;
+  trx.rows += job->rows.size();
+  if (changes.rows.empty()) {
+    changes.rows = std::move(job->rows);
+    return;
+  }
+  const size_t need = changes.rows.size() + job->rows.size();
+  if (need > changes.rows.capacity())
+    changes.rows.reserve(std::max(need, 2 * changes.rows.capacity()));
+  for (Row_change &row : job->rows) changes.rows.push_back(std::move(row));
+}
+
+/* Take the rows of the oldest jobs until `keep` are left; without wait only
+   those that are decoded already. */
+void Daemon::finish_jobs(size_t keep, bool wait) {
+  while (trx_jobs.size() > keep || (!wait && !trx_jobs.empty())) {
+    std::shared_ptr<Decode_job> job = trx_jobs.front();
+    {
+      std::unique_lock<std::mutex> lock(decoder.mutex);
+      if (!job->done) {
+        if (!wait) return;
+        decoder.done_cv.wait(lock, [&] { return job->done; });
+      }
+    }
+    trx_jobs.pop_front();
+    take_job_rows(job.get());
+  }
+}
+
+void Daemon::abandon_jobs() {
+  trx_row_events = 0;
+  if (trx_jobs.empty()) return;
+  {
+    std::lock_guard<std::mutex> guard(decoder.mutex);
+    for (const std::shared_ptr<Decode_job> &job : trx_jobs)
+      job->abandoned = true;
+  }
+  trx_jobs.clear();
+}
+
+void Daemon::start_decoders() {
+  if (!decoder.threads.empty()) {
+    /* warp_mview_decode_threads changed: between transactions */
+    if (decoder.threads.size() == sv_decode_threads || !trx_jobs.empty())
+      return;
+    stop_decoders();
+  }
+  decoder.quit = false;
+  for (unsigned long i = 0; i < sv_decode_threads; i++)
+    decoder.threads.emplace_back(&Daemon::decoder_main, this);
+}
+
+void Daemon::stop_decoders() {
+  if (decoder.threads.empty()) return;
+  abandon_jobs();
+  {
+    std::lock_guard<std::mutex> guard(decoder.mutex);
+    decoder.quit = true;
+  }
+  decoder.work_cv.notify_all();
+  for (std::thread &thread : decoder.threads) thread.join();
+  decoder.threads.clear();
+  decoder.queue.clear();
+}
+
+void Daemon::decoder_main() {
+  my_thread_init();
+  std::unique_lock<std::mutex> lock(decoder.mutex);
+  for (;;) {
+    decoder.work_cv.wait(
+        lock, [&] { return decoder.quit || !decoder.queue.empty(); });
+    if (decoder.queue.empty()) break; /* quit */
+    std::shared_ptr<Decode_job> job = std::move(decoder.queue.front());
+    decoder.queue.pop_front();
+    if (!job->abandoned) {
+      lock.unlock();
+      job->failed = decode_rows_copy(*job->map, &job->event, job->columns,
+                                     &job->rows, &job->why);
+      std::vector<unsigned char>().swap(job->event.images);
+      lock.lock();
+    }
+    job->done = true;
+    decoder.done_cv.notify_all();
+  }
+  lock.unlock();
+  my_thread_end();
 }
 
 /**
@@ -2624,6 +2805,8 @@ void Daemon::process_query(Query_log_event *ev) {
   }
 
   bool any = false;
+  /* the rows of the events before the statement, as they were decoded */
+  if (in_trx) finish_jobs(0);
   Changes &target = in_trx ? trx : batch.changes;
   /* the schema of the session that ran the statement: a table that the
      statement names without a schema is of it */
@@ -2677,6 +2860,7 @@ void Daemon::process_event(Log_event *ev) {
             static_cast<long long>(ev->common_header->when.tv_sec));
       } else {
         /* applied when XA COMMIT is read */
+        finish_jobs(0);
         if (!trx.empty()) xa_prepared[xa_xid].merge(&trx, 0);
         discard_transaction();
       }
@@ -6063,6 +6247,7 @@ void Daemon::run(const void *stack_base) {
   }
 
   set_state("stopping");
+  stop_decoders();
   /* an open transaction is rolled back; the batch is read again */
   for (THD *session : {thd, lock_thd}) session->killed = THD::NOT_KILLED;
   release_pin();
@@ -6169,6 +6354,7 @@ SYS_VAR *warp_mview_system_variables[] = {
     MYSQL_SYSVAR(batch_transactions),
     MYSQL_SYSVAR(in_list_chunk_size),
     MYSQL_SYSVAR(apply_threads),
+    MYSQL_SYSVAR(decode_threads),
     MYSQL_SYSVAR(idle_wait_timeout),
     MYSQL_SYSVAR(lock_wait_timeout),
     MYSQL_SYSVAR(retry_limit),
