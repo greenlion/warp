@@ -1,0 +1,63 @@
+#
+# A row that a transaction updates or deletes while another one waits
+# for its lock: when the waiting transaction gets the lock the row it read
+# is not the current one any more.  It is rolled back (as for a deadlock)
+# instead of changing the old version of the row.
+#
+CREATE TABLE tk (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=WARP;
+CREATE TABLE tn (id INT NOT NULL, v INT) ENGINE=WARP;
+INSERT INTO tk VALUES (1, 10), (2, 20);
+INSERT INTO tn VALUES (1, 10), (2, 20);
+# UPDATE tk SET v = v + 1 WHERE id = 1, then UPDATE tk SET v = v + 10 WHERE id = 1
+BEGIN;
+UPDATE tk SET v = v + 1 WHERE id = 1;
+BEGIN;
+UPDATE tk SET v = v + 10 WHERE id = 1;
+COMMIT;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+ROLLBACK;
+SELECT id, v FROM tk ORDER BY id, v;
+id	v
+1	11
+2	20
+# UPDATE tn SET v = v + 1 WHERE id = 1, then UPDATE tn SET v = v + 10 WHERE id = 1
+BEGIN;
+UPDATE tn SET v = v + 1 WHERE id = 1;
+BEGIN;
+UPDATE tn SET v = v + 10 WHERE id = 1;
+COMMIT;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+ROLLBACK;
+SELECT id, v FROM tn ORDER BY id, v;
+id	v
+1	11
+2	20
+# UPDATE tn SET v = v + 1 WHERE id = 2, then DELETE FROM tn WHERE id = 2
+BEGIN;
+UPDATE tn SET v = v + 1 WHERE id = 2;
+BEGIN;
+DELETE FROM tn WHERE id = 2;
+COMMIT;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+ROLLBACK;
+SELECT id, v FROM tn ORDER BY id, v;
+id	v
+1	11
+2	21
+# DELETE FROM tk WHERE id = 2, then UPDATE tk SET v = v + 10 WHERE id = 2
+BEGIN;
+DELETE FROM tk WHERE id = 2;
+BEGIN;
+UPDATE tk SET v = v + 10 WHERE id = 2;
+COMMIT;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+ROLLBACK;
+SELECT id, v FROM tk ORDER BY id, v;
+id	v
+1	11
+# the transaction that was rolled back can be retried
+UPDATE tk SET v = v + 10 WHERE id = 1;
+SELECT id, v FROM tk ORDER BY id, v;
+id	v
+1	21
+DROP TABLE tk, tn;

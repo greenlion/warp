@@ -1894,6 +1894,7 @@ class ha_warp : public handler {
     return flush_rc;
   }
   int delete_all_rows(void);
+  bool row_replaced_while_locking(uint64_t rowid, warp_trx *trx);
   int recreate_table(void);
   int create(const char *name, TABLE *form, HA_CREATE_INFO *create_info,
              dd::Table *table_def);
