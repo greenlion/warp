@@ -1,0 +1,44 @@
+#
+# mysqlbinlog and materialized views, with GTIDs: a statement that is
+# left out is an empty transaction, so no GTID is missing
+#
+call mtr.add_suppression("WARP_MVIEW");
+RESET BINARY LOGS AND GTIDS;
+CREATE DATABASE d1;
+CREATE TABLE d1.t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE MATERIALIZED VIEW d1.a ENGINE=InnoDB AS SELECT COUNT(*) AS n, SUM(v) AS s FROM d1.t;
+CREATE MATERIALIZED VIEW d1.m ENGINE=InnoDB REFRESH MANUAL AS SELECT id FROM d1.t;
+INSERT INTO d1.t VALUES (1, 10), (2, 20);
+REFRESH MATERIALIZED VIEW d1.m;
+SET SESSION binlog_transaction_compression = ON;
+INSERT INTO d1.t VALUES (3, 30);
+SET SESSION binlog_transaction_compression = OFF;
+ALTER MATERIALIZED VIEW d1.m REFRESH SYNCHRONOUS;
+UPDATE d1.t SET v = v + 1;
+DROP MATERIALIZED VIEW d1.m;
+FLUSH BINARY LOGS;
+# as it is
+DROP DATABASE d1;
+RESET BINARY LOGS AND GTIDS;
+include/assert.inc [Every GTID of the log is executed]
+d1.a: 1 rows, 0 missing, 0 extra
+# --disable-log-bin: REFRESH has no GTID
+DROP DATABASE d1;
+RESET BINARY LOGS AND GTIDS;
+REFRESH MATERIALIZED VIEW `d1`.`a`;
+include/assert.inc [Every GTID of the log is executed]
+d1.a: 1 rows, 0 missing, 0 extra
+# --skip-materialized-views
+DROP DATABASE d1;
+RESET BINARY LOGS AND GTIDS;
+include/assert.inc [Every GTID of the log is executed]
+SHOW TABLES FROM d1;
+Tables_in_d1
+t
+SELECT * FROM d1.t ORDER BY id;
+id	v
+1	11
+2	21
+3	31
+DROP DATABASE d1;
+RESET BINARY LOGS AND GTIDS;

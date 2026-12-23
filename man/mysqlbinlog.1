@@ -1103,6 +1103,12 @@ statement in its output to disable binary logging of the remaining output\&. Man
 sql_log_bin
 system variable is a restricted operation, so this option requires that you have privileges sufficient to set restricted session variables\&. See
 Section\ \&7.1.9.1, \(lqSystem Variable Privileges\(rq\&.
+.sp
+A server cannot maintain materialized views from changes that are not in its binary log\&. The output ends with a
+REFRESH MATERIALIZED VIEW
+statement for each
+REFRESH SYNCHRONOUS
+view that its statements created\&. Other views that read the changed tables must be refreshed by hand\&.
 .RE
 .sp
 .RS 4
@@ -1549,6 +1555,42 @@ mysql_config_editor(1)\&.
 .sp
 For additional information about this and other option\-file options, see
 Section\ \&6.2.2.3, \(lqCommand-Line Options that Affect Option-File Handling\(rq\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
+\fB\-\-materialized\-views\fR
+.TS
+allbox tab(:);
+lB l
+lB l
+lB l.
+T{
+Command-Line Format
+T}:T{
+--materialized-views[={OFF|ON}]
+T}
+T{
+Type
+T}:T{
+Boolean
+T}
+T{
+Default Value
+T}:T{
+ON
+T}
+.TE
+.sp 1
+Print the statements that create, alter, refresh, and drop materialized views\&. Use
+\fB\-\-skip\-materialized\-views\fR
+if the output is for a server without materialized views\&. The GTIDs of the statements that are left out become empty transactions\&.
 .RE
 .sp
 .RS 4

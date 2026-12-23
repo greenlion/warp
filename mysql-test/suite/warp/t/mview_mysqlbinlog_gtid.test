@@ -1,0 +1,68 @@
+--echo #
+--echo # mysqlbinlog and materialized views, with GTIDs: a statement that is
+--echo # left out is an empty transaction, so no GTID is missing
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+
+call mtr.add_suppression("WARP_MVIEW");
+RESET BINARY LOGS AND GTIDS;
+CREATE DATABASE d1;
+CREATE TABLE d1.t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE MATERIALIZED VIEW d1.a ENGINE=InnoDB AS SELECT COUNT(*) AS n, SUM(v) AS s FROM d1.t;
+CREATE MATERIALIZED VIEW d1.m ENGINE=InnoDB REFRESH MANUAL AS SELECT id FROM d1.t;
+INSERT INTO d1.t VALUES (1, 10), (2, 20);
+REFRESH MATERIALIZED VIEW d1.m;
+SET SESSION binlog_transaction_compression = ON;
+INSERT INTO d1.t VALUES (3, 30);
+SET SESSION binlog_transaction_compression = OFF;
+ALTER MATERIALIZED VIEW d1.m REFRESH SYNCHRONOUS;
+UPDATE d1.t SET v = v + 1;
+DROP MATERIALIZED VIEW d1.m;
+FLUSH BINARY LOGS;
+--let $gtids = `SELECT @@GLOBAL.gtid_executed`
+--let $datadir = `SELECT @@datadir`
+--let $log = $MYSQLTEST_VARDIR/tmp/mview_mysqlbinlog_gtid.000001
+--let $out = $MYSQLTEST_VARDIR/tmp/mview_mysqlbinlog_gtid.sql
+--copy_file $datadir/binlog.000001 $log
+--let $mview = d1.a
+--let $mview_select = SELECT COUNT(*) AS n, SUM(v) AS s FROM d1.t
+
+--echo # as it is
+DROP DATABASE d1;
+RESET BINARY LOGS AND GTIDS;
+--exec $MYSQL_BINLOG $log > $out
+--exec $MYSQL < $out
+--let $assert_text = Every GTID of the log is executed
+--let $assert_cond = "[SELECT @@GLOBAL.gtid_executed]" = "$gtids"
+--source include/assert.inc
+--source suite/warp/include/mview_sync_check.inc
+
+--echo # --disable-log-bin: REFRESH has no GTID
+DROP DATABASE d1;
+RESET BINARY LOGS AND GTIDS;
+--exec $MYSQL_BINLOG --disable-log-bin $log > $out
+--exec grep "^REFRESH.*;" $out
+--exec $MYSQL < $out
+--let $assert_text = Every GTID of the log is executed
+--let $assert_cond = "[SELECT @@GLOBAL.gtid_executed]" = "$gtids"
+--source include/assert.inc
+--source suite/warp/include/mview_sync_check.inc
+
+--echo # --skip-materialized-views
+DROP DATABASE d1;
+RESET BINARY LOGS AND GTIDS;
+--exec $MYSQL_BINLOG --skip-materialized-views $log > $out
+--error 1
+--exec grep -i "materialized" $out
+--exec $MYSQL < $out
+--let $assert_text = Every GTID of the log is executed
+--let $assert_cond = "[SELECT @@GLOBAL.gtid_executed]" = "$gtids"
+--source include/assert.inc
+SHOW TABLES FROM d1;
+SELECT * FROM d1.t ORDER BY id;
+
+--remove_file $log
+--remove_file $out
+DROP DATABASE d1;
+RESET BINARY LOGS AND GTIDS;
