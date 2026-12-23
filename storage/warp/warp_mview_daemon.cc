@@ -3649,10 +3649,12 @@ bool Daemon::apply_view_once(size_t view,
             (root.key_nullable ? " <=> `warp_mvk`." : " = `warp_mvk`.") +
             v.key_cols[k];
     }
-    /* the rows that are replaced, for the views that read this one */
-    const std::string cascade_from = "FROM " + v.name +
-                                     " AS `warp_mvd` JOIN " + v.key_table +
-                                     " AS `warp_mvk` ON " + on;
+    /* The rows that are replaced, for the views that read this one.  A key
+       can be in the table more than once (UNIQUE allows that if a column is
+       NULL): a changed row counts once. */
+    const std::string cascade_from =
+        "FROM " + v.name + " AS `warp_mvd` JOIN (SELECT DISTINCT * FROM " +
+        v.key_table + ") AS `warp_mvk` ON " + on;
     if (cascade_capture(view, true, "`warp_mvd`", cascade_from, error))
       return true;
     if (exec("DELETE `warp_mvd` FROM " + v.name + " AS `warp_mvd` JOIN " +
@@ -3705,6 +3707,7 @@ bool Daemon::apply_view_once(size_t view,
   OK       try again
   STOP     the daemon stops
   RESTART  the registry changed; the batch is applied again after a reload
+  REPIN    the locks on the base tables are released; apply the batch again
   and *give_up when the error is not transient and the attempts are used up.
 */
 Apply_result Daemon::after_error(const Sql_error &error, unsigned *attempt,
@@ -3731,6 +3734,11 @@ Apply_result Daemon::after_error(const Sql_error &error, unsigned *attempt,
     *give_up = true;
     return Apply_result::OK;
   }
+  /* Not with the base tables locked: who has the lock that we need may wait
+     for them, a REFRESH of the user for example.  We would fail every time,
+     and writes to the tables would wait for us. */
+  const bool repin = transient && pin_held;
+  if (repin) release_pin();
   /* locks are expected now and then: wait a little longer every time */
   pause(transient ? std::min<unsigned long>(100UL * *attempt, 5000UL) : 100UL);
   if (should_stop()) return Apply_result::STOP;
@@ -3738,7 +3746,7 @@ Apply_result Daemon::after_error(const Sql_error &error, unsigned *attempt,
     /* paused while waiting for a lock: the batch is kept */
     return Apply_result::RESTART;
   }
-  return Apply_result::OK;
+  return repin ? Apply_result::REPIN : Apply_result::OK;
 }
 
 Apply_result Daemon::refresh_view(size_t view, const char *reason) {
@@ -6202,8 +6210,10 @@ bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
   instance T in turn, T is its delta table (old and new images), every
   other changed instance is its base table or the old images of its delta
   table, and every NULL-supplying instance is its base table or empty (for
-  the NULL-extended rows).  The WHERE of the view is not applied: more
-  groups than needed do no harm.
+  the NULL-extended rows).  T is empty, too, if it is NULL-supplying: a row
+  whose last match went away is a new NULL-extended row, and the delta table
+  matches it.  The WHERE of the view is not applied: more groups than needed
+  do no harm.
 */
 bool Daemon::apply_recompute(size_t view, const std::vector<size_t> &changed,
                              Sql_error *error, Agg_outcome *outcome) {
@@ -6233,6 +6243,9 @@ bool Daemon::apply_recompute(size_t view, const std::vector<size_t> &changed,
       const Mview_table &table = def.tables[t];
       if (t == target) {
         options[t].push_back(v.tmp_tables[t]);
+        if (table.null_supplying)
+          options[t].push_back("(SELECT * FROM " +
+                               qname(table.db, table.table) + " WHERE FALSE)");
       } else {
         options[t].push_back(qname(table.db, table.table));
         if (is_changed[t])
@@ -6252,8 +6265,11 @@ bool Daemon::apply_recompute(size_t view, const std::vector<size_t> &changed,
     for (size_t c = 0; c < combinations; c++) {
       std::vector<std::string> sources(n);
       for (size_t t = 0; t < n; t++) sources[t] = options[t][choice[t]];
-      statements.push_back("SELECT DISTINCT " + select + " " +
-                           substitute(def, sources));
+      std::string statement =
+          "SELECT DISTINCT " + select + " " + substitute(def, sources);
+      if (std::find(statements.begin(), statements.end(), statement) ==
+          statements.end())
+        statements.push_back(std::move(statement));
       for (size_t t = 0; t < n; t++) {
         if (++choice[t] < options[t].size()) break;
         choice[t] = 0;

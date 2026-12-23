@@ -1,0 +1,48 @@
+--echo #
+--echo # The daemon has locked the base tables of a view and waits for a lock on
+--echo # the view, whose owner waits for a base table: the daemon has to release
+--echo # the base tables
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP_MVIEW");
+CREATE TABLE t1 (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY, w INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3);
+INSERT INTO t2 VALUES (1, 10), (2, 20);
+--let $sel_agg= SELECT t1.g, COUNT(*) AS n, SUM(t1.v * t2.w) AS s FROM t1 JOIN t2 ON t2.id = t1.g GROUP BY t1.g
+--let $sel_tree= SELECT d.g, d.n + 1 AS n1, d.s FROM ($sel_agg) d
+--let $pins= SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_pins'
+connect (reader, localhost, root);
+SET lock_wait_timeout= 25;
+--let $n= 2
+while ($n)
+{
+  connection default;
+  --let $mview_select= $sel_agg
+  if ($n == 1)
+  {
+    --let $mview_select= $sel_tree
+  }
+  eval CREATE MATERIALIZED VIEW v ENGINE=InnoDB REFRESH SYNCHRONOUS AS $mview_select;
+  --let $mview= v
+  --source suite/warp/include/mview_sync_check.inc
+  connection reader;
+  BEGIN;
+  SELECT * FROM v ORDER BY g FOR SHARE;
+  connection default;
+  --let $before= `$pins`
+  UPDATE t1 SET v = v + 1;
+  --let $wait_condition= SELECT VARIABLE_VALUE > $before FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_pins'
+  --source include/wait_condition.inc
+  connection reader;
+  UPDATE t1 SET v = v + 10 WHERE id = 1;
+  COMMIT;
+  connection default;
+  --source suite/warp/include/mview_sync_check.inc
+  SELECT * FROM v ORDER BY g;
+  DROP MATERIALIZED VIEW v;
+  dec $n;
+}
+disconnect reader;
+DROP TABLE t1, t2;

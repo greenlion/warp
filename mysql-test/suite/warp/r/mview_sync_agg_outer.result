@@ -1,0 +1,96 @@
+#
+# Groups that are computed again (MIN, MAX, COUNT(DISTINCT)) of an outer
+# join: rows of the NULL-supplying tables go away, and new groups with
+# NULL appear, and the other way round
+#
+call mtr.add_suppression("WARP_MVIEW");
+CREATE TABLE a (id INT PRIMARY KEY, k INT) ENGINE=InnoDB;
+CREATE TABLE b (id INT PRIMARY KEY, k INT, v INT) ENGINE=InnoDB;
+CREATE TABLE c (id INT PRIMARY KEY, k INT, v INT) ENGINE=InnoDB;
+INSERT INTO a VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+INSERT INTO b VALUES (1, 1, 10), (2, 2, 20), (3, 2, 21), (4, 3, 30);
+INSERT INTO c VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7);
+CREATE MATERIALIZED VIEW v1 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT a.k, b.v, MIN(b.id) AS m, COUNT(DISTINCT a.id) AS n FROM a LEFT JOIN b ON b.k = a.k GROUP BY a.k, b.v;
+CREATE MATERIALIZED VIEW v2 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT a.k, b.v AS bv, c.v AS cv, MAX(a.id) AS m FROM a LEFT JOIN (b JOIN c ON c.id = b.k) ON b.k = a.k GROUP BY a.k, b.v, c.v;
+CREATE MATERIALIZED VIEW v3 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT a.k, b.v AS bv, c.v AS cv, MAX(a.id) AS m FROM a LEFT JOIN b ON b.k = a.k LEFT JOIN c ON c.k = b.k GROUP BY a.k, b.v, c.v;
+DELETE FROM b WHERE id = 1;
+v1: 5 rows, 0 missing, 0 extra
+v2: 5 rows, 0 missing, 0 extra
+v3: 5 rows, 0 missing, 0 extra
+UPDATE b SET k = 9 WHERE id IN (2, 3);
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+DELETE FROM c WHERE id = 3;
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+INSERT INTO b VALUES (1, 1, 11), (5, 4, 40);
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+UPDATE b SET k = 2 WHERE id = 2;
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+BEGIN;
+DELETE FROM b WHERE id = 5;
+DELETE FROM c WHERE id = 1;
+INSERT INTO a VALUES (5, 1), (6, 4);
+COMMIT;
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+INSERT INTO c VALUES (3, 3, 8), (4, 1, 9);
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+full_refreshes
+0
+DROP MATERIALIZED VIEW v1, v2, v3;
+DROP TABLE a, b, c;
+CREATE TABLE a (id INT PRIMARY KEY, k INT) ENGINE=WARP;
+CREATE TABLE b (id INT PRIMARY KEY, k INT, v INT) ENGINE=WARP;
+CREATE TABLE c (id INT PRIMARY KEY, k INT, v INT) ENGINE=WARP;
+INSERT INTO a VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+INSERT INTO b VALUES (1, 1, 10), (2, 2, 20), (3, 2, 21), (4, 3, 30);
+INSERT INTO c VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7);
+CREATE MATERIALIZED VIEW v1 ENGINE=WARP REFRESH SYNCHRONOUS AS SELECT a.k, b.v, MIN(b.id) AS m, COUNT(DISTINCT a.id) AS n FROM a LEFT JOIN b ON b.k = a.k GROUP BY a.k, b.v;
+CREATE MATERIALIZED VIEW v2 ENGINE=WARP REFRESH SYNCHRONOUS AS SELECT a.k, b.v AS bv, c.v AS cv, MAX(a.id) AS m FROM a LEFT JOIN (b JOIN c ON c.id = b.k) ON b.k = a.k GROUP BY a.k, b.v, c.v;
+CREATE MATERIALIZED VIEW v3 ENGINE=WARP REFRESH SYNCHRONOUS AS SELECT a.k, b.v AS bv, c.v AS cv, MAX(a.id) AS m FROM a LEFT JOIN b ON b.k = a.k LEFT JOIN c ON c.k = b.k GROUP BY a.k, b.v, c.v;
+DELETE FROM b WHERE id = 1;
+v1: 5 rows, 0 missing, 0 extra
+v2: 5 rows, 0 missing, 0 extra
+v3: 5 rows, 0 missing, 0 extra
+UPDATE b SET k = 9 WHERE id IN (2, 3);
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+DELETE FROM c WHERE id = 3;
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+INSERT INTO b VALUES (1, 1, 11), (5, 4, 40);
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+UPDATE b SET k = 2 WHERE id = 2;
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+BEGIN;
+DELETE FROM b WHERE id = 5;
+DELETE FROM c WHERE id = 1;
+INSERT INTO a VALUES (5, 1), (6, 4);
+COMMIT;
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+INSERT INTO c VALUES (3, 3, 8), (4, 1, 9);
+v1: 4 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+full_refreshes
+0
+DROP MATERIALIZED VIEW v1, v2, v3;
+DROP TABLE a, b, c;

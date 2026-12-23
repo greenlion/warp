@@ -1,0 +1,37 @@
+#
+# A common table expression that reads a table without a primary key, whose
+# columns are NULL: a row that a batch changes more than once is one
+# changed row for the views above
+#
+call mtr.add_suppression("WARP_MVIEW");
+CREATE TABLE t (g INT, v INT) ENGINE=InnoDB;
+CREATE TABLE d (id INT PRIMARY KEY, g INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (NULL, 1), (NULL, 1), (NULL, 2), (1, 1), (1, NULL), (NULL, NULL);
+INSERT INTO d VALUES (1, 1), (2, 1), (3, 2);
+CREATE MATERIALIZED VIEW v ENGINE=InnoDB REFRESH SYNCHRONOUS AS WITH q AS (SELECT d.id AS c FROM t JOIN d ON d.g = t.v) SELECT q.c, COUNT(*) AS n FROM q GROUP BY q.c;
+v: 3 rows, 0 missing, 0 extra
+BEGIN;
+UPDATE t SET v = 2 WHERE v = 1 AND g IS NULL;
+UPDATE d SET g = 2 WHERE id = 1;
+INSERT INTO t VALUES (NULL, 1), (NULL, 2);
+UPDATE d SET g = 1 WHERE id = 3;
+COMMIT;
+v: 3 rows, 0 missing, 0 extra
+SELECT * FROM v ORDER BY c;
+c	n
+1	4
+2	2
+3	2
+BEGIN;
+DELETE FROM t WHERE v = 2 LIMIT 1;
+INSERT INTO t VALUES (NULL, 2), (NULL, 2);
+UPDATE d SET g = 3 - g;
+COMMIT;
+v: 3 rows, 0 missing, 0 extra
+SELECT * FROM v ORDER BY c;
+c	n
+1	2
+2	5
+3	5
+DROP MATERIALIZED VIEW v;
+DROP TABLE t, d;
