@@ -1,0 +1,83 @@
+--echo #
+--echo # Groups that are computed again (MIN, MAX, COUNT(DISTINCT)) of an outer
+--echo # join: rows of the NULL-supplying tables go away, and new groups with
+--echo # NULL appear, and the other way round
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP_MVIEW");
+--let $engines= 2
+while ($engines)
+{
+--let $engine= InnoDB
+if ($engines == 1)
+{
+  --let $engine= WARP
+}
+eval CREATE TABLE a (id INT PRIMARY KEY, k INT) ENGINE=$engine;
+eval CREATE TABLE b (id INT PRIMARY KEY, k INT, v INT) ENGINE=$engine;
+eval CREATE TABLE c (id INT PRIMARY KEY, k INT, v INT) ENGINE=$engine;
+INSERT INTO a VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+INSERT INTO b VALUES (1, 1, 10), (2, 2, 20), (3, 2, 21), (4, 3, 30);
+INSERT INTO c VALUES (1, 1, 5), (2, 2, 6), (3, 3, 7);
+--let $s1= SELECT a.k, b.v, MIN(b.id) AS m, COUNT(DISTINCT a.id) AS n FROM a LEFT JOIN b ON b.k = a.k GROUP BY a.k, b.v
+--let $s2= SELECT a.k, b.v AS bv, c.v AS cv, MAX(a.id) AS m FROM a LEFT JOIN (b JOIN c ON c.id = b.k) ON b.k = a.k GROUP BY a.k, b.v, c.v
+--let $s3= SELECT a.k, b.v AS bv, c.v AS cv, MAX(a.id) AS m FROM a LEFT JOIN b ON b.k = a.k LEFT JOIN c ON c.k = b.k GROUP BY a.k, b.v, c.v
+eval CREATE MATERIALIZED VIEW v1 ENGINE=$engine REFRESH SYNCHRONOUS AS $s1;
+eval CREATE MATERIALIZED VIEW v2 ENGINE=$engine REFRESH SYNCHRONOUS AS $s2;
+eval CREATE MATERIALIZED VIEW v3 ENGINE=$engine REFRESH SYNCHRONOUS AS $s3;
+--source suite/warp/include/mview_sync_wait.inc
+--let $before= `SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'`
+--let $step= 1
+while ($step < 8)
+{
+  if ($step == 1)
+  {
+    DELETE FROM b WHERE id = 1;
+  }
+  if ($step == 2)
+  {
+    UPDATE b SET k = 9 WHERE id IN (2, 3);
+  }
+  if ($step == 3)
+  {
+    DELETE FROM c WHERE id = 3;
+  }
+  if ($step == 4)
+  {
+    INSERT INTO b VALUES (1, 1, 11), (5, 4, 40);
+  }
+  if ($step == 5)
+  {
+    UPDATE b SET k = 2 WHERE id = 2;
+  }
+  if ($step == 6)
+  {
+    BEGIN;
+    DELETE FROM b WHERE id = 5;
+    DELETE FROM c WHERE id = 1;
+    INSERT INTO a VALUES (5, 1), (6, 4);
+    COMMIT;
+  }
+  if ($step == 7)
+  {
+    INSERT INTO c VALUES (3, 3, 8), (4, 1, 9);
+  }
+  --let $mview= v1
+  --let $mview_select= $s1
+  --source suite/warp/include/mview_sync_check.inc
+  --let $mview= v2
+  --let $mview_select= $s2
+  --source suite/warp/include/mview_sync_check.inc
+  --let $mview= v3
+  --let $mview_select= $s3
+  --source suite/warp/include/mview_sync_check.inc
+  inc $step;
+}
+--disable_query_log
+eval SELECT VARIABLE_VALUE - $before AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--enable_query_log
+DROP MATERIALIZED VIEW v1, v2, v3;
+DROP TABLE a, b, c;
+dec $engines;
+}

@@ -1,0 +1,33 @@
+--echo #
+--echo # A common table expression that reads a table without a primary key, whose
+--echo # columns are NULL: a row that a batch changes more than once is one
+--echo # changed row for the views above
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP_MVIEW");
+CREATE TABLE t (g INT, v INT) ENGINE=InnoDB;
+CREATE TABLE d (id INT PRIMARY KEY, g INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (NULL, 1), (NULL, 1), (NULL, 2), (1, 1), (1, NULL), (NULL, NULL);
+INSERT INTO d VALUES (1, 1), (2, 1), (3, 2);
+--let $mview= v
+--let $mview_select= WITH q AS (SELECT d.id AS c FROM t JOIN d ON d.g = t.v) SELECT q.c, COUNT(*) AS n FROM q GROUP BY q.c
+eval CREATE MATERIALIZED VIEW v ENGINE=InnoDB REFRESH SYNCHRONOUS AS $mview_select;
+--source suite/warp/include/mview_sync_check.inc
+BEGIN;
+UPDATE t SET v = 2 WHERE v = 1 AND g IS NULL;
+UPDATE d SET g = 2 WHERE id = 1;
+INSERT INTO t VALUES (NULL, 1), (NULL, 2);
+UPDATE d SET g = 1 WHERE id = 3;
+COMMIT;
+--source suite/warp/include/mview_sync_check.inc
+SELECT * FROM v ORDER BY c;
+BEGIN;
+DELETE FROM t WHERE v = 2 LIMIT 1;
+INSERT INTO t VALUES (NULL, 2), (NULL, 2);
+UPDATE d SET g = 3 - g;
+COMMIT;
+--source suite/warp/include/mview_sync_check.inc
+SELECT * FROM v ORDER BY c;
+DROP MATERIALIZED VIEW v;
+DROP TABLE t, d;
