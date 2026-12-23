@@ -1,0 +1,21 @@
+# The views that t/mview_mysqlbinlog.test replays are current.
+--let $mview = d1.a
+--let $mview_select = $select_a
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = d1.c
+--let $mview_select = $select_c
+--source suite/warp/include/mview_sync_check.inc
+--let $mview_select = $select_v
+--let $mview = d1.j
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = d1.w
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = d1.later
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = d1.`we``ird v`
+--source suite/warp/include/mview_sync_check.inc
+--let $mview_select = $select_g
+--let $mview = d1.`ä`
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = d1.`チ`
+--source suite/warp/include/mview_sync_check.inc

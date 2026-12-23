@@ -1,0 +1,125 @@
+--echo #
+--echo # mysqlbinlog and materialized views
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+
+call mtr.add_suppression("WARP_MVIEW");
+RESET BINARY LOGS AND GTIDS;
+CREATE DATABASE d1;
+CREATE DATABASE gone;
+USE d1;
+CREATE TABLE t (id INT PRIMARY KEY, g INT, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3);
+CREATE MATERIALIZED VIEW a ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT g, COUNT(*) AS n, SUM(v) AS s FROM t GROUP BY g;
+create /* `x */ /*!50001 materialized */ view if not exists j engine=InnoDB as select id, v AS `refresh` from t;
+CREATE MATERIALIZED VIEW w ENGINE=WARP AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW c ENGINE=InnoDB AS WITH x AS (SELECT g, SUM(v) AS s FROM t GROUP BY g) SELECT t.id, x.s FROM t JOIN x ON x.g = t.g;
+CREATE MATERIALIZED VIEW man ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW IF NOT EXISTS man AS SELECT id FROM t;
+CREATE MATERIALIZED VIEW later ENGINE=InnoDB REFRESH MANUAL AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW no_more ENGINE=InnoDB AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW dropped1 ENGINE=InnoDB AS SELECT id, v FROM t;
+CREATE MATERIALIZED VIEW dropped2 ENGINE=InnoDB AS SELECT id, v FROM t;
+SET sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES');
+CREATE MATERIALIZED VIEW "we`ird v" ENGINE=InnoDB AS SELECT id, v FROM t;
+SET sql_mode = DEFAULT;
+CREATE MATERIALIZED VIEW gone.x ENGINE=InnoDB AS SELECT id FROM d1.t;
+--echo # a name in latin1, and one in sjis whose second byte is a backtick
+--let $out = $MYSQLTEST_VARDIR/tmp/mview_mysqlbinlog.sql
+--let OUT_FILE = $out
+perl;
+  open(my $f, '>', $ENV{'OUT_FILE'}) or die;
+  binmode $f;
+  foreach (['latin1', "\xE4"], ['sjis', "\x83\x60"]) {
+    print $f "/*!\\C $_->[0] */;\nSET NAMES $_->[0];\nCREATE MATERIALIZED VIEW `$_->[1]` ENGINE=InnoDB AS SELECT id, g FROM t;\n";
+  }
+  close $f;
+EOF
+--exec $MYSQL d1 < $out
+SHOW TABLES LIKE '_';
+USE test;
+ALTER MATERIALIZED VIEW d1.later REFRESH SYNCHRONOUS;
+ALTER MATERIALIZED VIEW d1.no_more REFRESH MANUAL;
+DROP MATERIALIZED VIEW IF EXISTS d1.dropped1, `d1` . `dropped2`;
+DROP DATABASE gone;
+INSERT INTO d1.t VALUES (4, 2, 4);
+UPDATE d1.t SET v = 10 WHERE id = 1;
+REFRESH MATERIALIZED VIEW d1.man;
+DELETE FROM d1.t WHERE id = 2;
+FLUSH BINARY LOGS;
+--let $datadir = `SELECT @@datadir`
+--let $log = $MYSQLTEST_VARDIR/tmp/mview_mysqlbinlog.000001
+--copy_file $datadir/binlog.000001 $log
+--let $select_a = SELECT g, COUNT(*) AS n, SUM(v) AS s FROM d1.t GROUP BY g
+--let $select_c = SELECT t.id, x.s FROM d1.t JOIN (SELECT g, SUM(v) AS s FROM d1.t GROUP BY g) x ON x.g = t.g
+--let $select_v = SELECT id, v FROM d1.t
+--let $select_g = SELECT id, g FROM d1.t
+
+--echo # --skip-gtids: this server has executed the GTIDs of the log
+--echo #
+--echo # Everything is replayed, and the daemon maintains the views
+--echo #
+DROP DATABASE d1;
+--exec $MYSQL_BINLOG --skip-gtids $log > $out
+--error 1
+--exec grep "^REFRESH.*;" $out
+--exec $MYSQL < $out
+--source suite/warp/include/mview_mysqlbinlog_check.inc
+SELECT * FROM d1.man ORDER BY id;
+
+--echo #
+--echo # Without the binary log the output refreshes the views
+--echo #
+DROP DATABASE d1;
+--exec $MYSQL_BINLOG --skip-gtids --disable-log-bin $log > $out
+--let OUT_FILE = $out
+perl;
+  open(my $f, '<', $ENV{'OUT_FILE'}) or die;
+  binmode $f;
+  while (<$f>) {
+    next unless /^REFRESH.*;$|binary log of the server/;
+    s/([\x80-\xFF][\x40-\x7E]?)(?=`;)/'<' . unpack('H*', $1) . '>'/e;
+    print;
+  }
+EOF
+--exec $MYSQL < $out
+--source suite/warp/include/mview_mysqlbinlog_check.inc
+--echo # a view with REFRESH MANUAL is left at its last REFRESH
+SELECT * FROM d1.man ORDER BY id;
+--echo # the daemon goes on from there
+INSERT INTO d1.t VALUES (5, 3, 5);
+UPDATE d1.t SET v = v + 1;
+--source suite/warp/include/mview_mysqlbinlog_check.inc
+SELECT VARIABLE_VALUE AS stale_views FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views';
+
+--echo #
+--echo # --database and --rewrite-db
+--echo #
+--exec $MYSQL_BINLOG --disable-log-bin --database=d1 $log | grep -ac "^REFRESH.*;"
+--error 1
+--exec $MYSQL_BINLOG --disable-log-bin --database=other $log 2>/dev/null | grep "^REFRESH"
+--exec $MYSQL_BINLOG --disable-log-bin --rewrite-db='d1->d2' $log | grep "^REFRESH.*\`a\`;"
+
+--echo #
+--echo # --skip-materialized-views: for servers without them
+--echo #
+--exec $MYSQL_BINLOG --skip-materialized-views --skip-gtids --disable-log-bin $log > $out
+--error 1
+--exec grep -ai "materialized" $out
+DROP DATABASE d1;
+--exec $MYSQL < $out
+SHOW TABLES FROM d1;
+SELECT * FROM d1.t ORDER BY id;
+
+--echo #
+--echo # From a server; --raw copies the log as it is
+--echo #
+--exec $MYSQL_BINLOG --disable-log-bin --read-from-remote-server --user=root --host=127.0.0.1 --port=$MASTER_MYPORT binlog.000001 2>/dev/null | grep -ac "^REFRESH.*;"
+--exec $MYSQL_BINLOG --raw --skip-materialized-views --disable-log-bin --read-from-remote-server --user=root --host=127.0.0.1 --port=$MASTER_MYPORT --result-file=$MYSQLTEST_VARDIR/tmp/raw_ binlog.000001 2>/dev/null
+--diff_files $log $MYSQLTEST_VARDIR/tmp/raw_binlog.000001
+
+--remove_file $MYSQLTEST_VARDIR/tmp/raw_binlog.000001
+--remove_file $log
+--remove_file $out
+DROP DATABASE d1;

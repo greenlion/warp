@@ -49,6 +49,7 @@
 #include "client/include/caching_sha2_passwordopt-vars.h"
 #include "client/include/client_priv.h"
 #include "client/include/sslopt-vars.h"
+#include "client/mview_statement.h"
 #include "compression.h"
 #include "m_string.h"
 #include "my_byteorder.h"
@@ -843,6 +844,16 @@ static char *opt_compress_algorithm = nullptr;
 
 static bool opt_print_table_metadata;
 
+static bool opt_materialized_views = true;
+/** What the printed statements leave behind of a materialized view */
+struct Printed_mview {
+  /** REFRESH SYNCHRONOUS: the server maintains it from its binary log */
+  bool synchronous;
+  /** The character set of the name, 0: not known */
+  uint charset;
+};
+static std::map<Mview_statement::Name, Printed_mview> printed_mviews;
+
 /**
   Exit status for functions in this file.
 */
@@ -1259,6 +1270,97 @@ static bool shall_skip_gtids(const Log_event *ev) {
 }
 
 /**
+  Look for a statement of a materialized view.
+
+  @param ev  a statement that --database does not filter out; --rewrite-db
+             has changed its default database already
+
+  @retval true  the statement shall not be printed
+*/
+static bool process_mview_statement(const Query_log_event *ev) {
+  if (opt_materialized_views && !disable_log_bin)
+    return false;  // print it, and that is all
+
+  const uint charset_number =
+      ev->charset_inited ? uint2korr(ev->charset) : 0;
+  const CHARSET_INFO *cs =
+      charset_number ? get_charset(charset_number, MYF(0)) : nullptr;
+  const Mview_statement stmt(ev->query, ev->q_len,
+                             cs ? cs : &my_charset_utf8mb4_general_ci);
+  if (!opt_materialized_views) return stmt.is_mview();
+
+  for (Mview_statement::Name name : stmt.names) {
+    if (stmt.kind == Mview_statement::DROP_DATABASE) {
+      for (auto it = printed_mviews.begin(); it != printed_mviews.end();) {
+        if (it->first.first == name.second)
+          it = printed_mviews.erase(it);
+        else
+          ++it;
+      }
+      continue;
+    }
+    if (name.first.empty() && ev->db != nullptr) name.first = ev->db;
+    const Printed_mview view{stmt.synchronous, charset_number};
+    switch (stmt.kind) {
+      case Mview_statement::CREATE:
+        if (stmt.if_not_exists)
+          printed_mviews.insert({name, view});  // unless it is there
+        else
+          printed_mviews[name] = view;
+        break;
+      case Mview_statement::ALTER:
+        printed_mviews[name] = view;
+        break;
+      case Mview_statement::DROP:
+        printed_mviews.erase(name);
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+/**
+  The server does not see the changes of the output in its binary log: views
+  that it would maintain from there are refreshed.
+*/
+static void print_mview_refreshes() {
+  bool first = true;
+  for (const auto &view : printed_mviews) {
+    if (!view.second.synchronous) continue;
+    if (first)
+      fprintf(result_file,
+              "# The changes are not in the binary log of the server: "
+              "refresh the materialized views\n");
+    first = false;
+    const CHARSET_INFO *cs = view.second.charset
+                                 ? get_charset(view.second.charset, MYF(0))
+                                 : nullptr;
+    if (cs == nullptr) cs = &my_charset_utf8mb4_general_ci;
+    std::string name;
+    for (const std::string *part : {&view.first.first, &view.first.second}) {
+      name += name.empty() ? "`" : ".`";
+      const char *pos = part->data(), *end = pos + part->size();
+      while (pos < end) {
+        /* The second byte of a character can be a backtick (sjis, gbk) */
+        const uint length = use_mb(cs) ? my_ismbchar(cs, pos, end) : 0;
+        if (length == 0 && *pos == '`') name += '`';
+        name.append(pos, length ? length : 1);
+        pos += length ? length : 1;
+      }
+      name += "`";
+    }
+    /* As Query_log_event::print_query_header(): for mysql and the server */
+    if (view.second.charset)
+      fprintf(result_file,
+              "/*!\\C %s */;\nSET @@session.character_set_client=%u;\n",
+              cs->csname, view.second.charset);
+    fprintf(result_file, "REFRESH MATERIALIZED VIEW %s;\n", name.c_str());
+  }
+}
+
+/**
   Print auxiliary statements ending a binary log (or a logical binary log
   within a sequence of relay logs; see below).
 
@@ -1504,7 +1606,8 @@ static Exit_status process_event(PRINT_EVENT_INFO *print_event_info,
       case mysql::binlog::event::QUERY_EVENT: {
         Query_log_event *qle = (Query_log_event *)ev;
         const bool parent_query_skips =
-            !qle->is_trans_keyword() && shall_skip_database(qle->db);
+            !qle->is_trans_keyword() &&
+            (shall_skip_database(qle->db) || process_mview_statement(qle));
         const bool ends_group = ((Query_log_event *)ev)->ends_group();
         const bool starts_group = ((Query_log_event *)ev)->starts_group();
 
@@ -1908,7 +2011,9 @@ static struct my_option my_long_options[] = {
      "server. "
      "This way you could avoid an endless loop. You would also like to use it "
      "when restoring after a crash to avoid duplication of the statements you "
-     "already have. NOTE: you will need a SUPER privilege to use this option.",
+     "already have. The output refreshes the synchronous materialized views "
+     "that it creates; refresh others that read the changed tables yourself. "
+     "NOTE: you will need a SUPER privilege to use this option.",
      &disable_log_bin, &disable_log_bin, nullptr, GET_BOOL, NO_ARG, 0, 0, 0,
      nullptr, 0, nullptr},
     {"force-if-open", 'F',
@@ -1939,6 +2044,11 @@ static struct my_option my_long_options[] = {
      "directory.",
      &dirname_for_local_load, &dirname_for_local_load, nullptr, GET_STR_ALLOC,
      REQUIRED_ARG, 0, 0, 0, nullptr, 0, nullptr},
+    {"materialized-views", 0,
+     "Print the statements that create, alter, refresh and drop materialized "
+     "views. Disable it for a server without materialized views.",
+     &opt_materialized_views, &opt_materialized_views, nullptr, GET_BOOL,
+     NO_ARG, 1, 0, 0, nullptr, 0, nullptr},
     {"offset", 'o', "Skip the first N entries.", &offset, &offset, nullptr,
      GET_ULL, REQUIRED_ARG, 0, 0, 0, nullptr, 0, nullptr},
     {"password", 'p', "Password to connect to remote server.", nullptr, nullptr,
@@ -3439,6 +3549,7 @@ int main(int argc, char **argv) {
 
     fprintf(result_file,
             "/*!50003 SET COMPLETION_TYPE=@OLD_COMPLETION_TYPE*/;\n");
+    if (disable_log_bin) print_mview_refreshes();
     if (disable_log_bin)
       fprintf(result_file, "/*!32316 SET SQL_LOG_BIN=@OLD_SQL_LOG_BIN*/;\n");
 
