@@ -1,0 +1,65 @@
+--echo #
+--echo # The session that fills a materialized view has its user and the text of
+--echo # its statement in the process list, and its user can KILL it
+--echo #
+--source include/count_sessions.inc
+CREATE TABLE a (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=WARP;
+CREATE TABLE b (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=WARP;
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO a WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 20000) SELECT x, x FROM n;
+INSERT INTO b SELECT * FROM a;
+CREATE USER u@localhost;
+GRANT ALL ON test.* TO u@localhost;
+--connect (filler, localhost, u,,test)
+--let $id = `SELECT CONNECTION_ID()`
+--connect (other, localhost, u,,test)
+--let $threads = 4
+while ($threads)
+{
+  --connection filler
+  --echo # mview_populate_threads = $threads
+  eval SET SESSION mview_populate_threads = $threads;
+  --let $select = SELECT a.id AS a_id, b.id AS b_id FROM a JOIN b ON a.v <= b.v
+  if ($threads == 1)
+  {
+    --echo # an aggregate view is filled by one session
+    --let $select = SELECT a.id AS a_id, COUNT(*) AS n, SUM(b.v) AS s FROM a JOIN b ON a.v <= b.v GROUP BY a.id
+  }
+  --send_eval CREATE MATERIALIZED VIEW mv ENGINE=WARP AS $select
+  --connection other
+  --echo # the user sees the session that fills the view, and its statement
+  --let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE id = $id AND user = 'u' AND host = 'localhost' AND (info LIKE 'CREATE MATERIALIZED VIEW mv %' AND state = 'filling materialized view' OR info LIKE 'INSERT INTO `test`.`mv` %')
+  --source include/wait_condition.inc
+  if (!$success)
+  {
+    --query_vertical SHOW FULL PROCESSLIST
+    --die the session that fills the view is not in the process list
+  }
+  --disable_query_log
+  --echo KILL QUERY <id>
+  eval KILL QUERY $id;
+  --enable_query_log
+  --connection filler
+  --error ER_QUERY_INTERRUPTED
+  --reap
+  --error ER_NO_SUCH_TABLE
+  SELECT COUNT(*) FROM mv;
+  --disable_warnings
+  SELECT user, host, info FROM information_schema.processlist WHERE id = CONNECTION_ID();
+  --enable_warnings
+  SELECT CURRENT_USER(), USER();
+  if ($threads == 1)
+  {
+    --let $threads = 0
+  }
+  if ($threads == 4)
+  {
+    --let $threads = 1
+  }
+}
+--connection default
+--disconnect filler
+--disconnect other
+DROP USER u@localhost;
+DROP TABLE a, b;
+--source include/wait_until_count_sessions.inc

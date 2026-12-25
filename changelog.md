@@ -76,6 +76,10 @@
   log, the daemon refreshed the view although it had the change. Views store
   the position at which they were filled now. A view of an earlier version has
   none until its next `REFRESH MATERIALIZED VIEW`.
+- **The session that creates or refreshes a materialized view is in the process
+  list** with its user, host and statement. It was shown as "unauthenticated
+  user" without a text, or not at all, and its user could not `KILL` it without
+  the privilege for the sessions of others.
 - **Joins that read an `ENUM` column failed with "Out of memory"** (error
   1041): the parallel hash join could not read an `ENUM` column of its largest
   table. If the rows of such a join can not be read, the error log has the
