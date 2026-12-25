@@ -9992,6 +9992,13 @@ static bool make_join_query_block(JOIN *join, Item *cond) {
           if ((tab->table()->file->ha_table_flags() & HA_NO_INDEX_ACCESS) != 0)
             recheck_reason = DONT_RECHECK;
 
+          // Nor if a range for each row of the join is a scan for each row.
+          if (recheck_reason == NOT_FIRST_TABLE &&
+              (tab->table()->file->ha_table_flags() &
+               HA_NO_RANGE_RECHECK_IN_JOIN) != 0 &&
+              !tab->table()->force_index)
+            recheck_reason = DONT_RECHECK;
+
           if (tab->position()->sj_strategy == SJ_OPT_LOOSE_SCAN) {
             /*
               Semijoin loose scan has settled for a certain index-based access

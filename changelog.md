@@ -45,6 +45,10 @@
   1041): the parallel hash join could not read an `ENUM` column of its largest
   table. If the rows of such a join can not be read, the error log has the
   reason. For older versions: `SET warp_parallel_hash_join = OFF`.
+- **Joins on a range of an indexed column, and some joins with `LIMIT`, read
+  the large table once** and not again for each row of the other table ("Index
+  range scan ... re-planned for each iteration"). An index that is named with
+  `FORCE INDEX` is still used.
 
 ### New variables and status counters
 
