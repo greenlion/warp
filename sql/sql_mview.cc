@@ -2114,7 +2114,7 @@ bool all_base_tables_warp(THD *thd, const Mview_def &def, bool *all) {
 }
 
 /* The end of the binary log: file name without directories, offset */
-void binlog_end(std::string *file, ulonglong *position) {
+void binlog_end(std::string *file, uint64_t *position) {
   file->clear();
   *position = 0;
   if (!mysql_bin_log.is_open()) return;
@@ -2147,7 +2147,7 @@ bool populate(Internal_session *session, const Mview_def &def, bool empty,
                      qualified(def.state_db, def.state_name)))
       return true;
     std::string file;
-    ulonglong position = 0;
+    uint64_t position = 0;
     binlog_end(&file, &position);
     *writers_file = file;
     *writers_pos = position;
@@ -2865,6 +2865,9 @@ bool create_mview(THD *thd, Table_ref *view,
           "utf8mb4_bin NULL, binlog_pos bigint unsigned NULL) ENGINE=" +
           def.engine);
     }
+    /* the base tables are locked until the view is filled */
+    if (!(context != nullptr && context->no_populate))
+      binlog_end(&def.filled_file, &def.filled_pos);
     if (!failed)
       failed = commit_or_rollback(
           thd, store_definition(thd, def, build.user_columns) ||
@@ -3115,6 +3118,7 @@ bool Sql_cmd_refresh_mview::execute(THD *thd) {
 
   def.epoch = next_epoch(def.epoch);
   def.unfilled = false;
+  binlog_end(&def.filled_file, &def.filled_pos);
   bool failed;
   {
     Internal_session session(thd);

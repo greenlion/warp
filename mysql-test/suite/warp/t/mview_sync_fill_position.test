@@ -1,0 +1,101 @@
+--echo #
+--echo # WARP_MVIEW daemon: a view that was filled after a statement changed one
+--echo # of its base tables has the change.  The daemon, which reads the
+--echo # statement in the binary log later, does not fill the view again.
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP_MVIEW");
+--source suite/warp/include/mview_sync_wait.inc
+--let $refreshes = `SELECT VARIABLE_VALUE + 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'`
+
+--echo # the daemon is paused while the tables and the views are made
+SET GLOBAL warp_mview_enabled = OFF;
+CREATE TABLE d (id INT NOT NULL PRIMARY KEY, name VARCHAR(10)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE f (id INT NOT NULL PRIMARY KEY, d_id INT NOT NULL, v INT NOT NULL) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO d VALUES (1, 'one'), (2, 'two');
+INSERT INTO f VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+ALTER TABLE f ADD COLUMN w INT NOT NULL DEFAULT 5;
+--let $q_sum = SELECT d.name, SUM(f.v) AS s, COUNT(*) AS n FROM f JOIN d ON f.d_id = d.id GROUP BY d.name
+--let $q_join = SELECT f.id, f.v, f.w, d.name FROM f JOIN d ON f.d_id = d.id
+--let $q_nested = SELECT x.s, COUNT(*) AS n FROM (SELECT d_id, SUM(v) AS s FROM f GROUP BY d_id) x GROUP BY x.s
+eval CREATE MATERIALIZED VIEW mv_sum ENGINE=WARP AS $q_sum;
+eval CREATE MATERIALIZED VIEW mv_join ENGINE=WARP AS $q_join;
+eval CREATE MATERIALIZED VIEW mv_nested ENGINE=WARP AS $q_nested;
+--echo # changes after the views were made
+INSERT INTO f VALUES (4, 2, 40, 6);
+UPDATE f SET v = 11 WHERE id = 1;
+SET GLOBAL warp_mview_enabled = ON;
+--source suite/warp/include/mview_sync_wait.inc
+--let $mview = mv_sum
+--let $mview_select = $q_sum
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = mv_join
+--let $mview_select = $q_join
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = mv_nested
+--let $mview_select = $q_nested
+--source suite/warp/include/mview_sync_check.inc
+--sorted_result
+SELECT * FROM mv_sum;
+--sorted_result
+SELECT id, v, w, name FROM mv_join;
+--sorted_result
+SELECT * FROM mv_nested;
+--disable_query_log
+eval SELECT VARIABLE_VALUE - $refreshes AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--enable_query_log
+
+--echo # a statement after the views were filled: they are filled again
+--let $refreshes = `SELECT VARIABLE_VALUE + 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'`
+TRUNCATE TABLE f;
+--source suite/warp/include/mview_sync_wait.inc
+INSERT INTO f VALUES (7, 1, 70, 8);
+--source suite/warp/include/mview_sync_wait.inc
+--let $mview = mv_sum
+--let $mview_select = $q_sum
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = mv_join
+--let $mview_select = $q_join
+--source suite/warp/include/mview_sync_check.inc
+--sorted_result
+SELECT * FROM mv_sum;
+--sorted_result
+SELECT id, v, w, name FROM mv_join;
+--sorted_result
+SELECT * FROM mv_nested;
+--disable_query_log
+eval SELECT VARIABLE_VALUE - $refreshes > 0 AS refreshed FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--enable_query_log
+
+--echo # REFRESH after a statement that the daemon has not read
+SET GLOBAL warp_mview_enabled = OFF;
+--let $refreshes = `SELECT VARIABLE_VALUE + 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'`
+TRUNCATE TABLE f;
+INSERT INTO f VALUES (8, 2, 80, 9), (9, 1, 90, 9);
+REFRESH MATERIALIZED VIEW mv_sum;
+REFRESH MATERIALIZED VIEW mv_join;
+REFRESH MATERIALIZED VIEW mv_nested;
+INSERT INTO f VALUES (10, 2, 100, 9);
+SET GLOBAL warp_mview_enabled = ON;
+--source suite/warp/include/mview_sync_wait.inc
+--let $mview = mv_sum
+--let $mview_select = $q_sum
+--source suite/warp/include/mview_sync_check.inc
+--let $mview = mv_join
+--let $mview_select = $q_join
+--source suite/warp/include/mview_sync_check.inc
+--sorted_result
+SELECT * FROM mv_sum;
+--sorted_result
+SELECT id, v, w, name FROM mv_join;
+--sorted_result
+SELECT * FROM mv_nested;
+--disable_query_log
+eval SELECT VARIABLE_VALUE - $refreshes AS full_refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--enable_query_log
+
+DROP MATERIALIZED VIEW mv_nested;
+DROP MATERIALIZED VIEW mv_join;
+DROP MATERIALIZED VIEW mv_sum;
+DROP TABLE f, d;

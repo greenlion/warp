@@ -713,6 +713,10 @@ struct Changes {
   /// (DDL, or DML logged in statement format) changed: their views must be
   /// refreshed completely.
   std::set<std::string> refresh_tables;
+  /// For a table of refresh_tables that only statements changed: the end of
+  /// the last one in the binary log.  A view that was filled after it does
+  /// not have to be refreshed (Daemon::filled_after).
+  std::map<std::string, std::pair<std::string, my_off_t>> statement_ends;
   /// Changes that cannot be attributed to tables: refresh every view.
   bool refresh_all{false};
   size_t rows{0};
@@ -725,9 +729,21 @@ struct Changes {
   void clear() {
     tables.clear();
     refresh_tables.clear();
+    statement_ends.clear();
     refresh_all = false;
     rows = 0;
     bytes = 0;
+  }
+  /// The views of the table are refreshed, whenever they were filled.
+  void refresh_table(const std::string &key) {
+    refresh_tables.insert(key);
+    statement_ends.erase(key);
+  }
+  /// A statement that ends at a position changed the table.
+  void refresh_table(const std::string &key, const std::string &file,
+                     my_off_t pos) {
+    if (refresh_tables.insert(key).second || statement_ends.count(key))
+      statement_ends[key] = {file, pos};
   }
   /// Append the rows of a transaction, as transaction number `trx`.
   void merge(Changes *from, unsigned trx) {
@@ -753,8 +769,13 @@ struct Changes {
           to.rows.push_back(std::move(row));
       }
     }
-    refresh_tables.insert(from->refresh_tables.begin(),
-                          from->refresh_tables.end());
+    for (const std::string &key : from->refresh_tables) {
+      const auto end = from->statement_ends.find(key);
+      if (end == from->statement_ends.end())
+        refresh_table(key);
+      else
+        refresh_table(key, end->second.first, end->second.second);
+    }
     refresh_all = refresh_all || from->refresh_all;
     rows += from->rows;
     bytes += from->bytes;
@@ -1133,6 +1154,7 @@ class Daemon {
   bool row_is_after(const Row_change &row, int ordinal, my_off_t pos) const;
   bool read_view_position(size_t view, bool for_update, Sql_error *error);
   bool position_usable(size_t view) const;
+  bool filled_after(size_t view, const std::string &key) const;
   size_t rows_after_position(size_t view, bool with_trx = false) const;
   bool over_memory();
   bool could_stage() const;
@@ -2773,7 +2795,7 @@ void Daemon::undecodable(const std::string &key, const std::string &why) {
     trx.bytes -= table->second.bytes;
     trx.tables.erase(table);
   }
-  trx.refresh_tables.insert(key);
+  trx.refresh_table(key);
   if (logged_undecodable.insert(key).second)
     wmv_log(WARNING_LEVEL,
             "the row events of %s cannot be decoded (%s); its "
@@ -2984,7 +3006,11 @@ void Daemon::process_query(Query_log_event *ev) {
     const Tracked_table &table = entry.second;
     if (mentions_table(query, length, table.db, table.table, default_db) ||
         (drop_schema && mentions(query, length, table.db))) {
-      target.refresh_tables.insert(entry.first);
+      if (in_trx || reader == nullptr)
+        target.refresh_table(entry.first);
+      else
+        target.refresh_table(entry.first, linfo.log_file_name,
+                             reader->position());
       any = true;
     }
   }
@@ -3924,6 +3950,21 @@ bool Daemon::row_is_after(const Row_change &row, int ordinal,
   const int row_ordinal = trx_ordinals[row.trx];
   if (row_ordinal != ordinal) return row_ordinal > ordinal || row_ordinal < 0;
   return batch.trx_ends[row.trx].second > pos;
+}
+
+/* Was the view filled after the statements that changed the table?  They are
+   in the view then: a view is often created before the daemon has read the
+   CREATE TABLE of its tables, and to fill it again can take long. */
+bool Daemon::filled_after(size_t view, const std::string &key) const {
+  const Mview_def &def = views[view];
+  const auto end = batch.changes.statement_ends.find(key);
+  if (end == batch.changes.statement_ends.end() || def.filled_file.empty())
+    return false;
+  const int filled = file_ordinal(def.filled_file);
+  const int changed = file_ordinal(base_name(end->second.first));
+  if (filled < 0 || changed < 0) return false;
+  return changed < filled ||
+         (changed == filled && end->second.second <= def.filled_pos);
 }
 
 /* Read (and with for_update, lock) the position of an aggregate view */
@@ -5080,7 +5121,7 @@ void Daemon::cascade_publish(size_t view) {
   View_rt &v = rt[view];
   if (v.cascade_pending.empty() && !v.cascade_changed) return;
   const std::string key = table_key(views[view].db, views[view].name);
-  if (v.cascade_changed) batch.changes.refresh_tables.insert(key);
+  if (v.cascade_changed) batch.changes.refresh_table(key);
   if (!v.cascade_pending.empty()) {
     /* Every row counts, also one whose tracked columns are the same
        before and after: another column of it may have changed, and the
@@ -6503,12 +6544,13 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
   /* Views that depend on tables that DDL or undecodable rows changed, by
      the definitions that were current when the batch was read. */
   const std::set<std::string> &refresh_tables = batch.changes.refresh_tables;
-  std::set<std::string> refresh_views;
+  std::map<std::string, std::set<std::string>> refresh_views;
   for (size_t i = 0; i < views.size(); i++) {
     if (!rt[i].maintained && !rt[i].needs_refresh) continue;
-    for (const Mview_table &table : views[i].tables)
-      if (refresh_tables.count(table_key(table.db, table.table)))
-        refresh_views.insert(rt[i].name);
+    for (const Mview_table &table : views[i].tables) {
+      const std::string key = table_key(table.db, table.table);
+      if (refresh_tables.count(key)) refresh_views[rt[i].name].insert(key);
+    }
   }
 
   if (batch.reload || !registry_loaded ||
@@ -6593,12 +6635,18 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
     if (should_stop()) return Apply_result::STOP;
     if (!sv_enabled) return Apply_result::RESTART;
 
-    bool depends = batch.changes.refresh_all || refresh_views.count(v.name);
+    bool depends = batch.changes.refresh_all;
+    {
+      const auto before = refresh_views.find(v.name);
+      if (before != refresh_views.end())
+        for (const std::string &key : before->second)
+          if (!filled_after(i, key)) depends = true;
+    }
     bool bad_keys = false;
     size_t key_count = 0;
     for (const Mview_table &table : def.tables) {
       const std::string key = table_key(table.db, table.table);
-      if (refresh_tables.count(key)) depends = true;
+      if (refresh_tables.count(key) && !filled_after(i, key)) depends = true;
       auto sets = keys.find(key_set_id(table));
       if (sets != keys.end()) {
         if (sets->second.bad) bad_keys = true;

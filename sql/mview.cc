@@ -260,6 +260,11 @@ std::string mview_def_to_json(const Mview_def &def,
     w.Key("writers_pos");
     w.Uint64(def.writers_pos);
   }
+  if (!def.filled_file.empty()) {
+    put(&w, "filled_file", def.filled_file);
+    w.Key("filled_pos");
+    w.Uint64(def.filled_pos);
+  }
   if (!def.query_text.empty()) {
     put(&w, "query_text", def.query_text);
     put(&w, "query_db", def.query_db);
@@ -356,6 +361,14 @@ bool mview_def_from_dd(const char *db, const dd::Abstract_table &table,
       def->writers_pos = pos->value.GetUint64();
     else
       def->writers_file.clear();
+  }
+  (void)get(doc, "filled_file", &def->filled_file);
+  {
+    const auto pos = doc.FindMember("filled_pos");
+    if (pos != doc.MemberEnd() && pos->value.IsUint64())
+      def->filled_pos = pos->value.GetUint64();
+    else
+      def->filled_file.clear();
   }
   (void)get(doc, "query_text", &def->query_text);
   (void)get(doc, "query_db", &def->query_db);
