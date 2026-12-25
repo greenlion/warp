@@ -1,0 +1,108 @@
+--echo #
+--echo # The parallel hash join (warp_parallel_hash_join) could not read an ENUM
+--echo # column of the probe table: every join that read one, for a condition or
+--echo # for the select list, failed with "Out of memory".  Every query is run
+--echo # against the WARP tables (suffix w) and against InnoDB copies of them
+--echo # (suffix i) and the rows are compared.  The columns of the
+--echo # other types that are not stored as numbers are read too.
+--echo #
+
+call mtr.add_suppression("MY-015655");
+SET SESSION warp_parallel_join_min_rows = 0;
+SET SESSION cte_max_recursion_depth = 10000;
+
+CREATE TABLE f_w (id INT, k INT, e ENUM('a', 'b', 'c'), en ENUM('x', 'y') NOT NULL, st SET('p', 'q', 'r'),
+  bt BIT(9), y YEAR, j JSON, tx TEXT, vb VARBINARY(10), dc DECIMAL(10,2), tm TIME(3))
+  ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE d_w (k INT, g INT, e ENUM('c', 'b', 'a')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO f_w WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 3000)
+  SELECT x, 1 + x % 40, IF(x % 7 = 0, NULL, ELT(1 + x % 3, 'a', 'b', 'c')), ELT(1 + x % 2, 'x', 'y'),
+    IF(x % 5 = 0, NULL, x % 8), IF(x % 11 = 0, NULL, x % 512), IF(x % 9 = 0, NULL, 1970 + x % 50),
+    IF(x % 4 = 0, NULL, JSON_OBJECT('v', x)), IF(x % 6 = 0, NULL, CONCAT('t', x)),
+    IF(x % 8 = 0, NULL, CONCAT(CHAR(x % 3), 'b')), ROUND(x / 7, 2), SEC_TO_TIME(x) FROM s;
+INSERT INTO d_w WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 30)
+  SELECT x, x % 5, IF(x % 6 = 0, NULL, ELT(1 + x % 3, 'c', 'b', 'a')) FROM s;
+CREATE TABLE f_i LIKE f_w;
+CREATE TABLE d_i LIKE d_w;
+ALTER TABLE f_i ENGINE=InnoDB;
+ALTER TABLE d_i ENGINE=InnoDB;
+INSERT INTO f_i SELECT * FROM f_w;
+INSERT INTO d_i SELECT * FROM d_w;
+
+--echo # the join is done by the engine
+--replace_regex /  *\(cost=[^)]*\)//
+EXPLAIN FORMAT=TREE SELECT f.id, d.g FROM f_w f JOIN d_w d ON d.k = f.k WHERE f.e = 'a';
+SELECT f.id, f.e, f.en, d.g, d.e FROM f_w f JOIN d_w d ON d.k = f.k WHERE f.e = 'a' ORDER BY f.id LIMIT 3;
+
+--let $setting = 0
+while ($setting < 4)
+{
+  inc $setting;
+  if ($setting == 1) { let $set = warp_parallel_hash_join = 1, warp_star_aggregation = 1, warp_parallel_aggregation = 1; }
+  if ($setting == 2) { let $set = warp_parallel_hash_join = 1, warp_star_aggregation = 0, warp_parallel_aggregation = 0; }
+  if ($setting == 3) { let $set = warp_parallel_hash_join = 0, warp_star_aggregation = 1, warp_parallel_aggregation = 1; }
+  if ($setting == 4) { let $set = warp_parallel_hash_join = 0, warp_star_aggregation = 0, warp_parallel_aggregation = 0; }
+  --echo # $set
+  --disable_query_log
+  eval SET SESSION $set;
+  --enable_query_log
+  --let $checked = 0
+  --let $rows = 0
+  --let $k = 0
+  while ($k < 24)
+  {
+    inc $k;
+    --let $join = FROM f_TBL f JOIN d_TBL d ON d.k = f.k
+    --let $cols = f.id, d.g
+    if ($k == 1) { let $where = f.e = 'a'; }
+    if ($k == 2) { let $where = f.e <> 'a'; }
+    if ($k == 3) { let $where = f.e IN ('a', 'c'); }
+    if ($k == 4) { let $where = f.e NOT IN ('a', 'c'); }
+    if ($k == 5) { let $where = f.e BETWEEN 'a' AND 'b'; }
+    if ($k == 6) { let $where = f.e IS NULL; }
+    if ($k == 7) { let $where = f.e IS NOT NULL AND d.g = 2; }
+    if ($k == 8) { let $where = f.e = 2; }
+    if ($k == 9) { let $where = f.e > 1; }
+    if ($k == 10) { let $where = f.e = 'a' OR f.en = 'y'; }
+    if ($k == 11) { let $where = f.e = 'none'; }
+    if ($k == 12) { let $where = d.e = 'a'; }
+    if ($k == 13) { let $where = f.e = d.e; }
+    if ($k == 14) { let $where = f.st = 'p,q'; }
+    if ($k == 15) { let $where = f.bt <> 5; }
+    if ($k == 16) { let $where = f.y BETWEEN 1980 AND 1990; }
+    if ($k == 17) { let $where = f.j->'\$.v' < 100; }
+    if ($k == 18) { let $where = f.tx LIKE 't1%'; }
+    if ($k == 19) { let $where = f.vb = 0x0162; }
+    if ($k == 20)
+    {
+      let $where = f.id < 2000;
+      let $cols = f.id, d.g, f.e, f.en, f.e + 0 AS n, d.e AS de, f.st, f.bt + 0 AS b, f.y, f.j, f.tx, HEX(f.vb) AS h, f.dc, f.tm;
+    }
+    if ($k == 21) { let $where = f.e = 'b'; let $join = FROM d_TBL d STRAIGHT_JOIN f_TBL f ON d.k = f.k; }
+    if ($k == 22) { let $where = f.e = 'b'; let $join = FROM f_TBL f STRAIGHT_JOIN d_TBL d ON d.k = f.k; }
+    if ($k == 23) { let $where = f.e = 'b'; let $join = FROM f_TBL f LEFT JOIN d_TBL d ON d.k = f.k AND d.e = 'c'; }
+    if ($k == 24) { let $where = f.id > 5 GROUP BY f.e; let $cols = f.e, COUNT(*) AS n, SUM(d.g) AS s; }
+    --let $q = SELECT $cols $join WHERE $where
+    --disable_query_log
+    --disable_result_log
+    --let $wq = `SELECT REPLACE("$q", 'TBL', 'w')`
+    --let $iq = `SELECT REPLACE("$q", 'TBL', 'i')`
+    eval CREATE TABLE r_w ENGINE=InnoDB AS $wq;
+    eval CREATE TABLE r_i ENGINE=InnoDB AS $iq;
+    --enable_result_log
+    --let $diff = `SELECT (SELECT COUNT(*) FROM (SELECT * FROM r_w EXCEPT ALL SELECT * FROM r_i) a) + (SELECT COUNT(*) FROM (SELECT * FROM r_i EXCEPT ALL SELECT * FROM r_w) b)`
+    --let $rows = `SELECT $rows + COUNT(*) FROM r_w`
+    DROP TABLE r_w, r_i;
+    --enable_query_log
+    inc $checked;
+    if ($diff)
+    {
+      --echo MISMATCH of $wq: $diff rows differ
+    }
+  }
+  --echo $checked queries checked, $rows rows
+}
+
+SET SESSION warp_parallel_hash_join = DEFAULT, warp_star_aggregation = DEFAULT, warp_parallel_aggregation = DEFAULT;
+SET SESSION warp_parallel_join_min_rows = DEFAULT;
+DROP TABLE f_w, d_w, f_i, d_i;

@@ -31,6 +31,10 @@
   table had a condition, when the key came from an outer join, when a derived
   table with `GROUP BY` was joined, or when the engine joined through an index
   lookup. Joins with `=` were not affected.
+- **Joins that read an `ENUM` column failed with "Out of memory"** (error
+  1041): the parallel hash join could not read an `ENUM` column of its largest
+  table. If the rows of such a join can not be read, the error log has the
+  reason. For older versions: `SET warp_parallel_hash_join = OFF`.
 
 ### New variables and status counters
 
