@@ -69,6 +69,12 @@ namespace {
   Invokes the handler interface for the storage engine, the
   `handler::commit_by_xid` function.
 
+  An engine that returns `XAER_RMERR` could not commit its part of the
+  transaction and has rolled it back: the transaction is over in that engine.
+  The error is raised for the statement, but it's not a failure of the
+  function: the XA COMMIT may be in the binary log already, so the other
+  engines must commit and the transaction must not stay prepared in the server.
+
   @param thd The `THD` session object within which the command is being
              executed.
   @param plugin The `plugin_ref` object associated with the given storage
@@ -188,6 +194,11 @@ bool commit_one_ht(THD *, plugin_ref plugin, void *arg) {
   if (ht->commit_by_xid != nullptr && ht->state == SHOW_OPTION_YES &&
       ht->recover != nullptr) {
     xa_status_code ret = ht->commit_by_xid(ht, static_cast<XID *>(arg));
+
+    if (ret == XAER_RMERR) {
+      my_error(ER_XAER_RMERR, MYF(0));
+      return false;
+    }
 
     if (ret != XA_OK &&
         ret != XAER_NOTA  // XAER_NOTA is an expected result since it's not

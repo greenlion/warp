@@ -28,6 +28,8 @@
   values**: a `FLOAT` was rounded to 6 digits, a `DOUBLE` could differ in its
   last digits. New rows are exact. The lost digits can not be restored, also
   not by `OPTIMIZE TABLE`: load the data again to correct it.
+- **Replace `mysqld` and the plugins together**: the fixes of the joins on a
+  range and of `XA COMMIT` are in the server.
 
 ### Bug fixes
 
@@ -49,6 +51,12 @@
   the large table once** and not again for each row of the other table ("Index
   range scan ... re-planned for each iteration"). An index that is named with
   `FORCE INDEX` is still used.
+- **`XA COMMIT` of a transaction whose WARP log is missing or truncated**
+  (`ER_XAER_RMERR`) ends the transaction. It stayed in `XA RECOVER` until the
+  server was restarted, and a second `XA COMMIT` was written to the binary log
+  with the same GTID, after which the server did not start after a crash. None
+  of the WARP changes are applied, the other engines commit their part, and
+  the XID is free.
 
 ### New variables and status counters
 

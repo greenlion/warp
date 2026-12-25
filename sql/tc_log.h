@@ -53,7 +53,10 @@ namespace trx_coordinator {
                True by default, otherwise, does not execute the
                after_commit hook in the function.
 
-  @return false if execution succeeded, true otherwise.
+  @return false if the transaction ended in all storage engines, true
+          otherwise. When a storage engine rolled its part back instead of
+          committing it (`XAER_RMERR`), false is returned and the error is in
+          the diagnostics area of `thd`.
  */
 bool commit_detached_by_xid(THD *thd, bool run_after_commit = true);
 /**

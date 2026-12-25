@@ -522,7 +522,8 @@ static void warp_xa_recover(warp_global_data *state) {
    set in the delete bitmap, and its bit in the commit bitmap.  Or it is
    rolled back: its rows stay invisible.  Returns 0 if the XID is not the
    XID of a transaction that is in doubt, 1 when it is done, -1 if it
-   failed. */
+   failed, -2 if it was to be committed and was rolled back instead (its
+   transaction log is damaged): it is over. */
 static int warp_xa_end_by_xid(XID *xid, bool commit) {
   warp_xa_record rec;
   {
@@ -556,9 +557,9 @@ static int warp_xa_end_by_xid(XID *xid, bool commit) {
      versions of an updated row, for example).  Nothing of it is applied: it
      ends as if rolled back, and XA COMMIT fails (XAER_RMERR, "check your
      data for consistency").  It cannot stay prepared: the server has
-     written the XA COMMIT to the binary log and committed the other
-     engines already, and an XA ROLLBACK after it would make a binary log
-     that crash recovery rejects. */
+     written the XA COMMIT to the binary log already and commits the other
+     engines, and a second XA COMMIT or an XA ROLLBACK after it would make a
+     binary log that crash recovery rejects. */
   bool discarded = false;
   std::vector<uint64_t> to_delete;
   if(commit && (rec.flags & WARP_XA_HAS_DELETES) != 0) {
@@ -635,7 +636,8 @@ static int warp_xa_end_by_xid(XID *xid, bool commit) {
   sql_print_information("WARP: the transaction %llu that was prepared %s %s",
                         (unsigned long long)rec.trx_id, ok ? "was" : "could not be",
                         commit ? "committed" : "rolled back");
-  return ok && !discarded ? 1 : -1;
+  if(!ok) return -1;
+  return discarded ? -2 : 1;
 }
 
 /* the XIDs of the transactions and of the DDL statements that are in doubt:
@@ -672,11 +674,15 @@ static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *
   return (int)count;
 }
 
-/* the rows first: the DDL statement removes directories */
+/* the rows first: the DDL statement removes directories.  XAER_RMERR says
+   that the transaction was rolled back and is over: the server forgets it
+   (trx_coordinator::commit_detached_by_xid).  One that could not be ended is
+   still prepared on disk: XAER_RMFAIL. */
 static xa_status_code warp_end_by_xid(XID *xid, bool commit) {
   const int rows = warp_xa_end_by_xid(xid, commit);
   const xa_status_code ddl = warp_ddl_end_by_xid(xid, commit);
-  if(rows < 0 || ddl == XAER_RMERR) return XAER_RMERR;
+  if(rows == -1 || ddl == XAER_RMERR) return XAER_RMFAIL;
+  if(rows == -2) return XAER_RMERR;
   if(rows == 0 && ddl == XAER_NOTA) return XAER_NOTA;
   return XA_OK;
 }

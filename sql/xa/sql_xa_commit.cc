@@ -280,6 +280,11 @@ bool Sql_cmd_xa_commit::process_detached_xa_commit(THD *thd) {
   this->cleanup_context(thd,
                         result == TC_LOG::enum_result::RESULT_SUCCESS);
 
+  // The XA COMMIT is complete, the transaction isn't prepared any longer, but
+  // a storage engine may have rolled its part back instead of committing it
+  // (see `trx_coordinator::commit_detached_by_xid`): report it to the user.
+  if (thd->is_error()) this->m_result = true;
+
   return this->m_result;
 }
 
