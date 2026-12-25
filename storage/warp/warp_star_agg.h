@@ -233,6 +233,71 @@ struct warp_star_dkey_hash {
   }
 };
 
+/* The blocks of many groups by their number: an open addressing table of
+   indexes, and the blocks in pieces that stay where they are.  A group of two
+   sums takes about 100 bytes. */
+struct warp_star_table {
+  static constexpr size_t PIECE = 1024;
+  size_t width = 0;
+  std::vector<uint32_t> slots;       // the index of a group plus one, 0: free
+  std::vector<uint64_t> gids;
+  std::vector<std::unique_ptr<warp_i128[]>> pieces;
+
+  static inline uint64_t hash_of(uint64_t gid) {
+    uint64_t h = gid * 0x9E3779B97F4A7C15ULL;
+    return h ^ (h >> 32);
+  }
+  size_t size() const { return gids.size(); }
+  warp_i128 *at(size_t index) const { return &pieces[index / PIECE][(index % PIECE) * width]; }
+  /* the block of the group, of zeros if it is new */
+  inline warp_i128 *find_or_add(uint64_t gid) {
+    if((gids.size() + 1) * 4 > slots.size() * 3) grow();
+    const size_t mask = slots.size() - 1;
+    for(size_t i = hash_of(gid) & mask;; i = (i + 1) & mask) {
+      if(slots[i] == 0) return add(i, gid);
+      if(gids[slots[i] - 1] == gid) return at(slots[i] - 1);
+    }
+  }
+  /* without the groups; the memory of the pieces is kept for the next ones */
+  void clear() {
+    std::fill(slots.begin(), slots.end(), 0);
+    gids.clear();
+  }
+
+ private:
+  void grow() {
+    std::vector<uint32_t> larger(slots.empty() ? 1024 : slots.size() * 2, 0);
+    const size_t mask = larger.size() - 1;
+    for(size_t k = 0; k < gids.size(); ++k) {
+      size_t i = hash_of(gids[k]) & mask;
+      while(larger[i] != 0) i = (i + 1) & mask;
+      larger[i] = (uint32_t)(k + 1);
+    }
+    slots.swap(larger);
+  }
+  warp_i128 *add(size_t slot, uint64_t gid) {
+    const size_t index = gids.size();
+    if(index >= UINT32_MAX - 1) throw std::bad_alloc();
+    if(index / PIECE == pieces.size()) {
+      pieces.emplace_back(new warp_i128[PIECE * width]);
+    }
+    gids.push_back(gid);
+    slots[slot] = (uint32_t)(index + 1);
+    warp_i128 *block = at(index);
+    std::fill(block, block + width, 0);
+    return block;
+  }
+};
+
+/* The groups of all the workers, if they are many: there is one block per
+   group, not one per group and worker. */
+struct warp_star_shared {
+  static constexpr size_t SHARDS = 256;
+  std::mutex mutex[SHARDS];
+  warp_star_table table[SHARDS];
+  static inline size_t shard_of(uint64_t gid) { return warp_star_table::hash_of(gid) >> 56; }
+};
+
 /* Sums per group; a flat array for few groups, a hash table for many.  The
    block of a group is: the sums, the number of values that were not NULL
    for every sum, the number of rows. */
@@ -241,7 +306,7 @@ struct warp_star_acc {
   uint64_t groups = 0;
   bool flat = true;
   std::vector<warp_i128> block;                                  // flat
-  std::unordered_map<uint64_t, std::vector<warp_i128>> hash;     // not flat
+  warp_star_table hash;                                          // not flat
   std::vector<int> extreme;      // per sum: 0 adds, 1 keeps the minimum, 2 the maximum
   bool distinct = false;                                         // keyed by warp_star_dkey
   std::unordered_map<warp_star_dkey, std::vector<warp_i128>, warp_star_dkey_hash> dhash;
@@ -257,11 +322,7 @@ struct warp_star_acc {
     if(flat) {
       return &block[gid * width()];
     }
-    auto &v = hash[gid];
-    if(v.empty()) {
-      v.assign(width(), 0);
-    }
-    return v.data();
+    return hash.find_or_add(gid);
   }
   /* adds the block of another accumulator */
   void add_block(warp_i128 *dst, const warp_i128 *src) const {
@@ -284,9 +345,28 @@ struct warp_star_acc {
     groups = groups_arg;
     distinct = distinct_arg;
     flat = !distinct && groups_arg * (2 * nsums_arg + 1) <= (1ULL << 20);
+    hash.width = width();
     if(flat) {
       block.assign(groups * width(), 0);
     }
+  }
+  /* The groups go to the shared ones.  Stops early if the statement is killed
+     (it has no result then). */
+  void share(warp_star_shared *shared, THD *thd) {
+    std::vector<std::vector<uint32_t>> by_shard(warp_star_shared::SHARDS);
+    for(size_t i = 0; i < hash.size(); ++i) {
+      by_shard[warp_star_shared::shard_of(hash.gids[i])].push_back((uint32_t)i);
+    }
+    for(size_t s = 0; s < warp_star_shared::SHARDS && !thd_killed(thd); ++s) {
+      if(by_shard[s].empty()) continue;
+      std::lock_guard<std::mutex> guard(shared->mutex[s]);
+      warp_star_table &to = shared->table[s];
+      to.width = width();
+      for(uint32_t i : by_shard[s]) {
+        add_block(to.find_or_add(hash.gids[i]), hash.at(i));
+      }
+    }
+    hash.clear();
   }
   /* the block of the group, the row is counted */
   inline warp_i128 *row(uint64_t gid) {
@@ -294,11 +374,7 @@ struct warp_star_acc {
     if(flat) {
       b = &block[gid * width()];
     } else {
-      auto &v = hash[gid];
-      if(v.empty()) {
-        v.assign(width(), 0);
-      }
-      b = v.data();
+      b = hash.find_or_add(gid);
     }
     b[2 * nsums] += 1;
     return b;
@@ -311,13 +387,17 @@ struct warp_star_acc {
     v[2 * nsums] += 1;
     return v.data();
   }
-  void merge(warp_star_acc &other) {
+  /* returns false if the statement was killed: with many groups this takes long */
+  bool merge(warp_star_acc &other, THD *thd) {
+    size_t n = 0;
+    const auto stop = [&n, thd]() { return (++n & 0xFFFF) == 0 && thd_killed(thd); };
     if(other.overflow) {
       overflow = true;
       overflow_sum = other.overflow_sum;
     }
     if(distinct) {
       for(auto &entry : other.dhash) {
+        if(stop()) return false;
         auto &v = dhash[entry.first];
         if(v.empty()) {
           v.assign(width(), 0);
@@ -328,15 +408,8 @@ struct warp_star_acc {
       for(size_t g = 0; g * width() < block.size(); ++g) {
         add_block(&block[g * width()], &other.block[g * width()]);
       }
-    } else {
-      for(auto &entry : other.hash) {
-        auto &v = hash[entry.first];
-        if(v.empty()) {
-          v.assign(width(), 0);
-        }
-        add_block(v.data(), entry.second.data());
-      }
     }
+    return true;
   }
 };
 
@@ -383,6 +456,14 @@ struct warp_star_agg {
   /* the result */
   std::vector<warp_star_result_row> rows;
   size_t pos = 0;
+  /* many groups: the rows are made from them when MySQL reads them */
+  std::unique_ptr<warp_star_shared> many;
+  size_t many_shard = 0, many_index = 0;
+  warp_star_result_row many_row;
+  /* a row of a group from its block */
+  void make_row(uint64_t gid, const warp_i128 *block, warp_star_result_row *row) const;
+  /* the next row of the result, a nil pointer after the last one */
+  const warp_star_result_row *next_row();
   bool computed = false;
 
   ~warp_star_agg();
@@ -2061,6 +2142,37 @@ static bool warp_star_partition(warp_star_agg &plan, ibis::part *part,
   return true;
 }
 
+void warp_star_agg::make_row(uint64_t gid, const warp_i128 *block, warp_star_result_row *row) const {
+  const size_t nsums = sums.size();
+  row->codes.resize(dims.size());
+  for(size_t d = 0; d < dims.size(); ++d) {
+    row->codes[d] = (uint32_t)((gid / dims[d].stride) % dims[d].ncodes);
+  }
+  row->sums.assign(block, block + nsums);
+  row->counts.assign(block + nsums, block + 2 * nsums);
+  row->rows = block[2 * nsums];
+  row->is_null.resize(nsums);
+  for(size_t m = 0; m < nsums; ++m) {
+    row->is_null[m] = block[nsums + m] == 0 && sums[m].kind != warp_star_sum::COUNT;
+  }
+}
+
+const warp_star_result_row *warp_star_agg::next_row() {
+  if(!many) {
+    return pos < rows.size() ? &rows[pos++] : nullptr;
+  }
+  for(; many_shard < warp_star_shared::SHARDS; ++many_shard, many_index = 0) {
+    warp_star_table &table = many->table[many_shard];
+    if(many_index < table.size()) {
+      make_row(table.gids[many_index], table.at(many_index), &many_row);
+      ++many_index;
+      return &many_row;
+    }
+    table = warp_star_table();   // these groups are read
+  }
+  return nullptr;
+}
+
 /* Computes the groups.  Returns false and sets *error if it can not. */
 static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
   THD *thd = plan.thd;
@@ -2142,6 +2254,11 @@ static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
   for(auto &acc : accs) {
     acc.init(plan.sums.size(), groups, !plan.dcols.empty(), plan.extreme);
   }
+  plan.many.reset();
+  plan.many_shard = plan.many_index = 0;
+  if(!accs[0].flat && !accs[0].distinct) {
+    plan.many.reset(new warp_star_shared);
+  }
   std::atomic<size_t> next(0);
   std::atomic<bool> failed(false);
   std::mutex error_mutex;
@@ -2172,7 +2289,15 @@ static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
           failed = true;
           break;
         }
+        /* a few groups that every partition has are kept by the worker */
+        if(plan.many && accs[id].hash.size() > 65536) {
+          accs[id].share(plan.many.get(), thd);
+        }
         warp_release_partition(work[k]->currentDataDir());
+      }
+      if(plan.many && !failed.load()) {
+        accs[id].share(plan.many.get(), thd);
+        accs[id].hash = warp_star_table();
       }
     } catch(const std::exception &e) {
       std::lock_guard<std::mutex> guard(error_mutex);
@@ -2218,43 +2343,45 @@ static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
     *error = first_error;
     return false;
   }
+  if(plan.many) {
+    return true;   // the rows are made when they are read
+  }
   for(size_t id = 1; id < workers; ++id) {
-    accs[0].merge(accs[id]);
+    if(!accs[0].merge(accs[id], thd)) {
+      *error = "interrupted";
+      return false;
+    }
+    accs[id] = warp_star_acc();   // the groups of a worker can need much memory
   }
 
   /* one row per group that has rows */
   const size_t nsums = plan.sums.size();
   auto emit = [&](uint64_t gid, const warp_i128 *block) {
     warp_star_result_row row;
-    row.codes.resize(plan.dims.size());
-    for(size_t d = 0; d < plan.dims.size(); ++d) {
-      row.codes[d] = (uint32_t)((gid / plan.dims[d].stride) % plan.dims[d].ncodes);
-    }
-    row.sums.assign(block, block + nsums);
-    row.counts.assign(block + nsums, block + 2 * nsums);
-    row.rows = block[2 * nsums];
-    row.is_null.resize(nsums);
-    for(size_t m = 0; m < nsums; ++m) {
-      row.is_null[m] = block[nsums + m] == 0 && plan.sums[m].kind != warp_star_sum::COUNT;
-    }
+    plan.make_row(gid, block, &row);
     plan.rows.push_back(std::move(row));
   };
+  size_t emitted = 0;
+  const auto stop = [&]() { return (++emitted & 0xFFFF) == 0 && thd_killed(thd); };
+  bool killed = false;
   if(accs[0].distinct) {
     for(auto &entry : accs[0].dhash) {
+      if((killed = stop())) break;
       emit(entry.first.gid, entry.second.data());
       plan.rows.back().dkey = entry.first;
     }
   } else if(accs[0].flat) {
     for(uint64_t g = 0; g < groups; ++g) {
+      if((killed = stop())) break;
       const warp_i128 *block = &accs[0].block[g * accs[0].width()];
       if(block[2 * nsums] != 0) {
         emit(g, block);
       }
     }
-  } else {
-    for(auto &entry : accs[0].hash) {
-      emit(entry.first, entry.second.data());
-    }
+  }
+  if(killed) {
+    *error = "interrupted";
+    return false;
   }
   return true;
 }
@@ -2330,12 +2457,16 @@ bool ha_warp::star_agg_run() {
 
 int ha_warp::star_agg_next(uchar *) {
   warp_star_agg &plan = *star_agg;
-  if(plan.pos >= plan.rows.size()) {
+  if(thd_killed(plan.thd)) {
+    return HA_ERR_QUERY_INTERRUPTED;
+  }
+  const warp_star_result_row *next = plan.next_row();
+  if(next == nullptr) {
     warp_star_now_plan = nullptr;
     warp_star_now_row = nullptr;
     return HA_ERR_END_OF_FILE;
   }
-  const warp_star_result_row &row = plan.rows[plan.pos++];
+  const warp_star_result_row &row = *next;
   for(size_t d = 0; d < plan.dims.size(); ++d) {
     warp_star_dim &dim = plan.dims[d];
     if(!dim.group_fields.empty()) {

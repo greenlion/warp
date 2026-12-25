@@ -32,6 +32,10 @@
   share the rows of the tables that the first table is joined to, a string of
   these rows takes the space of its value and not of its column, and the
   generated `mv$row_id` is not locked and remembered for every row.
+- **Star aggregation of many groups takes less memory**: the threads add their
+  groups to one table instead of keeping a copy each, and the rows of the
+  result are made when they are read. 5.6 million groups with 8 threads: less
+  than 2 GB instead of more than 4 GB until the groups are ready.
 - **`KILL` ends more statements early**: rows that a killed `INSERT ... SELECT`
   or `CREATE MATERIALIZED VIEW` has buffered are not written any more, and the
   aggregations stop while the groups of the threads are merged.
