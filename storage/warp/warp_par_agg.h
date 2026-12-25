@@ -191,6 +191,7 @@ struct warp_pa_plan {
      column has one of them are grouped.  A bit per value from semi_min. */
   int semi_slot = -1;                 // the column of the keys, in cols
   bool semi_active = false;
+  bool semi_null = false;             // the keys are compared with <=>: the rows that are NULL are grouped too
   int64_t semi_min = 0;
   uint64_t semi_range = 0;
   std::vector<uint64_t> semi_bits;
@@ -1436,7 +1437,8 @@ static void warp_pa_slice(const warp_pa_plan &plan, const std::vector<warp_pa_lo
     }
     if(plan.semi_active) {
       const warp_pa_loaded &kl = loaded[plan.semi_slot];
-      if((kl.has_nulls && kl.nulls.get(row) != 0) || !plan.semi_has(kl.ints.get(row))) {
+      const bool is_null = kl.has_nulls && kl.nulls.get(row) != 0;
+      if(is_null ? !plan.semi_null : !plan.semi_has(kl.ints.get(row))) {
         continue;
       }
     }
@@ -2161,6 +2163,7 @@ int ha_warp::pa_run() {
   plan.semi_slot = -1;
   semi_pick();
   if(semi_in) {
+    plan.semi_null = semi_in->null_safe;
     for(size_t i = 0; i < plan.cols.size(); ++i) {
       if(plan.cols[i].field == semi_in->inner_col && plan.cols[i].kind == PA_INT &&
          std::find(plan.key_cols.begin(), plan.key_cols.end(), (int)i) != plan.key_cols.end()) {

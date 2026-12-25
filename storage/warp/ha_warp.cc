@@ -6261,8 +6261,9 @@ static bool warp_has_inner_nested_loop_table(AccessPath *root_path,
    inner_field is a column of the table that the scan reads, outer_field a
    column of the other table, they are equal in the rows of the join that the
    scan is read for.  The keys that the other table has are known when the
-   scan starts (ha_warp::semi_pick). */
-static void warp_add_semi_candidate(ha_warp *inner_handler, Field *inner_field, Field *outer_field) {
+   scan starts (ha_warp::semi_pick).  null_safe: they are compared with <=>,
+   the rows that are NULL are rows of the join too. */
+static void warp_add_semi_candidate(ha_warp *inner_handler, Field *inner_field, Field *outer_field, bool null_safe) {
   auto integer = [](Field *f) {
     switch(f->real_type()) {
       case MYSQL_TYPE_TINY:
@@ -6292,6 +6293,7 @@ static void warp_add_semi_candidate(ha_warp *inner_handler, Field *inner_field, 
   for(const auto &known : inner_handler->semi_candidates) {
     if(known->outer_table == outer_field->table && known->outer_col == outer_field->field_index() &&
        known->inner_col == inner_field->field_index()) {
+      known->null_safe = known->null_safe || null_safe;
       return;
     }
   }
@@ -6300,6 +6302,7 @@ static void warp_add_semi_candidate(ha_warp *inner_handler, Field *inner_field, 
   semi->outer_col = outer_field->field_index();
   semi->inner_table = inner_field->table;
   semi->inner_col = inner_field->field_index();
+  semi->null_safe = null_safe;
   inner_handler->semi_candidates.push_back(semi);
   warp_semi_registry.push_back(semi);
 }
@@ -6512,7 +6515,7 @@ static void warp_derived_keys_of_nested_loop(AccessPath *path) {
     /* a key that is NULL finds no row, unless the key is compared with <=>
        (the lookup is then not marked as one that rejects NULL): a column
        that has no NULL is the same for both */
-    if(scan_field->is_nullable() && (ref->null_rejecting & ((key_part_map)1 << k)) == 0) {
+    if(warp_ref_matches_null(ref, k)) {
       continue;
     }
     for(TABLE *scan_table : scans) {
@@ -6689,7 +6692,8 @@ static void warp_try_semi_keys(THD *thd, AccessPath *root, JOIN *join) {
         Field *f0 = down_cast<Item_field *>(eq->arguments()[0]->real_item())->field;
         Field *f1 = down_cast<Item_field *>(eq->arguments()[1]->real_item())->field;
         if(f0 == nullptr || f1 == nullptr) continue;
-        warp_add_semi_candidate(build_handler, f0->table == build_table ? f0 : f1, f0->table == build_table ? f1 : f0);
+        warp_add_semi_candidate(build_handler, f0->table == build_table ? f0 : f1, f0->table == build_table ? f1 : f0,
+                                eq->functype() != Item_func::EQ_FUNC);
       }
       return false;
     }
@@ -6712,7 +6716,12 @@ static void warp_try_semi_keys(THD *thd, AccessPath *root, JOIN *join) {
     }
     AccessPath *table_path = inner->materialize().table_path;
     TABLE *derived = nullptr;
-    std::vector<std::pair<Field *, Field *>> pairs;   // (column of the derived table, column of another table)
+    struct key_pair {
+      Field *first;       // column of the derived table
+      Field *second;      // column of another table
+      bool null_safe;     // compared with <=>
+    };
+    std::vector<key_pair> pairs;
     if(table_path != nullptr && (table_path->type == AccessPath::REF || table_path->type == AccessPath::EQ_REF)) {
       const bool is_ref = table_path->type == AccessPath::REF;
       derived = is_ref ? table_path->ref().table : table_path->eq_ref().table;
@@ -6721,7 +6730,8 @@ static void warp_try_semi_keys(THD *thd, AccessPath *root, JOIN *join) {
         for(uint k = 0; k < ref->key_parts; ++k) {
           Item *value = ref->items[k]->real_item();
           if(value->type() == Item::FIELD_ITEM) {
-            pairs.push_back({derived->key_info[ref->key].key_part[k].field, down_cast<Item_field *>(value)->field});
+            pairs.push_back({derived->key_info[ref->key].key_part[k].field, down_cast<Item_field *>(value)->field,
+                             warp_ref_matches_null(ref, k)});
           }
         }
       }
@@ -6741,8 +6751,8 @@ static void warp_try_semi_keys(THD *thd, AccessPath *root, JOIN *join) {
           Field *lf = down_cast<Item_field *>(left)->field;
           Field *rf = down_cast<Item_field *>(right)->field;
           if(lf != nullptr && rf != nullptr) {
-            if(lf->table == derived && rf->table != derived) pairs.push_back({lf, rf});
-            else if(rf->table == derived && lf->table != derived) pairs.push_back({rf, lf});
+            if(lf->table == derived && rf->table != derived) pairs.push_back({lf, rf, false});
+            else if(rf->table == derived && lf->table != derived) pairs.push_back({rf, lf, false});
           }
         }
       }
@@ -6754,7 +6764,7 @@ static void warp_try_semi_keys(THD *thd, AccessPath *root, JOIN *join) {
         ha_warp *source_handler = nullptr;
         const bool resolved = warp_derived_source(operand, pair.first, &source_field, &source_handler);
         if(resolved) {
-          warp_add_semi_candidate(source_handler, source_field, pair.second);
+          warp_add_semi_candidate(source_handler, source_field, pair.second, pair.null_safe);
         }
       }
     }
@@ -7605,6 +7615,24 @@ bool ha_warp::derived_keys_of(const std::shared_ptr<warp_semi_in> &candidate, st
 }
 
 bool ha_warp::semi_keys_of(const std::shared_ptr<warp_semi_in> &candidate, std::vector<int64_t> *keys_out, uint64_t max_keys) {
+  if(!semi_values_of(candidate, keys_out, max_keys)) {
+    return false;
+  }
+  /* a <=> b: the rows that are NULL are needed too if the other column can be
+     NULL in a row of the join (also a row that an outer join made, which no
+     partition has).  A NULL is stored as 0. */
+  if(candidate->null_safe) {
+    auto zero = std::lower_bound(keys_out->begin(), keys_out->end(), (int64_t)0);
+    if(zero == keys_out->end() || *zero != 0) {
+      keys_out->insert(zero, 0);
+    }
+  }
+  return true;
+}
+
+/* the values that the column has in the rows of the other table, ascending and
+   unique (whether a NULL is one of them, as 0, depends on how they are read) */
+bool ha_warp::semi_values_of(const std::shared_ptr<warp_semi_in> &candidate, std::vector<int64_t> *keys_out, uint64_t max_keys) {
   if(candidate->derived_path != nullptr) {
     return derived_keys_of(candidate, keys_out, max_keys);
   }
@@ -8014,6 +8042,12 @@ int ha_warp::append_column_filter(const Item *cond,
       
       // only support equijoin right now
       if(!is_eq) {
+        return 0;
+      }
+      /* a <=> b is true for two NULLs: the join pushdown leaves out the rows
+         of the dimension table that are NULL, and with them the rows of the
+         fact table that match them.  MySQL makes such a join. */
+      if(tmp->functype() == Item_func::Functype::EQUAL_FUNC) {
         return 0;
       }
       // not in an OR: the other branches have rows of the join as well
