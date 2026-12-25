@@ -71,6 +71,11 @@
 - **The server crashed when the FastBit cache was full while the rows of a
   parallel hash join were read.** The statement now fails with "Out of memory"
   (error 1041).
+- **Views were filled twice**: when a materialized view was created before the
+  daemon had read the last DDL statement on one of its tables in the binary
+  log, the daemon refreshed the view although it had the change. Views store
+  the position at which they were filled now. A view of an earlier version has
+  none until its next `REFRESH MATERIALIZED VIEW`.
 - **Joins that read an `ENUM` column failed with "Out of memory"** (error
   1041): the parallel hash join could not read an `ENUM` column of its largest
   table. If the rows of such a join can not be read, the error log has the

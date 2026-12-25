@@ -233,6 +233,12 @@ struct Mview_def {
   /// it read past this position must fill the view again.
   std::string writers_file;
   uint64_t writers_pos{0};
+  /// The end of the binary log when CREATE or REFRESH filled the view, with
+  /// the base tables locked: every statement on them before it is in the
+  /// view.  Empty when it is not known (the view was filled by an older
+  /// version, or without a binary log).
+  std::string filled_file;
+  uint64_t filled_pos{0};
   /// Table instances in FROM-clause order.
   std::vector<Mview_table> tables;
   /// Index into tables of the root instance (join views).

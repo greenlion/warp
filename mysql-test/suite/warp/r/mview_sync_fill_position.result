@@ -1,0 +1,85 @@
+#
+# WARP_MVIEW daemon: a view that was filled after a statement changed one
+# of its base tables has the change.  The daemon, which reads the
+# statement in the binary log later, does not fill the view again.
+#
+call mtr.add_suppression("WARP_MVIEW");
+# the daemon is paused while the tables and the views are made
+SET GLOBAL warp_mview_enabled = OFF;
+CREATE TABLE d (id INT NOT NULL PRIMARY KEY, name VARCHAR(10)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE f (id INT NOT NULL PRIMARY KEY, d_id INT NOT NULL, v INT NOT NULL) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO d VALUES (1, 'one'), (2, 'two');
+INSERT INTO f VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+ALTER TABLE f ADD COLUMN w INT NOT NULL DEFAULT 5;
+CREATE MATERIALIZED VIEW mv_sum ENGINE=WARP AS SELECT d.name, SUM(f.v) AS s, COUNT(*) AS n FROM f JOIN d ON f.d_id = d.id GROUP BY d.name;
+CREATE MATERIALIZED VIEW mv_join ENGINE=WARP AS SELECT f.id, f.v, f.w, d.name FROM f JOIN d ON f.d_id = d.id;
+CREATE MATERIALIZED VIEW mv_nested ENGINE=WARP AS SELECT x.s, COUNT(*) AS n FROM (SELECT d_id, SUM(v) AS s FROM f GROUP BY d_id) x GROUP BY x.s;
+# changes after the views were made
+INSERT INTO f VALUES (4, 2, 40, 6);
+UPDATE f SET v = 11 WHERE id = 1;
+SET GLOBAL warp_mview_enabled = ON;
+mv_sum: 2 rows, 0 missing, 0 extra
+mv_join: 4 rows, 0 missing, 0 extra
+mv_nested: 2 rows, 0 missing, 0 extra
+SELECT * FROM mv_sum;
+name	s	n
+one	31	2
+two	70	2
+SELECT id, v, w, name FROM mv_join;
+id	v	w	name
+1	11	5	one
+2	20	5	one
+3	30	5	two
+4	40	6	two
+SELECT * FROM mv_nested;
+s	n
+31	1
+70	1
+full_refreshes
+0
+# a statement after the views were filled: they are filled again
+TRUNCATE TABLE f;
+INSERT INTO f VALUES (7, 1, 70, 8);
+mv_sum: 1 rows, 0 missing, 0 extra
+mv_join: 1 rows, 0 missing, 0 extra
+SELECT * FROM mv_sum;
+name	s	n
+one	70	1
+SELECT id, v, w, name FROM mv_join;
+id	v	w	name
+7	70	8	one
+SELECT * FROM mv_nested;
+s	n
+70	1
+refreshed
+1
+# REFRESH after a statement that the daemon has not read
+SET GLOBAL warp_mview_enabled = OFF;
+TRUNCATE TABLE f;
+INSERT INTO f VALUES (8, 2, 80, 9), (9, 1, 90, 9);
+REFRESH MATERIALIZED VIEW mv_sum;
+REFRESH MATERIALIZED VIEW mv_join;
+REFRESH MATERIALIZED VIEW mv_nested;
+INSERT INTO f VALUES (10, 2, 100, 9);
+SET GLOBAL warp_mview_enabled = ON;
+mv_sum: 2 rows, 0 missing, 0 extra
+mv_join: 3 rows, 0 missing, 0 extra
+SELECT * FROM mv_sum;
+name	s	n
+one	90	1
+two	180	2
+SELECT id, v, w, name FROM mv_join;
+id	v	w	name
+10	100	9	two
+8	80	9	two
+9	90	9	one
+SELECT * FROM mv_nested;
+s	n
+180	1
+90	1
+full_refreshes
+0
+DROP MATERIALIZED VIEW mv_nested;
+DROP MATERIALIZED VIEW mv_join;
+DROP MATERIALIZED VIEW mv_sum;
+DROP TABLE f, d;
