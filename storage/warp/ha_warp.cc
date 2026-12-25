@@ -7737,7 +7737,7 @@ bool ha_warp::semi_values_of(const std::shared_ptr<warp_semi_in> &candidate, std
 void ha_warp::semi_pick() {
   semi_in.reset();
   semi_pick_keys.reset();
-  if(semi_candidates.empty()) {
+  if(semi_skip || semi_candidates.empty()) {
     return;
   }
   const uint64_t max_keys = std::min<uint64_t>(table_row_count() / 2, 200000000ULL);

@@ -1576,6 +1576,10 @@ class ha_warp : public handler {
   /* the keys that the scan may be limited to: the one with the fewest keys is
      the one that is used (semi_in, semi_pick_keys), see semi_pick */
   std::vector<std::shared_ptr<warp_semi_in>> semi_candidates;
+  /* a scan that reads the whole table: the keys of the other tables are not
+     read to limit it (warp_star_build_dim) */
+  bool semi_skip = false;
+  bool small_table(uint64_t rows) { return table_row_count() < rows; }
   std::shared_ptr<warp_semi_in> semi_in;
   std::shared_ptr<std::vector<int64_t>> semi_pick_keys;
   void semi_pick();

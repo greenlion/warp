@@ -64,6 +64,7 @@ static inline bool warp_star_no(int line) {
 }
 
 /* a dimension table of the star */
+static const uint64_t WARP_STAR_MIN_SEMI_ROWS = 64000;
 static const size_t WARP_STAR_MAX_RANGE_KEYS = 100000;
 struct warp_star_dim {
   TABLE *table = nullptr;
@@ -1074,7 +1075,12 @@ static bool warp_star_build_dim(warp_star_dim &dim, std::string *error) {
   std::unordered_map<std::string, uint32_t> codes;
   uchar *record = table->record[0];
 
+  /* The scan of a small dimension is not limited to the keys that the fact
+     table has: to find them the partitions of the fact table are opened, which
+     takes longer than to read the rows of the dimension. */
+  handler->semi_skip = handler->small_table(WARP_STAR_MIN_SEMI_ROWS);
   int rc = handler->ha_rnd_init(true);
+  handler->semi_skip = false;
   if(rc != 0) {
     *error = "could not scan the dimension table";
     return false;
