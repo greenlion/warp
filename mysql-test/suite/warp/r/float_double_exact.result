@@ -1,0 +1,67 @@
+#
+# FLOAT and DOUBLE columns hold the value that was inserted, and are
+# compared with constants, columns and the keys of joins like in InnoDB
+#
+SET SESSION cte_max_recursion_depth = 1000000;
+SET SESSION warp_partition_max_rows = 70000;
+# The first partition has a bitmap index, the last one is too small
+CREATE TABLE i (id INT NOT NULL, n INT, f FLOAT, d DOUBLE, f2 FLOAT(12,3), dc DECIMAL(10,2)) ENGINE=InnoDB;
+Warnings:
+Warning	1681	Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+INSERT INTO i SELECT x, x MOD 11 - 5, IF(x MOD 9 = 0, NULL, (x - 40000) / 7), IF(x MOD 8 = 0, NULL, (x - 40000) * 1.1e0 / 3),
+(x - 40000) / 7, x / 4
+FROM (WITH RECURSIVE q(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM q WHERE x < 80000) SELECT x FROM q) s;
+INSERT INTO i VALUES (90001, 0, -0e0, -0e0, 0, 0), (90002, 1, 1.4e-45, 5e-324, 0, 0), (90003, 1, -1.4e-45, -5e-324, 0, 0),
+(90004, 2, 3.4028234e38, 1.7976931348623157e308, 0, 0), (90005, 2, -3.4028234e38, -1.7976931348623157e308, 0, 0),
+(90006, 3, 1.17549435e-38, 2.2250738585072014e-308, 0, 0), (90007, 3, 16777217, 0.1e0 + 0.2e0, 0, 0),
+(90008, 3, 0.1, 0.1, 0, 0), (90009, 3, 0.3, 0.3, 0, 0), (90010, 3, 3, 3, 3, 3);
+CREATE TABLE w (id INT NOT NULL, n INT, f FLOAT, d DOUBLE, f2 FLOAT(12,3), dc DECIMAL(10,2)) ENGINE=WARP;
+Warnings:
+Warning	1681	Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+INSERT INTO w SELECT * FROM i ORDER BY id;
+# The values are the same (0)
+SELECT COUNT(*) FROM w JOIN i USING (id)
+WHERE NOT (CAST(w.f AS DOUBLE) <=> CAST(i.f AS DOUBLE) AND w.d <=> i.d AND CAST(w.f2 AS DOUBLE) <=> CAST(i.f2 AS DOUBLE));
+COUNT(*)
+0
+SELECT id, CAST(f AS DOUBLE), d FROM w WHERE id > 90000 ORDER BY id;
+id	CAST(f AS DOUBLE)	d
+90001	-0	-0
+90002	1.401298464324817e-45	5e-324
+90003	-1.401298464324817e-45	-5e-324
+90004	3.4028234663852886e38	1.7976931348623157e308
+90005	-3.4028234663852886e38	-1.7976931348623157e308
+90006	1.1754943508222875e-38	2.2250738585072014e-308
+90007	16777216	0.30000000000000004
+90008	0.10000000149011612	0.1
+90009	0.30000001192092896	0.3
+90010	3	3
+# Conditions: only the ones with a different result are shown (none)
+# 223 conditions
+# Parameters
+PREPARE s FROM 'SELECT COUNT(*) FROM w WHERE f > ? AND f IN (?, ?, ?)';
+SELECT CAST(f AS DOUBLE), CAST(f AS DOUBLE) - 1e-10 INTO @f, @below FROM i WHERE id = 33333;
+SET @other = 1e0;
+EXECUTE s USING @f, @f, @other, @other;
+COUNT(*)
+1
+EXECUTE s USING @below, @f, @other, @other;
+COUNT(*)
+2
+EXECUTE s USING @below, @below, @other, @other;
+COUNT(*)
+1
+# The keys of a join
+CREATE TABLE k (k INT, f FLOAT, d DOUBLE, g INT) ENGINE=WARP;
+INSERT INTO k SELECT (id - 40000) DIV 7, f, d, id MOD 3 FROM i WHERE id MOD 700 = 6 OR id > 90000;
+CREATE TABLE ki ENGINE=InnoDB AS SELECT * FROM k;
+t.d = k.d AND t.n = t.f: 2,180011, InnoDB 2,180011
+t.n = k.f: 14552,582416406, InnoDB 14552,582416406
+t.dc = k.k: 23,326028, InnoDB 23,326028
+t.d = k.k: 0, InnoDB 0
+t.f = k.k: 32,1139797, InnoDB 32,1139797
+t.d = k.f: 2,180011, InnoDB 2,180011
+t.f = k.d: 4,260032, InnoDB 4,260032
+t.d = k.d: 42,1863150, InnoDB 42,1863150
+t.f = k.f: 44,1943171, InnoDB 44,1943171
+DROP TABLE w, i, k, ki, cond;

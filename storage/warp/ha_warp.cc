@@ -674,6 +674,16 @@ bool ha_warp::is_deleted(uint64_t rownum) {
   return warp_state->delete_bitmap->is_set(rownum);
 }
 
+/* The shortest text that is read back as the same double.  The text of a
+   FLOAT in MySQL has 6 digits, which is another number for most values, and
+   the text of an Item_float has the number of decimals of its expression. */
+static void warp_append_double(double value, std::string &out) {
+  char text[MAX_DOUBLE_STR_LENGTH + 3];
+  /* +2: see Field_double::val_str */
+  const size_t length = my_gcvt(value, MY_GCVT_ARG_DOUBLE, MAX_DOUBLE_STR_LENGTH + 2, text, nullptr);
+  out.append(text, length);
+}
+
 /* The value of a field in the form that the rows are given to FastBit (a
    field of a line of CSV), with the NULL marker of a column that can be
    NULL, and the comma that ends it. */
@@ -713,6 +723,16 @@ static void warp_encode_field(Field *field, String &buffer) {
 
       no_quote = true;
       break;
+
+    case MYSQL_TYPE_FLOAT:
+    case MYSQL_TYPE_DOUBLE: {
+      /* a FLOAT is written as the double that has its value */
+      std::string number;
+      warp_append_double(field->val_real(), number);
+      attribute.append(number.data(), number.length());
+      no_quote = true;
+      break;
+    }
 
     case MYSQL_TYPE_BIT:
       attribute.append(std::to_string(
@@ -8064,6 +8084,13 @@ int ha_warp::append_column_filter(const Item *cond,
       Item_field* f0 = (Item_field *)(arg[0]);
       Item_field* f1 = (Item_field *)(arg[1]);
 
+      /* two columns of one table, and not of this one (see above): a condition
+         of the scan of that table, not a join.  The table was made a dimension
+         of itself, and no row was found. */
+      if(f0->field->table == f1->field->table) {
+        return 0;
+      }
+
       /* a TIMESTAMP is stored in UTC, the other temporal types are not */
       if(warp_is_timestamp_type(f0->field->real_type()) !=
          warp_is_timestamp_type(f1->field->real_type())) {
@@ -8472,9 +8499,7 @@ int ha_warp::append_column_filter(const Item *cond,
       }
 
       if((*arg)->type() == Item::Type::REAL_ITEM) {
-        String s;
-        String *val = (*arg)->val_str(&s);
-        build_where_clause += std::string(val->c_ptr());
+        warp_append_double((*arg)->val_real(), build_where_clause);
         continue;
       }
 
@@ -8550,8 +8575,15 @@ int ha_warp::bitmap_merge_join() {
   for(auto join_it = fact_pushdown_info->join_info.begin(); join_it != fact_pushdown_info->join_info.end(); ++join_it) {
     
     Field* fact_field = join_it->first;
-    // don't try to push down blob or JSON columns for joins 
-    if(fact_field->real_type() == MYSQL_TYPE_TINY_BLOB ||
+    /* don't try to push down blob or JSON columns for joins, and not the numbers
+       that are not integers: the values are read as integers (see
+       filter_fact_column), a FLOAT, DOUBLE or DECIMAL was not found in the
+       integers of the other table */
+    if(fact_field->real_type() == MYSQL_TYPE_FLOAT ||
+       fact_field->real_type() == MYSQL_TYPE_DOUBLE ||
+       fact_field->real_type() == MYSQL_TYPE_DECIMAL ||
+       fact_field->real_type() == MYSQL_TYPE_NEWDECIMAL ||
+       fact_field->real_type() == MYSQL_TYPE_TINY_BLOB ||
        fact_field->real_type() == MYSQL_TYPE_MEDIUM_BLOB ||
        fact_field->real_type() ==  MYSQL_TYPE_BLOB ||
        fact_field->real_type() ==  MYSQL_TYPE_LONG_BLOB ||

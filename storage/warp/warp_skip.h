@@ -143,11 +143,6 @@ class warp_skip_condition {
       case ibis::column::valueRange::REAL:
         out.lo = range->dmin;
         out.hi = range->dmax;
-        if(part.getColumn(name)->type() == ibis::FLOAT) {
-          /* the constant may be rounded to a float */
-          out.lo = std::nextafter((float)range->dmin, -HUGE_VALF);
-          out.hi = std::nextafter((float)range->dmax, HUGE_VALF);
-        }
         break;
       default:
         return out;

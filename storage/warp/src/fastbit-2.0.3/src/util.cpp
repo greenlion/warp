@@ -839,34 +839,14 @@ int ibis::util::readDouble(double& val, const char *&str, const char* del) {
         return 0;
     }
 
-    double tmp;
     const bool neg = (*str == '-');
     if (*str == '-' || *str == '+') ++ str;
-    // extract the values before the decimal point
-    while (*str != 0 && isdigit(*str) != 0) {
-        val = 10 * val + static_cast<double>(*str - '0');
-        ++ str;
-    }
-
-    if (*str == '.') { // values after the decimal point
-        tmp = 0.1;
-        for (++ str; isdigit(*str); ++ str) {
-            val += tmp * static_cast<double>(*str - '0');
-            tmp *= 0.1;
-        }
-    }
-
-    if (*str == 'e' || *str == 'E') {
-        ++ str;
-        int ierr;
-        int64_t ex;
-        ierr = ibis::util::readInt(ex, str, del);
-        if (ierr == 0) {
-            val *= pow(1e1, static_cast<double>(ex));
-        }
-        else {
-            return ierr;
-        }
+    // The nearest double.  Adding up the digits one by one is off in the
+    // last places: the value stored was not the value given.
+    if (isdigit(*str) || *str == '.') {
+        char *end = 0;
+        val = strtod(str, &end);
+        str = end;
     }
 
     if (neg) val = - val;
