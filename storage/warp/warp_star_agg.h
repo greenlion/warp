@@ -14,7 +14,9 @@
 
    * The dimension tables are read with their pushed down conditions into
      lookup tables: join key -> group code, where a group code stands for one
-     distinct combination of the GROUP BY columns of that dimension.
+     distinct combination of the GROUP BY columns of that dimension.  A GROUP
+     BY column of the fact table has a code as well if it is an integer with
+     few different values: the distance from its smallest value.
    * Every partition of the fact table is processed by a worker thread (the
      partitions are independent): the pushed down conditions are evaluated
      with the bitmap indexes, the join keys are looked up, the SUM
@@ -41,6 +43,7 @@
 #include <sys/stat.h>
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -209,9 +212,12 @@ struct warp_star_col {
   }
 };
 
-/* The columns of the fact table that COUNT(DISTINCT) reads are part of the key
-   of a group: the group is split by the values of these columns (MySQL then
-   counts the distinct values and adds the partial sums). */
+/* The columns of the fact table that are in the GROUP BY or that
+   COUNT(DISTINCT) reads are part of the key of a group: the group is split by
+   the values of these columns (MySQL then counts the distinct values and adds
+   the partial sums).  If the ranges of the columns are known and small enough,
+   the values are a part of the group number (warp_star_number_dcols),
+   otherwise the key is a warp_star_dkey. */
 static const size_t WARP_STAR_MAX_DCOLS = 4;
 struct warp_star_dkey {
   uint64_t gid = 0;
@@ -433,7 +439,7 @@ struct warp_star_result_row {
   std::vector<warp_i128> counts;  // values that were not NULL, per sum
   warp_i128 rows = 0;             // rows of the group
   std::vector<uint8_t> is_null;   // the sum is NULL: all its values were NULL
-  warp_star_dkey dkey;            // values of the COUNT(DISTINCT) columns
+  warp_star_dkey dkey;            // values of warp_star_agg::dcols
 };
 
 struct warp_star_agg {
@@ -443,9 +449,16 @@ struct warp_star_agg {
   std::vector<warp_star_dim> dims;
   std::vector<warp_star_sum> sums;
   std::vector<int> extreme;           // per sum: 0 adds, 1 MIN, 2 MAX
-  std::vector<uint> dcols;            // fact table fields that the dargs read (the key of the split)
+  std::vector<uint> dcols;            // fact table fields that split the groups: GROUP BY, COUNT(DISTINCT)
   std::vector<int> dcol_slot;         // their position in fact_cols
   std::vector<int> dcol_null_slot;    // and in null_cols, -1 if not nullable
+  /* the values of dcols are in the group number: the code of a value is its
+     distance from the smallest one, the code of NULL is the last one */
+  bool numbered = false;
+  std::vector<int64_t> dcol_min;
+  std::vector<uint64_t> dcol_codes, dcol_stride;
+  /* fact table fields that WHERE makes constant and that MySQL reads */
+  std::vector<std::pair<uint, Item *>> const_cols;
   std::vector<uint> fact_cols;    // fields of the fact table read from every partition
   std::vector<uint> null_cols;    // fields whose NULL markers are read
   std::vector<int> key_slot;      // position of the join column of every dimension in fact_cols
@@ -782,6 +795,194 @@ static Item *warp_star_resolve(THD *thd, Item *item, AccessPath *stream) {
   return nullptr;
 }
 
+/* The integers that a column can have by its type. */
+static void warp_star_type_bounds(const Field *field, int64_t *lo, int64_t *hi) {
+  const bool is_unsigned = field->is_flag_set(UNSIGNED_FLAG);
+  switch(field->real_type()) {
+    case MYSQL_TYPE_TINY:
+      *lo = is_unsigned ? 0 : INT8_MIN;
+      *hi = is_unsigned ? (int64_t)UINT8_MAX : INT8_MAX;
+      break;
+    case MYSQL_TYPE_SHORT:
+      *lo = is_unsigned ? 0 : INT16_MIN;
+      *hi = is_unsigned ? (int64_t)UINT16_MAX : INT16_MAX;
+      break;
+    case MYSQL_TYPE_INT24:
+    case MYSQL_TYPE_LONG:
+      *lo = is_unsigned ? 0 : INT32_MIN;
+      *hi = is_unsigned ? (int64_t)UINT32_MAX : INT32_MAX;
+      break;
+    default:
+      *lo = INT64_MIN;
+      *hi = INT64_MAX;
+      break;
+  }
+}
+
+/* The smallest and the largest value that the metadata of the partitions has
+   for an integer column, NULL is not a value.  The bounds of the type if a
+   partition has no range (it is of an older version). */
+template <class Parts>
+static void warp_star_range(const Parts &parts, const Field *field, int64_t *lo, int64_t *hi) {
+  const std::string name = "c" + std::to_string(field->field_index());
+  bool have = false;
+  for(const ibis::part *part : parts) {
+    if(part == nullptr || part->nRows() == 0) {
+      continue;
+    }
+    const ibis::column *col = part->getColumn(name.c_str());
+    if(col == nullptr) {
+      continue;   // the directory of the table, which has no rows of its own
+    }
+    const ibis::column::valueRange *range = col->usableRange();
+    int64_t first, last;
+    if(range != nullptr && range->empty) {
+      continue;   // NULL in every row
+    }
+    if(range != nullptr && range->kind == ibis::column::valueRange::SIGNED) {
+      first = range->imin;
+      last = range->imax;
+    } else if(range != nullptr && range->kind == ibis::column::valueRange::UNSIGNED &&
+              range->umax <= (uint64_t)INT64_MAX) {
+      first = (int64_t)range->umin;
+      last = (int64_t)range->umax;
+    } else {
+      warp_star_type_bounds(field, lo, hi);
+      return;
+    }
+    *lo = have ? std::min(*lo, first) : first;
+    *hi = have ? std::max(*hi, last) : last;
+    have = true;
+  }
+  if(!have) {
+    *lo = *hi = 0;
+  }
+}
+
+/* The number of different values that a GROUP BY column of the fact table can
+   have, for the plan; 0 if it is 2^64.  The ranges are kept until the files of
+   the table change. */
+static uint64_t warp_star_values_of(ha_warp *handler, const Field *field) {
+  int64_t lo, hi;
+  warp_star_type_bounds(field, &lo, &hi);
+  if(field->real_type() == MYSQL_TYPE_TINY) {
+    return (uint64_t)hi - (uint64_t)lo + 1;
+  }
+  struct ranges {
+    std::string signature;
+    std::unordered_map<uint, std::pair<int64_t, int64_t>> fields;
+  };
+  static std::mutex known_mutex;
+  static std::unordered_map<std::string, ranges> known;
+  const std::string dir = handler->get_warp_share()->data_dir_name;
+  try {
+    const std::string signature = warp_table_signature(dir);
+    bool found = false;
+    if(!signature.empty()) {
+      std::lock_guard<std::mutex> guard(known_mutex);
+      auto table = known.find(dir);
+      if(table != known.end() && table->second.signature == signature) {
+        auto range = table->second.fields.find(field->field_index());
+        if(range != table->second.fields.end()) {
+          lo = range->second.first;
+          hi = range->second.second;
+          found = true;
+        }
+      }
+    }
+    if(!found) {
+      warp_table_read_lock lock(handler->get_warp_share()->data_dir_name);
+      ibis::partList parts;
+      ibis::util::gatherParts(parts, dir.c_str(), true);
+      warp_star_range(parts, field, &lo, &hi);
+      for(auto &part : parts) {
+        delete part;
+        part = nullptr;
+      }
+      if(!signature.empty()) {
+        std::lock_guard<std::mutex> guard(known_mutex);
+        if(known.size() >= 10000) known.clear();
+        auto &table = known[dir];
+        if(table.signature != signature) {
+          table.signature = signature;
+          table.fields.clear();
+        }
+        table.fields[field->field_index()] = std::make_pair(lo, hi);
+      }
+    }
+  } catch(...) {
+    warp_star_type_bounds(field, &lo, &hi);
+  }
+  return (uint64_t)hi - (uint64_t)lo + 1;
+}
+
+/* The constant that WHERE compares the column with (a = 7), if there is one. */
+static Item *warp_star_constant_of(const JOIN *join, const Field *field) {
+  if(join->cond_equal == nullptr) {
+    return nullptr;
+  }
+  List_iterator_fast<Item_multi_eq> it(join->cond_equal->current_level);
+  for(Item_multi_eq *equal = it++; equal != nullptr; equal = it++) {
+    if(equal->const_arg() == nullptr) {
+      continue;
+    }
+    for(const Item_field &item : equal->get_fields()) {
+      if(item.field == field) {
+        return equal->const_arg();
+      }
+    }
+  }
+  return nullptr;
+}
+
+/* The fields that the query reads outside of the aggregate functions: the
+   select list, HAVING and ORDER BY. */
+static std::vector<Field *> warp_star_fields_read(const JOIN *join) {
+  std::map<Field *, int> total, inside;
+  std::vector<Item_sum *> sums;
+  std::vector<Field *> seen;   // in the order of the query
+  auto count = [&](Item *root, std::map<Field *, int> *counts, bool collect_sums) {
+    if(root == nullptr) {
+      return;
+    }
+    WalkItem(root, enum_walk::PREFIX, [&](Item *item) {
+      if(collect_sums && item->type() == Item::SUM_FUNC_ITEM) {
+        sums.push_back(down_cast<Item_sum *>(item));
+      }
+      if(item->type() == Item::FIELD_ITEM) {
+        Field *field = down_cast<Item_field *>(item)->field;
+        if(field != nullptr && ++(*counts)[field] == 1 && collect_sums) {
+          seen.push_back(field);
+        }
+      }
+      return false;
+    });
+  };
+  for(Item *item : join->query_block->fields) count(item, &total, true);
+  count(join->query_block->having_cond(), &total, true);
+  for(ORDER *o = join->query_block->order_list.first; o != nullptr; o = o->next) {
+    count(*o->item, &total, true);
+  }
+  if(join->fields != nullptr) {
+    for(Item *item : *join->fields) count(item, &total, true);
+  }
+  count(join->having_cond, &total, true);
+  count(join->having_for_explain, &total, true);
+  for(Item_sum *sum : sums) count(sum, &inside, false);
+  std::vector<Field *> fields;
+  for(Field *field : seen) {
+    if(total[field] > inside[field]) {
+      fields.push_back(field);
+    }
+  }
+  return fields;
+}
+
+/* The columns of the fact table that the engine groups by can have this many
+   combinations of values.  With more the query is left to the parallel
+   aggregation and to the parallel hash join. */
+static const uint64_t WARP_STAR_MAX_FACT_GROUPS = 1ULL << 20;
+
 /* agg_path is the aggregation, child_slot points to the join below it; stream
    is the STREAM path between them if there is one, sorted tells that a SORT is
    above the stream (the groups arrive sorted from it). */
@@ -880,7 +1081,7 @@ static std::shared_ptr<warp_star_agg> warp_star_make_plan(THD *thd, AccessPath *
     }
   }
 
-  /* GROUP BY: columns of the dimension tables */
+  /* GROUP BY: columns of the dimension tables, integers of the fact table */
   ORDER *group = nullptr;
   if(agg_path->type == AccessPath::TEMPTABLE_AGGREGATE) {
     group = agg_path->temptable_aggregate().table->group;
@@ -897,19 +1098,7 @@ static std::shared_ptr<warp_star_agg> warp_star_make_plan(THD *thd, AccessPath *
     }
   }
   /* a column of a dimension table that is grouped by, or counted distinct */
-  auto add_dim_field = [&](Item *item) -> bool {
-    item = warp_star_resolve(thd, item, stream);
-    if(item == nullptr) {
-      return warp_star_no(__LINE__);
-    }
-    item = item->real_item();
-    if(item->type() != Item::FIELD_ITEM) {
-      return warp_star_no(__LINE__);
-    }
-    Field *field = down_cast<Item_field *>(item)->field;
-    if(field == nullptr || field->table == fact) {
-      return warp_star_no(__LINE__);
-    }
+  auto add_dim_column = [&](Field *field) -> bool {
     for(auto &dim : plan->dims) {
       if(dim.table == field->table) {
         switch(field->type()) {
@@ -932,10 +1121,83 @@ static std::shared_ptr<warp_star_agg> warp_star_make_plan(THD *thd, AccessPath *
     }
     return warp_star_no(__LINE__);
   };
+  auto add_dim_field = [&](Item *item) -> bool {
+    item = warp_star_resolve(thd, item, stream);
+    if(item == nullptr) {
+      return warp_star_no(__LINE__);
+    }
+    item = item->real_item();
+    if(item->type() != Item::FIELD_ITEM) {
+      return warp_star_no(__LINE__);
+    }
+    Field *field = down_cast<Item_field *>(item)->field;
+    if(field == nullptr || field->table == fact) {
+      return warp_star_no(__LINE__);
+    }
+    return add_dim_column(field);
+  };
+  /* a column of the fact table that is grouped by */
+  auto add_fact_column = [&](Field *field) -> bool {
+    const uint index = field->field_index();
+    if(std::find(plan->dcols.begin(), plan->dcols.end(), index) == plan->dcols.end()) {
+      if(!warp_star_int_key(field, true)) {
+        return warp_star_no(__LINE__);
+      }
+      plan->dcols.push_back(index);
+    }
+    return true;
+  };
   for(; group != nullptr; group = group->next) {
     Item *item = warp_star_resolve(thd, *group->item, stream);
-    if(item == nullptr || item->real_item()->type() != Item::FIELD_ITEM || !add_dim_field(item)) {
+    if(item == nullptr || item->real_item()->type() != Item::FIELD_ITEM) {
       return (warp_star_no(__LINE__), none);
+    }
+    Field *field = down_cast<Item_field *>(item->real_item())->field;
+    if(field == nullptr || !(field->table == fact ? add_fact_column(field) : add_dim_column(field))) {
+      return (warp_star_no(__LINE__), none);
+    }
+  }
+  /* The other columns that MySQL reads from the rows of the engine.  They are
+     not in the GROUP BY because the condition makes them constant (MySQL
+     removes b from the GROUP BY for WHERE b = 7 GROUP BY a, b), because the
+     GROUP BY determines them (the join column of a dimension, the columns of a
+     table whose key is grouped by), or because ONLY_FULL_GROUP_BY is off. */
+  for(Field *field : warp_star_fields_read(join)) {
+    if(field->table != fact) {
+      for(const auto &dim : plan->dims) {
+        if(dim.table == field->table) {
+          if(!add_dim_column(field)) {
+            return (warp_star_no(__LINE__), none);
+          }
+          break;
+        }
+      }
+      continue;
+    }
+    if(std::find(plan->dcols.begin(), plan->dcols.end(), field->field_index()) != plan->dcols.end()) {
+      continue;
+    }
+    if(!warp_star_int_key(field, true)) {
+      return (warp_star_no(__LINE__), none);
+    }
+    Item *constant = warp_star_constant_of(join, field);
+    if(constant != nullptr) {
+      plan->const_cols.push_back(std::make_pair((uint)field->field_index(), constant));
+    } else if(!add_fact_column(field)) {
+      return (warp_star_no(__LINE__), none);
+    }
+  }
+  if(plan->dcols.size() > WARP_STAR_MAX_DCOLS) {
+    return (warp_star_no(__LINE__), none);
+  }
+  {
+    uint64_t combinations = 1;
+    for(uint index : plan->dcols) {
+      const uint64_t values = warp_star_values_of(plan->fact_handler, fact->field[index]);
+      if(values == 0 || values > WARP_STAR_MAX_FACT_GROUPS / combinations) {
+        return (warp_star_no(__LINE__), none);
+      }
+      combinations *= values;
     }
   }
 
@@ -1084,7 +1346,7 @@ static std::shared_ptr<warp_star_agg> warp_star_make_plan(THD *thd, AccessPath *
       op.slot = (int)slot;
     }
   }
-  /* the columns that are counted distinct */
+  /* the columns that split the groups */
   for(uint index : plan->dcols) {
     size_t slot = 0;
     while(slot < plan->fact_cols.size() && plan->fact_cols[slot] != index) {
@@ -1791,6 +2053,34 @@ struct warp_star_blocks {
       return true;
     }
 
+    /* the columns of the fact table that split the groups */
+    for(size_t k = 0; k < plan.dcols.size(); ++k) {
+      const uint64_t min = (uint64_t)plan.dcol_min[k], codes = plan.dcol_codes[k];
+      const uint64_t stride = plan.dcol_stride[k];
+      const bool ok = warp_star_typed(cols[plan.dcol_slot[k]], [&](const auto *data) {
+        bool inside = true;
+        if(plan.dcol_null_slot[k] < 0) {
+          for(size_t i = 0; i < n; ++i) {
+            const uint64_t code = (uint64_t)(int64_t)data[s[i]] - min;
+            inside &= code < codes;
+            g[i] += code * stride;
+          }
+          return inside;
+        }
+        return warp_star_typed(nulls[plan.dcol_null_slot[k]], [&](const auto *null) {
+          for(size_t i = 0; i < n; ++i) {
+            const uint64_t code = null[s[i]] != 0 ? codes - 1 : (uint64_t)(int64_t)data[s[i]] - min;
+            inside &= code < codes;
+            g[i] += code * stride;
+          }
+          return inside;
+        });
+      });
+      if(!ok) {
+        throw std::runtime_error("a value is not in the range of the metadata");
+      }
+    }
+
     /* the arguments of the sums */
     for(size_t m = 0; m < nsums; ++m) {
       const warp_star_sum &sum = plan.sums[m];
@@ -2023,6 +2313,17 @@ static bool warp_star_partition(warp_star_agg &plan, ibis::part *part,
     warp_i128 *block;
     if(ndcols == 0) {
       block = acc->row(gid);
+    } else if(plan.numbered) {
+      for(size_t k = 0; k < ndcols; ++k) {
+        const bool null = plan.dcol_null_slot[k] >= 0 && nulls[plan.dcol_null_slot[k]].get(row) != 0;
+        const uint64_t code = null ? plan.dcol_codes[k] - 1
+                                   : (uint64_t)cols[plan.dcol_slot[k]].get(row) - (uint64_t)plan.dcol_min[k];
+        if(code >= plan.dcol_codes[k]) {
+          throw std::runtime_error("a value is not in the range of the metadata");
+        }
+        gid += code * plan.dcol_stride[k];
+      }
+      block = acc->row(gid);
     } else {
       warp_star_dkey key;
       key.gid = gid;
@@ -2116,8 +2417,9 @@ static bool warp_star_partition(warp_star_agg &plan, ibis::part *part,
   };
 
   /* a block of rows at a time, unless a key of a dimension has several rows
-     or the groups are split by the columns of COUNT(DISTINCT): row by row */
-  if(!has_multi && ndcols == 0 && plan.blocks) {
+     or the groups are split by columns whose values are not in the group
+     number: row by row */
+  if(!has_multi && (ndcols == 0 || plan.numbered) && plan.blocks) {
     warp_star_blocks blocks(plan, cols, nulls, invisible, acc);
     blocks.run(hits);
     return true;  // an overflow is in acc
@@ -2148,6 +2450,17 @@ void warp_star_agg::make_row(uint64_t gid, const warp_i128 *block, warp_star_res
   for(size_t d = 0; d < dims.size(); ++d) {
     row->codes[d] = (uint32_t)((gid / dims[d].stride) % dims[d].ncodes);
   }
+  if(numbered) {
+    row->dkey = warp_star_dkey();
+    for(size_t k = 0; k < dcols.size(); ++k) {
+      const uint64_t code = (gid / dcol_stride[k]) % dcol_codes[k];
+      if(dcol_null_slot[k] >= 0 && code == dcol_codes[k] - 1) {
+        row->dkey.nulls |= 1U << k;
+      } else {
+        row->dkey.value[k] = (int64_t)((uint64_t)dcol_min[k] + code);
+      }
+    }
+  }
   row->sums.assign(block, block + nsums);
   row->counts.assign(block + nsums, block + 2 * nsums);
   row->rows = block[2 * nsums];
@@ -2171,6 +2484,36 @@ const warp_star_result_row *warp_star_agg::next_row() {
     table = warp_star_table();   // these groups are read
   }
   return nullptr;
+}
+
+/* Gives the values of the columns that split the groups a part of the group
+   number, if the ranges of the columns in the partitions that are read allow
+   it.  *groups is the number of groups. */
+static void warp_star_number_dcols(warp_star_agg &plan, const std::vector<ibis::part *> &parts,
+                                   uint64_t *groups) {
+  plan.numbered = false;
+  plan.dcol_min.clear();
+  plan.dcol_codes.clear();
+  plan.dcol_stride.clear();
+  uint64_t total = *groups;
+  for(size_t k = 0; k < plan.dcols.size(); ++k) {
+    int64_t lo, hi;
+    warp_star_range(parts, plan.fact_table->field[plan.dcols[k]], &lo, &hi);
+    const uint64_t distance = (uint64_t)hi - (uint64_t)lo;
+    if(distance >= (1ULL << 62)) {
+      return;
+    }
+    const uint64_t codes = distance + 1 + (plan.dcol_null_slot[k] >= 0 ? 1 : 0);
+    if(total > (1ULL << 62) / codes) {
+      return;
+    }
+    plan.dcol_min.push_back(lo);
+    plan.dcol_codes.push_back(codes);
+    plan.dcol_stride.push_back(total);
+    total *= codes;
+  }
+  plan.numbered = !plan.dcols.empty();
+  *groups = total;
 }
 
 /* Computes the groups.  Returns false and sets *error if it can not. */
@@ -2236,6 +2579,8 @@ static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
     }
   }
 
+  warp_star_number_dcols(plan, work, &groups);
+
   /* the workers: as many as the degree of parallelism allows, and as many
      as the cache can hold (every worker has the columns of a partition) */
   size_t workers = THDVAR(thd, max_degree_of_parallelism);
@@ -2252,7 +2597,7 @@ static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
 
   std::vector<warp_star_acc> accs(workers);
   for(auto &acc : accs) {
-    acc.init(plan.sums.size(), groups, !plan.dcols.empty(), plan.extreme);
+    acc.init(plan.sums.size(), groups, !plan.dcols.empty() && !plan.numbered, plan.extreme);
   }
   plan.many.reset();
   plan.many_shard = plan.many_index = 0;
@@ -2473,8 +2818,8 @@ int ha_warp::star_agg_next(uchar *) {
       memcpy(dim.table->record[0], dim.images[row.codes[d]].data(), dim.table->s->reclength);
     }
   }
-  /* the columns that are counted distinct are read from the record of the fact table */
-  if(!plan.dcols.empty()) {
+  /* the columns that split the groups are read from the record of the fact table */
+  if(!plan.dcols.empty() || !plan.const_cols.empty()) {
     TABLE *fact = plan.fact_table;
     my_bitmap_map *old_write = tmp_use_all_columns(fact, fact->write_set);
     for(size_t k = 0; k < plan.dcols.size(); ++k) {
@@ -2485,6 +2830,11 @@ int ha_warp::star_agg_next(uchar *) {
         field->set_notnull();
         field->store((longlong)row.dkey.value[k], field->is_flag_set(UNSIGNED_FLAG));
       }
+    }
+    for(const auto &column : plan.const_cols) {
+      Field *field = fact->field[column.first];
+      field->set_notnull();
+      column.second->save_in_field(field, true);
     }
     tmp_restore_column_map(fact->write_set, old_write);
   }
@@ -2599,6 +2949,9 @@ static void warp_try_star_aggregation(THD *thd, AccessPath *root, JOIN *join) {
   }
   for(uint f : plan->dcols) {
     bitmap_set_bit(plan->fact_table->read_set, f);
+  }
+  for(const auto &column : plan->const_cols) {
+    bitmap_set_bit(plan->fact_table->read_set, column.first);
   }
   plan->fact_where = plan->fact_handler->push_where_clause;
   /* the columns in the condition, "c<N>" */
