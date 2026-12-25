@@ -2656,6 +2656,19 @@ void ha_warp::pj_close() {
   }
 }
 
+/* Reads the values of a column in the rows of the mask.  FastBit returns the
+   values it has when it can not read the column (the cache is full), which are
+   none or not all: these are not a column of the result.  Returns a nil
+   pointer then. */
+template <class V>
+static void *warp_pj_all_values(V *values, size_t rows) {
+  if(values != nullptr && values->size() != rows) {
+    delete values;
+    values = nullptr;
+  }
+  return values;
+}
+
 /* The rows of a partition that the result of the join has, as a table in memory
    with the columns of the select list: the columns are read for those rows
    only, the conditions of the probe table are not evaluated again.  Returns a
@@ -2694,19 +2707,19 @@ static ibis::table *warp_pj_rows_table(const std::string &dir, const std::string
         break;
       }
       switch(col->type()) {
-        case ibis::BYTE:   values = part->selectBytes(name.c_str(), mask); break;
-        case ibis::UBYTE:  values = part->selectUBytes(name.c_str(), mask); break;
-        case ibis::SHORT:  values = part->selectShorts(name.c_str(), mask); break;
-        case ibis::USHORT: values = part->selectUShorts(name.c_str(), mask); break;
-        case ibis::INT:    values = part->selectInts(name.c_str(), mask); break;
-        case ibis::UINT:   values = part->selectUInts(name.c_str(), mask); break;
-        case ibis::LONG:   values = part->selectLongs(name.c_str(), mask); break;
-        case ibis::ULONG:  values = part->selectULongs(name.c_str(), mask); break;
-        case ibis::FLOAT:  values = part->selectFloats(name.c_str(), mask); break;
-        case ibis::DOUBLE: values = part->selectDoubles(name.c_str(), mask); break;
+        case ibis::BYTE:   values = warp_pj_all_values(part->selectBytes(name.c_str(), mask), rows.size()); break;
+        case ibis::UBYTE:  values = warp_pj_all_values(part->selectUBytes(name.c_str(), mask), rows.size()); break;
+        case ibis::SHORT:  values = warp_pj_all_values(part->selectShorts(name.c_str(), mask), rows.size()); break;
+        case ibis::USHORT: values = warp_pj_all_values(part->selectUShorts(name.c_str(), mask), rows.size()); break;
+        case ibis::INT:    values = warp_pj_all_values(part->selectInts(name.c_str(), mask), rows.size()); break;
+        case ibis::UINT:   values = warp_pj_all_values(part->selectUInts(name.c_str(), mask), rows.size()); break;
+        case ibis::LONG:   values = warp_pj_all_values(part->selectLongs(name.c_str(), mask), rows.size()); break;
+        case ibis::ULONG:  values = warp_pj_all_values(part->selectULongs(name.c_str(), mask), rows.size()); break;
+        case ibis::FLOAT:  values = warp_pj_all_values(part->selectFloats(name.c_str(), mask), rows.size()); break;
+        case ibis::DOUBLE: values = warp_pj_all_values(part->selectDoubles(name.c_str(), mask), rows.size()); break;
         case ibis::TEXT:
         case ibis::CATEGORY:   // an ENUM column
-          values = part->selectStrings(name.c_str(), mask);
+          values = warp_pj_all_values(part->selectStrings(name.c_str(), mask), rows.size());
           break;
         default:
           *error = "column " + name + " of " + dir + " has a type that the join can not read";
@@ -2739,6 +2752,24 @@ static ibis::table *warp_pj_rows_table(const std::string &dir, const std::string
 }
 
 int ha_warp::pj_next(uchar *buf) {
+  /* FastBit throws when it has no memory: the statement fails, not the server */
+  std::string error;
+  try {
+    return pj_next_row(buf);
+  } catch(const std::exception &e) {
+    error = e.what();
+  } catch(const char *message) {
+    error = message;
+  } catch(...) {
+    error = "unknown exception";
+  }
+  sql_print_error("WARP: could not read the rows of the parallel hash join of %s: %s.  The FastBit cache "
+                  "(warp_cache_size = %llu bytes) may be too small for this query.",
+                  share->data_dir_name, error.c_str(), (unsigned long long)my_cache_size);
+  return HA_ERR_OUT_OF_MEM;
+}
+
+int ha_warp::pj_next_row(uchar *buf) {
   warp_pj_plan &plan = *par_join;
   for(;;) {
     if(plan.out_part >= plan.results.size()) {

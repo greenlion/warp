@@ -1849,6 +1849,7 @@ class ha_warp : public handler {
   int pj_run();
   bool pj_collect_keys(TABLE *table, uint field, std::vector<int64_t> *keys);
   int pj_next(uchar *buf);
+  int pj_next_row(uchar *buf);
   void pj_close();
   /* A table that the engine joins to the probe table is still a table of the
      plan that MySQL runs (it reads the columns of the rows that it buffers,

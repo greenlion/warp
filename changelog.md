@@ -61,6 +61,9 @@
   table had a condition, when the key came from an outer join, when a derived
   table with `GROUP BY` was joined, or when the engine joined through an index
   lookup. Joins with `=` were not affected.
+- **The server crashed when the FastBit cache was full while the rows of a
+  parallel hash join were read.** The statement now fails with "Out of memory"
+  (error 1041).
 - **Joins that read an `ENUM` column failed with "Out of memory"** (error
   1041): the parallel hash join could not read an `ENUM` column of its largest
   table. If the rows of such a join can not be read, the error log has the
