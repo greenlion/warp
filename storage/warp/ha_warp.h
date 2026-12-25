@@ -1711,6 +1711,7 @@ class ha_warp : public handler {
   int lock_unique_keys(const uchar *record);
   int check_unique_keys(uchar *record);
   void remember_unique_keys(const uchar *record);
+  bool unique_keys_are_generated(const uchar *record);
   bool build_unique_cache();
   bool unique_row_exists(uint64_t rowid, uint64_t trx_id);
   /* the columns that find_current_row reads instead of the ones of the
@@ -1870,6 +1871,8 @@ class ha_warp : public handler {
   bool pj_plain_scan = false;
   /* the identity of the row that the handler returned last (position, rnd_pos) */
   uint64_t pj_rowid() const { return current_rowid; }
+  /* the rows of a scan do not depend on the rows of other tables */
+  bool pj_scan_is_plain() const { return semi_candidates.empty() && outer_params.empty(); }
   void pj_set_rowid(uint64_t rowid) { current_rowid = rowid; }
   int rnd_next(uchar *buf);
   int rnd_pos(uchar *buf, uchar *pos);

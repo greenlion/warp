@@ -35,6 +35,8 @@
 #ifndef WARP_PAR_JOIN_H
 #define WARP_PAR_JOIN_H
 
+#include <condition_variable>
+#include "sql/mview.h"
 #include <array>
 #include <atomic>
 #include <thread>
@@ -287,6 +289,59 @@ static bool warp_gj_load_column(ibis::part *part, const warp_gj_colspec &spec, c
   return true;
 }
 
+/* A part of the record that the rows of a joined table keep.  A string is kept
+   without the bytes that its column has and the string does not use: a
+   VARCHAR(25) has 101 bytes in the record, and every session that joins the
+   table has the rows in memory. */
+struct warp_pj_range {
+  enum kind_t { BYTES, VAR1, VAR2, CHARS };   // CHARS: a CHAR, padded with spaces
+  uint32_t offset;
+  uint32_t length;
+  kind_t kind;
+
+  void append(std::vector<uchar> &arena, const uchar *record) const {
+    const uchar *from = record + offset;
+    uint32_t n = length;
+    if(kind == VAR1) {
+      n = std::min<uint32_t>(length, 1 + from[0]);
+    } else if(kind == VAR2) {
+      n = std::min<uint32_t>(length, 2 + uint2korr(from));
+    } else if(kind == CHARS) {
+      while(n > 0 && from[n - 1] == ' ') --n;
+      const uchar size[2] = {(uchar)n, (uchar)(n >> 8)};
+      arena.insert(arena.end(), size, size + 2);
+    }
+    arena.insert(arena.end(), from, from + n);
+  }
+
+  /* writes the part to the record, returns what follows it in the image */
+  const uchar *restore(const uchar *image, uchar *record) const {
+    uint32_t n = length;
+    if(kind == VAR1) {
+      n = std::min<uint32_t>(length, 1 + image[0]);
+    } else if(kind == VAR2) {
+      n = std::min<uint32_t>(length, 2 + uint2korr(image));
+    } else if(kind == CHARS) {
+      n = uint2korr(image);
+      image += 2;
+      memset(record + offset + n, ' ', length - n);
+    }
+    memcpy(record + offset, image, n);
+    return image + n;
+  }
+};
+
+/* The rows of a table that is joined to the probe table */
+struct warp_pj_rows {
+  std::vector<std::vector<int64_t>> vals;   // of the value_fields of the table
+  std::vector<std::vector<uint8_t>> nulls;
+  std::vector<uchar> arena;           // the images of the rows
+  std::vector<uint64_t> image_at;     // where the image of a row begins
+  std::vector<uint64_t> rowids;       // the row ids of the rows (position() of the handler)
+  size_t nrows = 0;
+  warp_pj_hash hash;
+};
+
 /* A table that is joined to the probe table, directly or through others */
 struct warp_pj_table {
   TABLE *table = nullptr;
@@ -301,17 +356,14 @@ struct warp_pj_table {
   std::vector<std::pair<uint, const std::unordered_set<int64_t> *>> semi;   // column, the values that have a match
   std::vector<uint> own_key_fields;   // columns of this table in the key of its edge
   std::vector<uint> value_fields;     // columns kept as integers
-  std::vector<std::vector<int64_t>> vals;
-  std::vector<std::vector<uint8_t>> nulls;
   /* what MySQL reads: the null bytes and the columns of the read set */
-  std::vector<std::pair<uint32_t, uint32_t>> ranges;
+  std::vector<warp_pj_range> ranges;
   std::vector<warp_gj_colspec> gj_specs;   // the columns that the aggregation reads, in gj
   std::vector<warp_gj_arr> gj;             // their values for the rows of the table
-  uint32_t image_len = 0;
-  std::vector<uchar> arena;           // image_len bytes per row
-  std::vector<uint64_t> rowids;       // the row ids of the rows (position() of the handler)
-  size_t nrows = 0;
-  warp_pj_hash hash;
+  uint32_t image_len = 0;             // the bytes of the ranges in the record
+  /* not changed after they are read: several sessions can have the same ones
+     (warp_pj_build_shared) */
+  std::shared_ptr<warp_pj_rows> data = std::make_shared<warp_pj_rows>();
   uint64_t estimate = 0;              // rows of the table, for ordering
 
   int slot_of(uint field) const {
@@ -1215,20 +1267,27 @@ static std::shared_ptr<warp_pj_plan> warp_pj_make_plan(THD *thd, AccessPath *pat
     for(uint f : t.value_fields) {
       bitmap_set_bit(table->read_set, f);
     }
-    t.ranges.push_back({0, (uint32_t)table->s->null_bytes});
+    t.ranges.push_back({0, (uint32_t)table->s->null_bytes, warp_pj_range::BYTES});
     for(Field **field = table->field; *field; ++field) {
       if(!bitmap_is_set(table->read_set, (*field)->field_index())) continue;
       if(!warp_pj_copyable(*field)) {
         return (warp_pj_no(__LINE__), none);
       }
       const uint32_t offset = (uint32_t)((*field)->field_ptr() - table->record[0]);
-      t.ranges.push_back({offset, (*field)->pack_length()});
+      const uint32_t bytes = (*field)->pack_length();
+      warp_pj_range::kind_t kind = warp_pj_range::BYTES;
+      if((*field)->real_type() == MYSQL_TYPE_VARCHAR) {
+        kind = (*field)->get_length_bytes() == 1 ? warp_pj_range::VAR1 : warp_pj_range::VAR2;
+      } else if((*field)->real_type() == MYSQL_TYPE_STRING && bytes > 4 && bytes < 65536) {
+        kind = warp_pj_range::CHARS;
+      }
+      t.ranges.push_back({offset, bytes, kind});
     }
     uint32_t len = 0;
-    for(const auto &r : t.ranges) len += r.second;
+    for(const auto &r : t.ranges) len += r.length;
     t.image_len = len;
-    t.vals.resize(t.value_fields.size());
-    t.nulls.resize(t.value_fields.size());
+    t.data->vals.resize(t.value_fields.size());
+    t.data->nulls.resize(t.value_fields.size());
   }
   /* the probe table is read through the normal scan of the rows that are
      returned */
@@ -1310,8 +1369,8 @@ static int warp_pj_add_value(warp_pj_plan &plan, int level, uint field) {
   if(s < 0) {
     t.value_fields.push_back(field);
     s = (int)t.value_fields.size() - 1;
-    t.vals.resize(t.value_fields.size());
-    t.nulls.resize(t.value_fields.size());
+    t.data->vals.resize(t.value_fields.size());
+    t.data->nulls.resize(t.value_fields.size());
     bitmap_set_bit(t.table->read_set, field);
   }
   return s;
@@ -1330,11 +1389,9 @@ static bool warp_pj_build_parallel(warp_pj_table &t, const warp_star_snapshot &s
   const size_t width = t.edge.width;
   std::vector<int> own_slots;
   for(uint f : t.own_key_fields) own_slots.push_back(t.slot_of(f));
-  t.arena.clear();
-  t.rowids.clear();
-  for(auto &v : t.vals) v.clear();
-  for(auto &v : t.nulls) v.clear();
-  t.nrows = 0;
+  t.data = std::make_shared<warp_pj_rows>();
+  t.data->vals.resize(t.value_fields.size());
+  t.data->nulls.resize(t.value_fields.size());
   t.gj.assign(t.gj_specs.size(), warp_gj_arr());
 
   /* the conditions that FastBit evaluates */
@@ -1549,14 +1606,14 @@ static bool warp_pj_build_parallel(warp_pj_table &t, const warp_star_snapshot &s
   }
   std::vector<int64_t> keys;
   keys.reserve(total * own_slots.size());
-  for(size_t c = 0; c < t.vals.size(); ++c) {
-    t.vals[c].reserve(total);
-    t.nulls[c].reserve(total);
+  for(size_t c = 0; c < t.data->vals.size(); ++c) {
+    t.data->vals[c].reserve(total);
+    t.data->nulls[c].reserve(total);
   }
   for(partial &p : partials) {
-    for(size_t c = 0; c < p.vals.size() && c < t.vals.size(); ++c) {
-      t.vals[c].insert(t.vals[c].end(), p.vals[c].begin(), p.vals[c].end());
-      t.nulls[c].insert(t.nulls[c].end(), p.nulls[c].begin(), p.nulls[c].end());
+    for(size_t c = 0; c < p.vals.size() && c < t.data->vals.size(); ++c) {
+      t.data->vals[c].insert(t.data->vals[c].end(), p.vals[c].begin(), p.vals[c].end());
+      t.data->nulls[c].insert(t.data->nulls[c].end(), p.nulls[c].begin(), p.nulls[c].end());
       std::vector<int64_t>().swap(p.vals[c]);
       std::vector<uint8_t>().swap(p.nulls[c]);
     }
@@ -1575,8 +1632,8 @@ static bool warp_pj_build_parallel(warp_pj_table &t, const warp_star_snapshot &s
       std::vector<uint8_t>().swap(from.nulls);
     }
   }
-  t.nrows = total;
-  t.hash.build(keys, t.nrows, (int)width);
+  t.data->nrows = total;
+  t.data->hash.build(keys, t.data->nrows, (int)width);
   return true;
 }
 
@@ -1590,13 +1647,11 @@ static bool warp_pj_build(warp_pj_table &t, std::string *error) {
   for(uint f : t.own_key_fields) {
     own_slots.push_back(t.slot_of(f));
   }
-  t.arena.clear();
-  t.rowids.clear();
-  for(auto &v : t.vals) v.clear();
-  for(auto &v : t.nulls) v.clear();
-  t.nrows = 0;
+  t.data = std::make_shared<warp_pj_rows>();
+  t.data->vals.resize(t.value_fields.size());
+  t.data->nulls.resize(t.value_fields.size());
   if(t.estimate > 0) {
-    t.arena.reserve(std::min<uint64_t>(t.estimate, 1ULL << 26) * t.image_len);
+    if(t.image_len != 0) t.data->image_at.reserve(std::min<uint64_t>(t.estimate, 1ULL << 26));
   }
 
   handler->pj_plain_scan = true;
@@ -1652,18 +1707,27 @@ static bool warp_pj_build(warp_pj_table &t, std::string *error) {
       continue;
     }
     for(size_t k = 0; k < row_vals.size(); ++k) {
-      t.vals[k].push_back(row_vals[k]);
-      t.nulls[k].push_back(row_nulls[k]);
+      t.data->vals[k].push_back(row_vals[k]);
+      t.data->nulls[k].push_back(row_nulls[k]);
     }
     for(int s : own_slots) {
       keys.push_back(row_vals[s]);
     }
-    for(const auto &r : t.ranges) {
-      t.arena.insert(t.arena.end(), record + r.first, record + r.first + r.second);
+    if(t.image_len != 0) {
+      t.data->image_at.push_back(t.data->arena.size());
+      for(const auto &r : t.ranges) {
+        r.append(t.data->arena, record);
+      }
+      /* the size of the rows is known after some of them: the array is made
+         large enough for all, instead of doubled and copied */
+      if(t.data->image_at.size() == 65536 && t.estimate > 65536) {
+        const uint64_t expected = std::min<uint64_t>(t.estimate, 1ULL << 26);
+        t.data->arena.reserve((size_t)((double)t.data->arena.size() / 65536 * 1.03 * (double)expected));
+      }
     }
-    t.rowids.push_back(handler->pj_rowid());
-    ++t.nrows;
-    if(t.nrows >= 0xFFFFFFF0ULL) {
+    t.data->rowids.push_back(handler->pj_rowid());
+    ++t.data->nrows;
+    if(t.data->nrows >= 0xFFFFFFF0ULL) {
       handler->ha_rnd_end();
       *error = "a table of the join has too many rows";
       return false;
@@ -1674,7 +1738,87 @@ static bool warp_pj_build(warp_pj_table &t, std::string *error) {
     *error = "could not read a table of the join";
     return false;
   }
-  t.hash.build(keys, t.nrows, (int)width);
+  t.data->hash.build(keys, t.data->nrows, (int)width);
+  return true;
+}
+
+/* The rows of a table that the sessions that fill a materialized view have in
+   common */
+struct warp_pj_shared_rows {
+  std::mutex mtx;
+  std::condition_variable changed;
+  enum { BUILDING, READY, FAILED } state = BUILDING;
+  std::shared_ptr<warp_pj_rows> data;
+};
+
+/* The sessions that fill a view (mview_current_fill) join the same tables,
+   whose rows do not change meanwhile, for every range of the root table: the
+   first session reads a table, the others use its rows.  A session keeps them
+   for its next range, its thread ends with the fill.  A table that is read
+   with conditions that depend on the session is not shared. */
+static bool warp_pj_build_shared(warp_pj_table &t, THD *thd, std::string *error) {
+  const ulonglong fill = mview_current_fill();
+  if(fill == 0 || !t.filters.empty() || !t.semi.empty() || !t.handler->pj_scan_is_plain()) {
+    return warp_pj_build(t, error);
+  }
+  std::string key = std::to_string(fill) + "\n" + t.handler->get_warp_share()->data_dir_name + "\n" +
+                    t.handler->push_where_clause + "\n" + t.pushed_where + "\n" + std::to_string(t.edge.width);
+  for(uint f : t.own_key_fields) key += "," + std::to_string(f);
+  key += "\n";
+  for(uint f : t.value_fields) key += "," + std::to_string(f);
+  key += "\n";
+  for(const auto &r : t.ranges) {
+    key += "," + std::to_string(r.offset) + ":" + std::to_string(r.length) + ":" + std::to_string((int)r.kind);
+  }
+
+  static std::mutex registry_mtx;
+  static std::unordered_map<std::string, std::weak_ptr<warp_pj_shared_rows>> registry;
+  static thread_local std::unordered_map<std::string, std::shared_ptr<warp_pj_shared_rows>> kept;
+  std::shared_ptr<warp_pj_shared_rows> rows;
+  bool build = false;
+  {
+    std::lock_guard<std::mutex> guard(registry_mtx);
+    auto known = registry.find(key);
+    if(known != registry.end()) rows = known->second.lock();
+    if(!rows) {
+      for(auto it = registry.begin(); it != registry.end();) {
+        it = it->second.expired() ? registry.erase(it) : std::next(it);
+      }
+      rows = std::make_shared<warp_pj_shared_rows>();
+      registry[key] = rows;
+      build = true;
+    }
+    kept[key] = rows;
+  }
+  if(build) {
+    bool built = false;
+    try {
+      built = warp_pj_build(t, error);
+    } catch(...) {
+      std::lock_guard<std::mutex> guard(rows->mtx);
+      rows->state = warp_pj_shared_rows::FAILED;
+      rows->changed.notify_all();
+      throw;
+    }
+    std::lock_guard<std::mutex> guard(rows->mtx);
+    if(built) rows->data = t.data;
+    rows->state = built ? warp_pj_shared_rows::READY : warp_pj_shared_rows::FAILED;
+    rows->changed.notify_all();
+    return built;
+  }
+  std::unique_lock<std::mutex> guard(rows->mtx);
+  while(rows->state == warp_pj_shared_rows::BUILDING) {
+    rows->changed.wait_for(guard, std::chrono::milliseconds(100));
+    if(thd_killed(thd)) {
+      *error = "the statement was killed";
+      return false;
+    }
+  }
+  if(rows->state == warp_pj_shared_rows::FAILED) {
+    *error = "another session could not read a table of the join";
+    return false;
+  }
+  t.data = rows->data;
   return true;
 }
 
@@ -1702,8 +1846,8 @@ struct warp_pj_prober {
     }
     const warp_pj_table &t = plan.tables[ref.level];
     const uint32_t r = chosen[ref.level];
-    if(r == WARP_PJ_NULL_ROW || t.nulls[ref.slot][r]) return false;
-    *v = t.vals[ref.slot][r];
+    if(r == WARP_PJ_NULL_ROW || t.data->nulls[ref.slot][r]) return false;
+    *v = t.data->vals[ref.slot][r];
     return true;
   }
 
@@ -1742,7 +1886,7 @@ struct warp_pj_prober {
       }
     }
     bool matched = false;
-    for(uint32_t at = t.hash.head(key); at != 0; at = t.hash.next[at - 1]) {
+    for(uint32_t at = t.data->hash.head(key); at != 0; at = t.data->hash.next[at - 1]) {
       chosen[level] = at - 1;
       bool ok = true;
       for(const warp_pj_extra &extra : plan.extras[level]) {
@@ -2042,8 +2186,8 @@ static bool warp_pj_partition(warp_pj_plan &plan, ibis::part *part, const warp_s
         } else {
           const uint32_t chosen = tuple[e.level];
           const warp_pj_table &t = plan.tables[e.level];
-          if(chosen == WARP_PJ_NULL_ROW || t.nulls[e.slot][chosen]) continue;
-          out.push_back(t.vals[e.slot][chosen]);
+          if(chosen == WARP_PJ_NULL_ROW || t.data->nulls[e.slot][chosen]) continue;
+          out.push_back(t.data->vals[e.slot][chosen]);
         }
       }
     }
@@ -2227,11 +2371,11 @@ static bool warp_pj_execute(warp_pj_plan &plan, std::string *error) {
        build_table.own_key_fields.size() == 1) {
       const warp_pj_table &parent = plan.tables[build_table.edge.parent];
       const int slot = build_table.edge.slot[0];
-      if(slot >= 0 && (size_t)slot < parent.vals.size() && parent.nrows <= 10000 &&
-         parent.vals[slot].size() == parent.nrows) {
+      if(slot >= 0 && (size_t)slot < parent.data->vals.size() && parent.data->nrows <= 10000 &&
+         parent.data->vals[slot].size() == parent.data->nrows) {
         std::vector<int64_t> keys;
-        for(size_t r = 0; r < parent.nrows; ++r) {
-          if(!parent.nulls[slot][r]) keys.push_back(parent.vals[slot][r]);
+        for(size_t r = 0; r < parent.data->nrows; ++r) {
+          if(!parent.data->nulls[slot][r]) keys.push_back(parent.data->vals[slot][r]);
         }
         std::sort(keys.begin(), keys.end());
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
@@ -2242,7 +2386,7 @@ static bool warp_pj_execute(warp_pj_plan &plan, std::string *error) {
         }
       }
     }
-    const bool built = parallel ? warp_pj_build_parallel(build_table, snap, thd, error) : warp_pj_build(build_table, error);
+    const bool built = parallel ? warp_pj_build_parallel(build_table, snap, thd, error) : warp_pj_build_shared(build_table, thd, error);
     build_table.pushed_where = saved_where;
     if(!built) {
       return false;
@@ -2251,7 +2395,7 @@ static bool warp_pj_execute(warp_pj_plan &plan, std::string *error) {
 
   plan.distinct_seen.reset();
   if(plan.distinct_level >= 1 && plan.distinct_level <= plan.nbuild && !plan.sink && plan.exports.empty()) {
-    plan.distinct_seen.reset(new std::atomic<uint8_t>[plan.tables[plan.distinct_level].nrows + 1]());
+    plan.distinct_seen.reset(new std::atomic<uint8_t>[plan.tables[plan.distinct_level].data->nrows + 1]());
   }
 
   /* a table that is joined to the probe table by one column and has few rows (it
@@ -2288,15 +2432,15 @@ static bool warp_pj_execute(warp_pj_plan &plan, std::string *error) {
     }
     std::vector<int64_t> keys;
     bool small = true;
-    if(t.hash.dense_range != 0) {
-      for(uint64_t i = 0; i < t.hash.dense_range && small; ++i) {
-        if(t.hash.dense[i] != 0) {
-          keys.push_back(t.hash.dense_min + (int64_t)i);
+    if(t.data->hash.dense_range != 0) {
+      for(uint64_t i = 0; i < t.data->hash.dense_range && small; ++i) {
+        if(t.data->hash.dense[i] != 0) {
+          keys.push_back(t.data->hash.dense_min + (int64_t)i);
           small = keys.size() <= 200000;
         }
       }
-    } else if(t.hash.sparse.size() <= 200000) {
-      for(const auto &entry : t.hash.sparse) keys.push_back(entry.first);
+    } else if(t.data->hash.sparse.size() <= 200000) {
+      for(const auto &entry : t.data->hash.sparse) keys.push_back(entry.first);
     } else {
       small = false;
     }
@@ -2677,12 +2821,13 @@ int ha_warp::pj_follower_next(uchar *buf) {
        join with this scan as its inner side) makes the row of NULLs */
     return HA_ERR_END_OF_FILE;
   }
-  pj_set_rowid(t.rowids[row]);
+  pj_set_rowid(t.data->rowids[row]);
   position(buf);  // see pj_next
-  const uchar *image = &t.arena[(size_t)row * t.image_len];
-  for(const auto &r : t.ranges) {
-    memcpy(buf + r.first, image, r.second);
-    image += r.second;
+  if(t.image_len != 0) {
+    const uchar *image = &t.data->arena[t.data->image_at[row]];
+    for(const auto &r : t.ranges) {
+      image = r.restore(image, buf);
+    }
   }
   return 0;
 }

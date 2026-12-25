@@ -28,6 +28,10 @@
 - **Opening the partitions of a table is faster**: the time was quadratic in
   the number of partitions, and their metadata is now read by up to 8 threads.
   1362 partitions: 220 ms to 18 ms.
+- **Join views are filled with less memory**: the sessions that fill a view
+  share the rows of the tables that the first table is joined to, a string of
+  these rows takes the space of its value and not of its column, and the
+  generated `mv$row_id` is not locked and remembered for every row.
 
 ### Upgrade notes
 

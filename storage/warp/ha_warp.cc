@@ -1916,7 +1916,8 @@ int ha_warp::write_row_impl(uchar *buf) {
   }
 
   /* UNIQUE and PRIMARY KEY: no other row may have the keys of this one */
-  if(has_unique_keys()) {
+  const bool check_unique = has_unique_keys() && !unique_keys_are_generated(buf);
+  if(check_unique) {
     const int error = check_unique_keys(buf);
     if(error != 0) DBUG_RETURN(error);
   }
@@ -1934,7 +1935,7 @@ int ha_warp::write_row_impl(uchar *buf) {
   */
   writer->appendRow(buffer.c_ptr(), ",");
   stats.records = ++unadjusted_records;
-  if(has_unique_keys()) {
+  if(check_unique) {
     remember_unique_keys(buf);
     buffered_rowids.insert(current_rowid);
   }
@@ -5401,6 +5402,37 @@ bool ha_warp::build_unique_cache() {
   }
   warp_xa_restore_key_locks(key_locks);
   share->unique_cache_built = true;
+  return true;
+}
+
+/* The sessions that fill a materialized view (sql_mview.cc,
+   make_populate_session) write to a table that was empty and that nobody else
+   writes to.  If its only UNIQUE index is the one of the AUTO_INCREMENT column
+   and the value of this row was generated, no other row has it: it is neither
+   looked for nor locked nor remembered, which takes more than 100 bytes for
+   every row until the transaction ends.  The cache of the keys is read from
+   disk when it is needed. */
+bool ha_warp::unique_keys_are_generated(const uchar *record) {
+  const THD *thd = table->in_use;
+  if(thd->system_thread != SYSTEM_THREAD_BACKGROUND ||
+     !(thd->variables.option_bits & OPTION_RELAXED_UNIQUE_CHECKS) ||
+     table->next_number_field == nullptr || record != table->record[0] || is_partition_child ||
+     insert_id_for_cur_row == 0) {
+    return false;
+  }
+  for(uint k = 0; k < table->s->keys; ++k) {
+    const KEY *key = &table->key_info[k];
+    if((key->flags & HA_NOSAME) &&
+       (key->user_defined_key_parts != 1 ||
+        key->key_part[0].field->field_index() != table->next_number_field->field_index())) {
+      return false;
+    }
+  }
+  std::lock_guard<std::mutex> guard(share->unique_mtx);
+  if(share->unique_cache_built) {
+    share->unique_caches.clear();
+    share->unique_cache_built = false;
+  }
   return true;
 }
 
