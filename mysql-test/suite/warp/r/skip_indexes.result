@@ -211,6 +211,85 @@ skipped
 COUNT(*)	MIN(t.id)	MAX(t.id)
 2	5	70000
 DROP TABLE small;
+# star aggregation: the condition is on another column of the dimension, the
+# partitions without one of its keys are not read
+CREATE TABLE sd (k INT, y INT, name VARCHAR(10) COLLATE utf8mb4_bin) ENGINE=WARP;
+INSERT INTO sd SELECT x * 100, x DIV 500, CONCAT('n', x % 3) FROM seq WHERE x <= 2000;
+INSERT INTO sd VALUES (NULL, 1, 'null'), (-5, 1, 'negative'), (0, 77, 'zero'), (900000, 88, 'none'), (1, 99, 'ends'), (199999, 99, 'ends');
+CREATE TABLE sd2 (k BIGINT, c INT) ENGINE=WARP;
+INSERT INTO sd2 SELECT x, x DIV 50000 FROM seq WHERE x <= 150000;
+SELECT name, COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 0 GROUP BY name ORDER BY name;
+skipped
+3
+name	COUNT(*)	SUM(t.dc)
+n0	166	-3110425.00
+n1	167	-3131250.00
+n2	166	-3114575.00
+SELECT COUNT(*), SUM(t.bs) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 3;
+skipped
+2
+COUNT(*)	SUM(t.bs)
+500	3372750000000037475000
+# the keys are around the partitions in the middle, not in them
+SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 99;
+skipped
+2
+COUNT(*)	SUM(t.dc)
+2	0.00
+# no partition is left, no row of the dimension is left
+SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 88;
+skipped
+4
+COUNT(*)	SUM(t.dc)
+0	NULL
+SELECT name, COUNT(*) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 88 GROUP BY name;
+skipped
+4
+name	COUNT(*)
+SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 12345;
+skipped
+5
+COUNT(*)	SUM(t.dc)
+0	NULL
+# a join column with NULL, which is stored as 0: it joins neither 0 nor NULL
+SELECT sd.y, COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.n WHERE sd.y IN (1, 77) GROUP BY sd.y ORDER BY sd.y;
+skipped
+0
+y	COUNT(*)	SUM(t.dc)
+1	500	-3131250.00
+SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.n WHERE sd.y = 77;
+skipped
+2
+COUNT(*)	SUM(t.dc)
+0	NULL
+# more keys than are kept in order: the smallest and the largest are used
+SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd2 ON sd2.k = t.id WHERE sd2.c < 3;
+skipped
+1
+COUNT(*)	SUM(t.dc)
+149999	-937493750.00
+# two dimensions, and a condition on the large table
+SELECT sd.name, COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id JOIN sd2 ON sd2.k = t.n WHERE sd.y IN (0, 1, 2) AND sd2.c = 2 GROUP BY sd.name ORDER BY sd.name;
+skipped
+4
+name	COUNT(*)	SUM(t.dc)
+n0	93	325500.00
+n1	94	327825.00
+n2	94	330175.00
+SELECT sd.y, COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id JOIN sd2 ON sd2.k = t.n WHERE sd2.c < 3 AND t.dc < -15000 GROUP BY sd.y ORDER BY sd.y;
+skipped
+3
+y	COUNT(*)	SUM(t.dc)
+0	399	-7980000.00
+99	1	-24999.75
+SET SESSION warp_star_aggregation_blocks = OFF;
+SELECT COUNT(*), SUM(t.bs) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 3;
+skipped
+2
+COUNT(*)	SUM(t.bs)
+500	3372750000000037475000
+SET SESSION warp_star_aggregation_blocks = DEFAULT;
+DROP TABLE sd, sd2;
 # a prepared statement with other values
 PREPARE p FROM 'SELECT COUNT(*), MIN(id) FROM t WHERE id > ? AND id < ?';
 SET @a = 199000, @b = 199010;

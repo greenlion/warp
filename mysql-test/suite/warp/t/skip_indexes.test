@@ -108,6 +108,46 @@ INSERT INTO small VALUES (NULL, 1), (5, 1), (70000, 1), (500000, 1);
 --source suite/warp/include/skip_indexes_check.inc
 DROP TABLE small;
 
+--echo # star aggregation: the condition is on another column of the dimension, the
+--echo # partitions without one of its keys are not read
+CREATE TABLE sd (k INT, y INT, name VARCHAR(10) COLLATE utf8mb4_bin) ENGINE=WARP;
+INSERT INTO sd SELECT x * 100, x DIV 500, CONCAT('n', x % 3) FROM seq WHERE x <= 2000;
+INSERT INTO sd VALUES (NULL, 1, 'null'), (-5, 1, 'negative'), (0, 77, 'zero'), (900000, 88, 'none'), (1, 99, 'ends'), (199999, 99, 'ends');
+CREATE TABLE sd2 (k BIGINT, c INT) ENGINE=WARP;
+INSERT INTO sd2 SELECT x, x DIV 50000 FROM seq WHERE x <= 150000;
+--let $q= SELECT name, COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 0 GROUP BY name ORDER BY name
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), SUM(t.bs) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 3
+--source suite/warp/include/skip_indexes_check.inc
+--echo # the keys are around the partitions in the middle, not in them
+--let $q= SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 99
+--source suite/warp/include/skip_indexes_check.inc
+--echo # no partition is left, no row of the dimension is left
+--let $q= SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 88
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT name, COUNT(*) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 88 GROUP BY name
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 12345
+--source suite/warp/include/skip_indexes_check.inc
+--echo # a join column with NULL, which is stored as 0: it joins neither 0 nor NULL
+--let $q= SELECT sd.y, COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.n WHERE sd.y IN (1, 77) GROUP BY sd.y ORDER BY sd.y
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.n WHERE sd.y = 77
+--source suite/warp/include/skip_indexes_check.inc
+--echo # more keys than are kept in order: the smallest and the largest are used
+--let $q= SELECT COUNT(*), SUM(t.dc) FROM t JOIN sd2 ON sd2.k = t.id WHERE sd2.c < 3
+--source suite/warp/include/skip_indexes_check.inc
+--echo # two dimensions, and a condition on the large table
+--let $q= SELECT sd.name, COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id JOIN sd2 ON sd2.k = t.n WHERE sd.y IN (0, 1, 2) AND sd2.c = 2 GROUP BY sd.name ORDER BY sd.name
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT sd.y, COUNT(*), SUM(t.dc) FROM t JOIN sd ON sd.k = t.id JOIN sd2 ON sd2.k = t.n WHERE sd2.c < 3 AND t.dc < -15000 GROUP BY sd.y ORDER BY sd.y
+--source suite/warp/include/skip_indexes_check.inc
+SET SESSION warp_star_aggregation_blocks = OFF;
+--let $q= SELECT COUNT(*), SUM(t.bs) FROM t JOIN sd ON sd.k = t.id WHERE sd.y = 3
+--source suite/warp/include/skip_indexes_check.inc
+SET SESSION warp_star_aggregation_blocks = DEFAULT;
+DROP TABLE sd, sd2;
+
 --echo # a prepared statement with other values
 PREPARE p FROM 'SELECT COUNT(*), MIN(id) FROM t WHERE id > ? AND id < ?';
 SET @a = 199000, @b = 199010;
