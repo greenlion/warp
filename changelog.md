@@ -24,9 +24,19 @@
 - **Existing partitions have no ranges and are read as before.**
   `OPTIMIZE TABLE` adds the ranges. An older version reads the new partitions
   and ignores the ranges.
+- **`FLOAT` and `DOUBLE` columns written by earlier versions have inexact
+  values**: a `FLOAT` was rounded to 6 digits, a `DOUBLE` could differ in its
+  last digits. New rows are exact. The lost digits can not be restored, also
+  not by `OPTIMIZE TABLE`: load the data again to correct it.
 
 ### Bug fixes
 
+- **`FLOAT` and `DOUBLE` columns store the value that was inserted.**
+  Comparisons near a stored value were wrong before. `IN` lists on `FLOAT`
+  columns do not round their constants any more.
+- **Joins that lost rows**: a join of a `FLOAT`, `DOUBLE` or `DECIMAL` column
+  with an integer column, and a join with a condition on two columns of one
+  table (`t.int_col = t.float_col`).
 - **Joins with `<=>` lost the rows that are NULL on both sides** when the other
   table had a condition, when the key came from an outer join, when a derived
   table with `GROUP BY` was joined, or when the engine joined through an index

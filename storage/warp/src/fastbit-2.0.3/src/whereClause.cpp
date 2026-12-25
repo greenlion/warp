@@ -665,13 +665,8 @@ int ibis::whereClause::verifyExpr(ibis::qExpr *&xp0, const ibis::part& part0,
                     << part0.name() << " does not contain a column named "
                     << range->colName();
             }
-            else if (col->type() == ibis::FLOAT) {
-                // reduce the precision of the bounds
-                ibis::array_t<double>& val = range->getValues();
-                for (ibis::array_t<double>::iterator it = val.begin();
-                     it != val.end(); ++ it)
-                    *it = static_cast<float>(*it);
-            }
+            // The values are not rounded to float for a FLOAT column: like
+            // the bounds of a continuous range they are compared as doubles.
         }
         break;}
     case ibis::qExpr::ANYSTRING : {

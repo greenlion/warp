@@ -1,0 +1,98 @@
+--echo #
+--echo # FLOAT and DOUBLE columns hold the value that was inserted, and are
+--echo # compared with constants, columns and the keys of joins like in InnoDB
+--echo #
+SET SESSION cte_max_recursion_depth = 1000000;
+SET SESSION warp_partition_max_rows = 70000;
+
+--echo # The first partition has a bitmap index, the last one is too small
+CREATE TABLE i (id INT NOT NULL, n INT, f FLOAT, d DOUBLE, f2 FLOAT(12,3), dc DECIMAL(10,2)) ENGINE=InnoDB;
+INSERT INTO i SELECT x, x MOD 11 - 5, IF(x MOD 9 = 0, NULL, (x - 40000) / 7), IF(x MOD 8 = 0, NULL, (x - 40000) * 1.1e0 / 3),
+  (x - 40000) / 7, x / 4
+  FROM (WITH RECURSIVE q(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM q WHERE x < 80000) SELECT x FROM q) s;
+INSERT INTO i VALUES (90001, 0, -0e0, -0e0, 0, 0), (90002, 1, 1.4e-45, 5e-324, 0, 0), (90003, 1, -1.4e-45, -5e-324, 0, 0),
+  (90004, 2, 3.4028234e38, 1.7976931348623157e308, 0, 0), (90005, 2, -3.4028234e38, -1.7976931348623157e308, 0, 0),
+  (90006, 3, 1.17549435e-38, 2.2250738585072014e-308, 0, 0), (90007, 3, 16777217, 0.1e0 + 0.2e0, 0, 0),
+  (90008, 3, 0.1, 0.1, 0, 0), (90009, 3, 0.3, 0.3, 0, 0), (90010, 3, 3, 3, 3, 3);
+CREATE TABLE w (id INT NOT NULL, n INT, f FLOAT, d DOUBLE, f2 FLOAT(12,3), dc DECIMAL(10,2)) ENGINE=WARP;
+INSERT INTO w SELECT * FROM i ORDER BY id;
+
+--echo # The values are the same (0)
+SELECT COUNT(*) FROM w JOIN i USING (id)
+  WHERE NOT (CAST(w.f AS DOUBLE) <=> CAST(i.f AS DOUBLE) AND w.d <=> i.d AND CAST(w.f2 AS DOUBLE) <=> CAST(i.f2 AS DOUBLE));
+SELECT id, CAST(f AS DOUBLE), d FROM w WHERE id > 90000 ORDER BY id;
+
+--echo # Conditions: only the ones with a different result are shown (none)
+--disable_query_log
+CREATE TABLE cond (k INT AUTO_INCREMENT PRIMARY KEY, c VARCHAR(200)) ENGINE=InnoDB;
+# around the row 33333: f is -952.4285888671875, d is -2444.5666666666671
+INSERT INTO cond (c)
+  WITH v(c) AS (VALUES ROW('-952.4285888671875e0'), ROW('-952.4285888671874e0'), ROW('-952.4285888671876e0'), ROW('-952.4286e0'),
+      ROW('-952.43e0'), ROW('-952.42852783203125e0'), ROW('-952.42864990234375e0'), ROW('-952.4285888671875'), ROW('-952.4286'),
+      ROW("'-952.4285888671875'"), ROW('-952'), ROW('(-476.21429443359375e0 * 2)'), ROW('-0e0'), ROW('1.401298464324817e-45'),
+      ROW('3.4028234663852886e38'), ROW('0.1e0'), ROW('0.10000000149011612e0')),
+    o(o) AS (VALUES ROW('='), ROW('<>'), ROW('<'), ROW('<='), ROW('>'), ROW('>='))
+  SELECT CONCAT('f ', o, ' ', c) FROM v, o UNION ALL SELECT CONCAT(c, ' ', o, ' f') FROM v, o WHERE o IN ('<', '>=');
+INSERT INTO cond (c)
+  WITH v(c) AS (SELECT CONCAT(CAST(d AS CHAR), IF(d LIKE '%e%', '', 'e0')) FROM i WHERE id IN (33333, 33334, 90002, 90004, 90005, 90006, 90007, 90009)
+      UNION ALL VALUES ROW('(0.1e0 + 0.2e0)'), ROW('0.3'), ROW('-2444.57e0')),
+    o(o) AS (VALUES ROW('='), ROW('<>'), ROW('<'), ROW('<='), ROW('>'), ROW('>='))
+  SELECT CONCAT('d ', o, ' ', c) FROM v, o;
+INSERT INTO cond (c) VALUES
+  ('f BETWEEN -952.4285888671875e0 AND -952e0'), ('f BETWEEN -952.4285888671874e0 AND -952e0'), ('f BETWEEN -953e0 AND -952.4285888671875e0'),
+  ('f NOT BETWEEN -952.43e0 AND 100e0'), ('NOT (f > -952.43e0)'), ('NOT (d <= -2444.57e0)'),
+  ('f IN (-952.4286e0, 0.1e0, 7e0)'), ('f IN (-952.4285888671875e0, 0.10000000149011612e0, 7e0)'), ('f IN (-952.4285888671874e0)'),
+  ('f IN (-952.4285888671874e0, -7.000000000000001e0)'), ('f NOT IN (-952.4285888671875e0, 0.1e0, 7e0)'),
+  ('d IN (0.3e0, 0.1e0, 1.7976931348623157e308)'), ('d IN (0.30000000000000004e0, 1e0, 2e0)'),
+  ('f = f2'), ('f < d'), ('f > d'), ('f = d'), ('n = f'), ('f >= n'), ('f2 <= -952.429e0'), ('f2 > -952.429e0');
+# (without the gaps of AUTO_INCREMENT)
+ALTER TABLE cond DROP COLUMN k;
+ALTER TABLE cond ADD COLUMN k INT AUTO_INCREMENT PRIMARY KEY;
+let $k= `SELECT MAX(k) FROM cond`;
+--echo # $k conditions
+while ($k)
+{
+  let $c= `SELECT c FROM cond WHERE k = $k`;
+  let $right= `SELECT CONCAT_WS(',', COUNT(*), MIN(id), MAX(id), SUM(id)) FROM i WHERE $c`;
+  SET warp_skip_indexes = ON;
+  let $on= `SELECT CONCAT_WS(',', COUNT(*), MIN(id), MAX(id), SUM(id)) FROM w WHERE $c`;
+  SET warp_skip_indexes = OFF;
+  let $off= `SELECT CONCAT_WS(',', COUNT(*), MIN(id), MAX(id), SUM(id)) FROM w WHERE $c`;
+  SET warp_skip_indexes = DEFAULT;
+  if ($on != $right)
+  {
+    --echo $c: $on, InnoDB $right
+  }
+  if ($off != $right)
+  {
+    --echo $c without skip indexes: $off, InnoDB $right
+  }
+  dec $k;
+}
+--enable_query_log
+
+--echo # Parameters
+PREPARE s FROM 'SELECT COUNT(*) FROM w WHERE f > ? AND f IN (?, ?, ?)';
+SELECT CAST(f AS DOUBLE), CAST(f AS DOUBLE) - 1e-10 INTO @f, @below FROM i WHERE id = 33333;
+SET @other = 1e0;
+EXECUTE s USING @f, @f, @other, @other;
+EXECUTE s USING @below, @f, @other, @other;
+EXECUTE s USING @below, @below, @other, @other;
+
+--echo # The keys of a join
+CREATE TABLE k (k INT, f FLOAT, d DOUBLE, g INT) ENGINE=WARP;
+INSERT INTO k SELECT (id - 40000) DIV 7, f, d, id MOD 3 FROM i WHERE id MOD 700 = 6 OR id > 90000;
+CREATE TABLE ki ENGINE=InnoDB AS SELECT * FROM k;
+--disable_query_log
+let $j= 9;
+while ($j)
+{
+  let $on= `SELECT ELT($j, 't.f = k.f', 't.d = k.d', 't.f = k.d', 't.d = k.f', 't.f = k.k', 't.d = k.k', 't.dc = k.k', 't.n = k.f', 't.d = k.d AND t.n = t.f')`;
+  let $right= `SELECT CONCAT_WS(',', COUNT(*), SUM(t.id)) FROM i t JOIN ki k ON $on WHERE k.g = 1`;
+  let $warp= `SELECT CONCAT_WS(',', COUNT(*), SUM(t.id)) FROM w t JOIN k ON $on WHERE k.g = 1`;
+  --echo $on: $warp, InnoDB $right
+  dec $j;
+}
+--enable_query_log
+
+DROP TABLE w, i, k, ki, cond;

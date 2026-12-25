@@ -3331,7 +3331,7 @@ ibis::qDiscreteRange::qDiscreteRange(const char *col, const char *nums)
         char *stmp;
         double dtmp = strtod(str, &stmp);
         if (stmp > str) {// get a value, maybe HUGE_VAL, INF, NAN
-            if (dtmp < DBL_MAX && dtmp > -DBL_MAX)
+            if (dtmp <= DBL_MAX && dtmp >= -DBL_MAX)
                 dset.insert(dtmp);
             str = stmp + strspn(stmp, "\n\v\t, ");
         }
@@ -4137,7 +4137,7 @@ ibis::qAnyAny::qAnyAny(const char *pre, const char *val)
         char *stmp;
         double dtmp = strtod(str, &stmp);
         if (stmp > str) {// get a value, maybe HUGE_VAL, INF, NAN
-            if (dtmp < DBL_MAX && dtmp > -DBL_MAX)
+            if (dtmp <= DBL_MAX && dtmp >= -DBL_MAX)
                 dset.insert(dtmp);
             str = stmp + strspn(stmp, "\n\v\t, ");
         }
