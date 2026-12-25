@@ -33,8 +33,6 @@ EXPLAIN
     -> Table scan on f, with parallel hash join
     -> Table scan on d, joined by the parallel hash join
 
-Warnings:
-Note	1003	/* select#1 */ select `f`.`id` AS `id`,`d`.`g` AS `g` from `test`.`f_w` `f` join `test`.`d_w` `d` where ((`f`.`k` = `d`.`k`) and (`f`.`e` = 'a'))
 SELECT f.id, f.e, f.en, d.g, d.e FROM f_w f JOIN d_w d ON d.k = f.k WHERE f.e = 'a' ORDER BY f.id LIMIT 3;
 id	e	en	g	e
 3	a	y	4	b

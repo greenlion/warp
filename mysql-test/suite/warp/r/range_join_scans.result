@@ -31,8 +31,6 @@ EXPLAIN
                 -> Hash
                     -> Table scan on d
 
-Warnings:
-Note	1003	/* select#1 */ select `t`.`id` AS `id`,`d`.`g` AS `g` from `test`.`w` `t` join `test`.`dw` `d` where ((`t`.`id` = `d`.`k`) and (`t`.`y` = 9) and (`d`.`g` = 4) and (`t`.`s` between 'k0002000' and 'k0009500') and (`t`.`a` <= 50)) order by `t`.`id` limit 4
 FLUSH STATUS;
 SELECT t.id, d.g FROM w t JOIN dw d ON d.k = t.id
 WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
@@ -66,8 +64,6 @@ EXPLAIN
                     -> Filter: (d.g = 4)
                         -> Table scan on d
 
-Warnings:
-Note	1003	/* select#1 */ select `t`.`id` AS `id`,`d`.`g` AS `g` from `test`.`w` `t` join `test`.`di` `d` where ((`t`.`id` = `d`.`k`) and (`t`.`y` = 9) and (`d`.`g` = 4) and (`t`.`s` between 'k0002000' and 'k0009500') and (`t`.`a` <= 50)) order by `t`.`id` limit 4
 FLUSH STATUS;
 SELECT t.id, d.g FROM w t JOIN di d ON d.k = t.id
 WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
@@ -98,8 +94,6 @@ EXPLAIN
             -> Hash
                 -> Table scan on d
 
-Warnings:
-Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,sum(`t`.`id`) AS `SUM(t.id)` from `test`.`dw` `d` join `test`.`w` `t` where ((`t`.`y` = 9) and (`d`.`g` = 4) and (`t`.`id` > `d`.`k`))
 FLUSH STATUS;
 SELECT COUNT(*), SUM(t.id) FROM dw d JOIN w t ON t.id > d.k
 WHERE d.g = 4 AND t.y = 9;
@@ -121,8 +115,6 @@ EXPLAIN
             -> Hash
                 -> Table scan on d
 
-Warnings:
-Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,sum(`t`.`id`) AS `SUM(t.id)` from `test`.`dw` `d` join `test`.`w` `t` where ((`d`.`g` = 4) and (`t`.`id` between `d`.`k` and (`d`.`k` + 3)))
 FLUSH STATUS;
 SELECT COUNT(*), SUM(t.id) FROM dw d
 JOIN w t ON t.id BETWEEN d.k AND d.k + 3 WHERE d.g = 4;
@@ -144,8 +136,6 @@ EXPLAIN
         -> Hash
             -> Table scan on t
 
-Warnings:
-Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,count(`t`.`id`) AS `COUNT(t.id)`,sum(`t`.`id`) AS `SUM(t.id)` from `test`.`dw` `d` left join `test`.`w` `t` on(((`t`.`y` = 9) and (`t`.`id` between `d`.`k` and (`d`.`k` + 3)))) where (`d`.`g` = 4)
 FLUSH STATUS;
 SELECT COUNT(*), COUNT(t.id), SUM(t.id) FROM dw d
 LEFT JOIN w t ON t.id BETWEEN d.k AND d.k + 3 AND t.y = 9
@@ -171,7 +161,6 @@ EXPLAIN
 Warnings:
 Note	1276	Field or reference 'test.d.k' of SELECT #2 was resolved in SELECT #1
 Note	1276	Field or reference 'test.d.k' of SELECT #2 was resolved in SELECT #1
-Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,sum(`d`.`k`) AS `SUM(d.k)` from `test`.`dw` `d` semi join (`test`.`w` `t`) where ((`t`.`y` = 9) and (`d`.`g` = 4) and (`t`.`id` > `d`.`k`) and (`t`.`id` < (`d`.`k` + 3)))
 FLUSH STATUS;
 SELECT COUNT(*), SUM(d.k) FROM dw d WHERE d.g = 4 AND EXISTS
 (SELECT 1 FROM w t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
@@ -195,7 +184,6 @@ EXPLAIN
 Warnings:
 Note	1276	Field or reference 'test.d.k' of SELECT #2 was resolved in SELECT #1
 Note	1276	Field or reference 'test.d.k' of SELECT #2 was resolved in SELECT #1
-Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,sum(`d`.`k`) AS `SUM(d.k)` from `test`.`dw` `d` anti join (`test`.`w` `t`) on(((`t`.`y` = 9) and (`t`.`id` > `d`.`k`) and (`t`.`id` < (`d`.`k` + 3)))) where (`d`.`g` = 4)
 FLUSH STATUS;
 SELECT COUNT(*), SUM(d.k) FROM dw d WHERE d.g = 4 AND NOT EXISTS
 (SELECT 1 FROM w t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
@@ -214,8 +202,6 @@ EXPLAIN
     -> Table scan on d
     -> Index lookup on t using id (id = d.k)
 
-Warnings:
-Note	1003	/* select#1 */ select `d`.`k` AS `k`,`t`.`y` AS `y` from `test`.`di` `d` left join `test`.`w` `t` on((`t`.`id` = `d`.`k`)) where true
 EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM dw d JOIN w t FORCE INDEX (id)
 ON t.id BETWEEN d.k AND d.k + 3 WHERE d.k < 30;
 EXPLAIN
@@ -225,8 +211,6 @@ EXPLAIN
         -> Filter: (t.id between d.k and (d.k + 3))
             -> Index range scan on t (re-planned for each iteration)
 
-Warnings:
-Note	1003	/* select#1 */ select count(0) AS `COUNT(*)` from `test`.`dw` `d` join `test`.`w` `t` FORCE INDEX (`id`) where ((`d`.`k` < 30) and (`t`.`id` between `d`.`k` and (`d`.`k` + 3)))
 SELECT COUNT(*) FROM dw d JOIN w t FORCE INDEX (id)
 ON t.id BETWEEN d.k AND d.k + 3 WHERE d.k < 30;
 COUNT(*)
