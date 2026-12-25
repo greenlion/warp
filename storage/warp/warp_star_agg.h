@@ -1568,45 +1568,6 @@ static bool warp_star_may_join(const warp_star_agg &plan, const ibis::part *part
   return true;
 }
 
-/* What a partition holds of transactions and row ids: the transactions that
-   wrote its rows and the range of its row ids.  With these a query knows,
-   without reading the two columns, that every row of the partition is
-   visible: all the transactions are visible to it, no row has a history lock
-   and no row id of the range is in the bitmap of the deleted rows.  That is
-   the answer of the checks that are made row by row otherwise (and that are
-   made when it is not the case).  The facts are kept for the files they were
-   read from: a partition that is written to or made again (purge) has other
-   files. */
-struct warp_star_file_id {
-  ino_t inode = 0;
-  off_t size = 0;
-  struct timespec mtime = {0, 0};
-  bool read(const std::string &path) {
-    struct stat st;
-    if(stat(path.c_str(), &st) != 0) {
-      return false;
-    }
-    inode = st.st_ino;
-    size = st.st_size;
-    mtime = st.st_mtim;
-    return true;
-  }
-  bool operator==(const warp_star_file_id &o) const {
-    return inode == o.inode && size == o.size && mtime.tv_sec == o.mtime.tv_sec &&
-           mtime.tv_nsec == o.mtime.tv_nsec;
-  }
-};
-struct warp_star_part_facts {
-  warp_star_file_id trx_file, rowid_file;
-  size_t nrows = 0;
-  std::vector<uint64_t> trx_ids;   // the transactions of the rows
-  bool many_trx = false;           // more than are kept: not known
-  uint64_t min_rowid = 0, max_rowid = 0;
-};
-static const size_t WARP_STAR_MAX_PART_TRX = 256;
-static std::mutex warp_star_facts_mutex;
-static std::unordered_map<std::string, std::shared_ptr<const warp_star_part_facts>> warp_star_facts;
-
 /* The rows of the partition that the transaction may not see: empty if it
    may see all of them, else a marker per row. */
 static bool warp_star_invisible(ibis::part *part, const warp_star_snapshot &snap,
@@ -1621,58 +1582,20 @@ static bool warp_star_invisible(ibis::part *part, const warp_star_snapshot &snap
     return false;
   }
 
-  std::shared_ptr<const warp_star_part_facts> facts;
-  warp_star_file_id trx_file, rowid_file;
+  std::shared_ptr<const warp_part_facts> facts;
+  warp_file_id trx_file, rowid_file;
   const bool have_files =
       rcol != nullptr && trx_file.read(dir + "/t") && rowid_file.read(dir + "/r");
   if(have_files) {
-    {
-      std::lock_guard<std::mutex> guard(warp_star_facts_mutex);
-      auto found = warp_star_facts.find(dir);
-      if(found != warp_star_facts.end()) {
-        facts = found->second;
-      }
-    }
-    if(facts != nullptr && !(facts->nrows == nrows && facts->trx_file == trx_file &&
-                             facts->rowid_file == rowid_file)) {
-      facts.reset();
-    }
+    facts = warp_known_part_facts(dir, nrows, trx_file, rowid_file);
     if(facts == nullptr) {
       /* the two columns are read once, for the queries that follow */
       if(tcol->getValuesArray(&trx_array) != 0 || trx_array.size() != nrows ||
          rcol->getValuesArray(&rowid_array) != 0 || rowid_array.size() != nrows) {
         return false;
       }
-      auto made = std::make_shared<warp_star_part_facts>();
-      made->trx_file = trx_file;
-      made->rowid_file = rowid_file;
-      made->nrows = nrows;
-      const uint64_t *trx_ids = trx_array.begin();
-      const uint64_t *row_ids = rowid_array.begin();
-      uint64_t previous = 0, lo = UINT64_MAX, hi = 0;
-      for(size_t i = 0; i < nrows; ++i) {
-        if((i == 0 || trx_ids[i] != previous) && !made->many_trx) {
-          previous = trx_ids[i];
-          if(std::find(made->trx_ids.begin(), made->trx_ids.end(), previous) ==
-             made->trx_ids.end()) {
-            if(made->trx_ids.size() == WARP_STAR_MAX_PART_TRX) {
-              made->many_trx = true;
-            } else {
-              made->trx_ids.push_back(previous);
-            }
-          }
-        }
-        lo = std::min(lo, row_ids[i]);
-        hi = std::max(hi, row_ids[i]);
-      }
-      made->min_rowid = lo;
-      made->max_rowid = hi;
-      facts = made;
-      std::lock_guard<std::mutex> guard(warp_star_facts_mutex);
-      if(warp_star_facts.size() >= 1000000) {
-        warp_star_facts.clear();
-      }
-      warp_star_facts[dir] = facts;
+      facts = warp_remember_part_facts(dir, nrows, trx_file, rowid_file, trx_array.begin(),
+                                       rowid_array.begin());
     }
 
     bool all_visible = !facts->many_trx;

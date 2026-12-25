@@ -74,6 +74,112 @@ bool warp_global_data::is_row_purgeable(uint64_t rowid, uint64_t trx_id) {
   return !is_trx_committed(trx_id);
 }
 
+/* What a partition holds of transactions and row ids: the transactions that
+   wrote its rows and the range of its row ids.  With these a query knows,
+   without reading the two columns, that every row of the partition is
+   visible: all the transactions are visible to it, no row has a history lock
+   and no row id of the range is in the bitmap of the deleted rows.  The purge
+   knows that there is nothing to remove.  That is the answer of the checks
+   that are made row by row otherwise (and that are made when it is not the
+   case).  The facts are kept for the files they were read from: a partition
+   that is written to or made again (purge) has other files. */
+struct warp_file_id {
+  ino_t inode = 0;
+  off_t size = 0;
+  struct timespec mtime = {0, 0};
+  bool read(const std::string &path) {
+    struct stat st;
+    if(stat(path.c_str(), &st) != 0) {
+      return false;
+    }
+    inode = st.st_ino;
+    size = st.st_size;
+    mtime = st.st_mtim;
+    return true;
+  }
+  bool operator==(const warp_file_id &o) const {
+    return inode == o.inode && size == o.size && mtime.tv_sec == o.mtime.tv_sec &&
+           mtime.tv_nsec == o.mtime.tv_nsec;
+  }
+};
+struct warp_part_facts {
+  warp_file_id trx_file, rowid_file;
+  size_t nrows = 0;
+  std::vector<uint64_t> trx_ids;   // the transactions of the rows
+  bool many_trx = false;           // more than are kept: not known
+  uint64_t min_rowid = 0, max_rowid = 0;
+};
+static const size_t WARP_MAX_PART_TRX = 256;
+static std::mutex warp_part_facts_mutex;
+static std::unordered_map<std::string, std::shared_ptr<const warp_part_facts>> warp_all_part_facts;
+
+/* The facts of the partition if they are known for these files, else a nil
+   pointer.  nrows is 0 if the caller has not read the number of rows. */
+static std::shared_ptr<const warp_part_facts> warp_known_part_facts(
+    const std::string &dir, size_t nrows, const warp_file_id &trx_file,
+    const warp_file_id &rowid_file) {
+  std::lock_guard<std::mutex> guard(warp_part_facts_mutex);
+  auto found = warp_all_part_facts.find(dir);
+  if(found == warp_all_part_facts.end() || (nrows != 0 && found->second->nrows != nrows) ||
+     !(found->second->trx_file == trx_file) || !(found->second->rowid_file == rowid_file)) {
+    return nullptr;
+  }
+  return found->second;
+}
+
+/* the facts of the values of the two columns, which are kept */
+static std::shared_ptr<const warp_part_facts> warp_remember_part_facts(
+    const std::string &dir, size_t nrows, const warp_file_id &trx_file,
+    const warp_file_id &rowid_file, const uint64_t *trx_ids, const uint64_t *row_ids) {
+  auto made = std::make_shared<warp_part_facts>();
+  made->trx_file = trx_file;
+  made->rowid_file = rowid_file;
+  made->nrows = nrows;
+  uint64_t previous = 0, lo = UINT64_MAX, hi = 0;
+  for(size_t i = 0; i < nrows; ++i) {
+    if((i == 0 || trx_ids[i] != previous) && !made->many_trx) {
+      previous = trx_ids[i];
+      if(std::find(made->trx_ids.begin(), made->trx_ids.end(), previous) == made->trx_ids.end()) {
+        if(made->trx_ids.size() == WARP_MAX_PART_TRX) {
+          made->many_trx = true;
+        } else {
+          made->trx_ids.push_back(previous);
+        }
+      }
+    }
+    lo = std::min(lo, row_ids[i]);
+    hi = std::max(hi, row_ids[i]);
+  }
+  made->min_rowid = lo;
+  made->max_rowid = hi;
+  std::lock_guard<std::mutex> guard(warp_part_facts_mutex);
+  if(warp_all_part_facts.size() >= 1000000) {
+    warp_all_part_facts.clear();
+  }
+  warp_all_part_facts[dir] = made;
+  return made;
+}
+
+/* Is it known, without reading the partition, that is_row_purgeable is false
+   for every row of it?  No row is deleted, and every transaction that wrote
+   rows committed or may still commit. */
+static bool warp_nothing_to_purge(const warp_part_facts &facts) {
+  if(facts.many_trx ||
+     warp_state->delete_bitmap->any_set_in_range(facts.min_rowid, facts.max_rowid)) {
+    return false;
+  }
+  for(uint64_t trx_id : facts.trx_ids) {
+    if(trx_id != 0 && !warp_state->is_transaction_open(trx_id) &&
+       !warp_state->is_trx_active(trx_id) && !warp_state->is_trx_committed(trx_id)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/* the server stops: the purge thread ends after the partition it works on */
+static std::atomic<bool> warp_purge_stopping{false};
+
 /* what identifies the files of a partition that was read: if it is the same
    when the new directory is put in place nothing was written to it */
 struct warp_part_signature {
@@ -348,6 +454,8 @@ static uint64_t warp_rewrite_partitions(const std::string &data_dir,
   {
     /* the partitions are read, the writers wait for the locks, in order */
     std::vector<std::unique_ptr<warp_partition_read_lock>> read_locks;
+    warp_file_id trx_file, rowid_file;
+    bool have_files = false;
     for(size_t n = 0; n < numbers.size(); ++n) {
       auto &src = sources[n];
       src.number = numbers[n];
@@ -355,6 +463,11 @@ static uint64_t warp_rewrite_partitions(const std::string &data_dir,
       read_locks.emplace_back(new warp_partition_read_lock(src.dir));
       src.signature = warp_partition_signature(src.dir);
       if(!src.signature.valid) return 0;
+      have_files = trx_file.read(src.dir + "/t") && rowid_file.read(src.dir + "/r");
+      if(!merge && have_files) {
+        const auto facts = warp_known_part_facts(src.dir, 0, trx_file, rowid_file);
+        if(facts != nullptr && warp_nothing_to_purge(*facts)) return 0;
+      }
       ibis::partList parts;
       ibis::util::gatherParts(parts, src.dir.c_str(), true);
       for(auto p : parts) {
@@ -379,6 +492,10 @@ static uint64_t warp_rewrite_partitions(const std::string &data_dir,
       std::unique_ptr<ibis::array_t<uint64_t>> rowids(rcol->selectULongs(src.keep));
       std::unique_ptr<ibis::array_t<uint64_t>> trxs(tcol->selectULongs(src.keep));
       if(!rowids || !trxs || rowids->size() != src.rows || trxs->size() != src.rows) return 0;
+      if(!merge && have_files) {
+        warp_remember_part_facts(src.dir, src.rows, trx_file, rowid_file, trxs->begin(),
+                                 rowids->begin());
+      }
       uint32_t gone = 0;
       for(uint32_t i = 0; i < src.rows; ++i) {
         if(warp_state->is_row_purgeable((*rowids)[i], (*trxs)[i])) {
@@ -521,6 +638,7 @@ static std::map<uint64_t, uint64_t> warp_partition_row_counts(const std::string 
   std::error_code ec;
   for(const auto &entry : std::filesystem::directory_iterator(data_dir, ec)) {
     uint64_t number;
+    if(warp_purge_stopping) break;
     if(!warp_partition_number(entry.path().filename().c_str(), number)) continue;
     ibis::partList parts;
     ibis::util::gatherParts(parts, entry.path().c_str(), true);
@@ -551,7 +669,9 @@ static uint64_t warp_purge_table(const std::string &data_dir, unsigned threshold
       }
     }
     std::sort(numbers.begin(), numbers.end());
+    warp_state->cleanup_history_locks();
     for(uint64_t number : numbers) {
+      if(warp_purge_stopping) break;
       removed += warp_rewrite_partitions(data_dir, {number}, threshold);
     }
   } catch(const std::exception &e) {
@@ -590,7 +710,7 @@ static uint64_t warp_merge_tail_partitions(const std::string &data_dir) {
     }
     /* runs of the partitions that fit in one */
     size_t i = 0;
-    while(i < small.size()) {
+    while(i < small.size() && !warp_purge_stopping) {
       std::vector<uint64_t> group;
       uint64_t total = 0;
       while(i < small.size() && total + rows.at(small[i]) <= my_partition_max_rows) {
@@ -639,7 +759,6 @@ static std::vector<std::string> warp_list_tables() {
 
 static std::mutex warp_purge_mtx;
 static std::condition_variable warp_purge_cv;
-static std::atomic<bool> warp_purge_stopping{false};
 static std::thread warp_purge_thread;
 
 static void warp_purge_wake() {
