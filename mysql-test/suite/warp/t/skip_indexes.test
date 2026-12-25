@@ -1,0 +1,194 @@
+--echo #
+--echo # Skip indexes: the metadata of a partition has the smallest and the
+--echo # largest value of its columns, and a partition that can not have a row
+--echo # that the WHERE clause selects is not read.
+--echo #
+
+call mtr.add_suppression("MY-015655");
+SET SESSION cte_max_recursion_depth = 300000, SESSION warp_partition_max_rows = 64000;
+SELECT @@warp_skip_indexes;
+
+--echo # partitions of 64000 rows: id 1..64000, 64001..128000, 128001..192000, 192001..200000
+CREATE TABLE seq (x INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO seq WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 200000) SELECT x FROM s;
+CREATE TABLE t (
+  id INT NOT NULL,
+  bu BIGINT UNSIGNED,
+  bs BIGINT NOT NULL,
+  f DOUBLE,
+  d DATE,
+  ts TIMESTAMP NULL,
+  dc DECIMAL(12,2),
+  s VARCHAR(20) COLLATE utf8mb4_bin,
+  s9 VARCHAR(20) COLLATE utf8mb4_0900_as_cs,
+  b VARBINARY(10),
+  n INT,
+  allnull INT
+) ENGINE=WARP;
+INSERT INTO t SELECT x, 18446744073709551615 - x, (x - 100000) * 90000000000001, x / 8 - 10000,
+  DATE '2020-01-01' + INTERVAL (x DIV 100) DAY, TIMESTAMP '2020-01-01 00:00:00' + INTERVAL x MINUTE,
+  (x - 100000) / 4, CONCAT('k', LPAD(x, 7, '0')), CONCAT(IF(x % 2, 'ä', 'a'), LPAD(x, 7, '0')),
+  UNHEX(LPAD(HEX(x), 6, '0')), IF(x > 128000, NULL, x), NULL FROM seq;
+
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id BETWEEN 100000 AND 100010
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id < 1
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id >= 200000
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id IN (1, 64000, 199999)
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id = 5 OR s = 'k0199999'
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id > 150000 AND s < 'k0100000'
+--source suite/warp/include/skip_indexes_check.inc
+--echo # values that a double does not hold
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE bu = 18446744073709487615
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE bu > 18446744073709551600
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE bs = -3240000000000036000
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE f BETWEEN -2000e0 AND -1999e0
+--source suite/warp/include/skip_indexes_check.inc
+--echo # dates and times, DECIMAL (by value: '-9.00' and '-10.00'), strings
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE d >= DATE '2025-01-01'
+--source suite/warp/include/skip_indexes_check.inc
+SET time_zone = '+05:00';
+--let $q= SELECT COUNT(*) FROM t WHERE ts < TIMESTAMP '2020-01-01 00:00:00'
+--source suite/warp/include/skip_indexes_check.inc
+SET time_zone = DEFAULT;
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE dc BETWEEN -10.00 AND -9.00
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE s = 'k0064001 '
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE s9 >= 'ä0199999'
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE b < 0x000100
+--source suite/warp/include/skip_indexes_check.inc
+--echo # NULL is not in the ranges
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE n IS NULL
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE n IS NOT NULL
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE n <= 0
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE allnull = 0
+--source suite/warp/include/skip_indexes_check.inc
+--echo # nothing can be skipped
+--let $q= SELECT COUNT(*) FROM t WHERE id % 2 = 1 AND id <> 7
+--source suite/warp/include/skip_indexes_check.inc
+
+--echo # the rows are read, aggregated and joined in several ways
+--let $q= SELECT id, s FROM t WHERE id BETWEEN 64000 AND 64001 ORDER BY id
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT id % 3 AS g, SUM(dc) FROM t WHERE id > 199990 GROUP BY g ORDER BY g
+--source suite/warp/include/skip_indexes_check.inc
+CREATE TABLE dim (k INT, g INT) ENGINE=WARP;
+INSERT INTO dim SELECT x * 1000, x % 3 FROM seq WHERE x <= 200;
+--let $q= SELECT g, COUNT(*), SUM(t.dc) FROM t JOIN dim ON dim.k = t.id WHERE t.id > 192000 GROUP BY g ORDER BY g
+--source suite/warp/include/skip_indexes_check.inc
+--echo # a condition on the large table that MySQL does not move to the small one
+--let $q= SELECT g, COUNT(*), SUM(t.dc) FROM t JOIN dim ON dim.k = t.id WHERE t.dc > 23000 GROUP BY g ORDER BY g
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT t.id, g FROM t JOIN dim ON dim.k = t.id WHERE t.dc > 24000 ORDER BY t.id
+--source suite/warp/include/skip_indexes_check.inc
+SET SESSION warp_parallel_hash_join = OFF, SESSION warp_star_aggregation = OFF, SESSION warp_parallel_aggregation = OFF;
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT t.id, g FROM t JOIN dim ON dim.k = t.id WHERE t.dc > 24000 ORDER BY t.id
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), SUM(dc) FROM t WHERE id > 192000
+--source suite/warp/include/skip_indexes_check.inc
+SET SESSION warp_parallel_hash_join = DEFAULT, SESSION warp_star_aggregation = DEFAULT, SESSION warp_parallel_aggregation = DEFAULT;
+
+--echo # the keys of a small table limit the scan of the large one
+CREATE TABLE small (k INT, g INT) ENGINE=WARP;
+INSERT INTO small VALUES (NULL, 1), (5, 1), (70000, 1), (500000, 1);
+--let $q= SELECT COUNT(*), MIN(t.id), MAX(t.id) FROM t JOIN small ON t.n = small.k WHERE small.g = 1
+--source suite/warp/include/skip_indexes_check.inc
+DROP TABLE small;
+
+--echo # a prepared statement with other values
+PREPARE p FROM 'SELECT COUNT(*), MIN(id) FROM t WHERE id > ? AND id < ?';
+SET @a = 199000, @b = 199010;
+EXECUTE p USING @a, @b;
+SET @a = 0, @b = 5;
+EXECUTE p USING @a, @b;
+DEALLOCATE PREPARE p;
+
+--echo # rows that are added, changed, deleted and rolled back
+INSERT INTO t (id, bs, s) VALUES (-5, 1, 'a'), (999999, 2, 'zzz');
+--let $q= SELECT id, s FROM t WHERE id < 0
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT id, s FROM t WHERE s > 'z'
+--source suite/warp/include/skip_indexes_check.inc
+UPDATE t SET id = 5000000, s = NULL WHERE id = 1000;
+--let $q= SELECT id, s FROM t WHERE id > 1000000 OR id = 1000
+--source suite/warp/include/skip_indexes_check.inc
+DELETE FROM t WHERE id BETWEEN 64001 AND 128000;
+--let $q= SELECT COUNT(*) FROM t WHERE id BETWEEN 64001 AND 128000
+--source suite/warp/include/skip_indexes_check.inc
+BEGIN;
+INSERT INTO t (id, bs) VALUES (-777, 0);
+SELECT id FROM t WHERE id < -700;
+ROLLBACK;
+SELECT id FROM t WHERE id < -700;
+--echo # a string that is too long for the metadata
+INSERT INTO dim VALUES (1, 1);
+CREATE TABLE l (id INT, s VARCHAR(300) COLLATE utf8mb4_bin) ENGINE=WARP;
+INSERT INTO l VALUES (1, 'm'), (2, REPEAT('z', 300));
+SELECT id FROM l WHERE s > 'y';
+SELECT id FROM l WHERE s < 'n';
+SELECT id FROM l WHERE id > 2;
+DROP TABLE l;
+
+--echo # the columns have their ranges after ALTER TABLE
+ALTER TABLE t ADD COLUMN added INT NOT NULL DEFAULT 42 FIRST, DROP COLUMN f, ALGORITHM=INPLACE;
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id BETWEEN 150000 AND 150009 AND added = 42
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*) FROM t WHERE added > 42
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE s = 'k0150000'
+--source suite/warp/include/skip_indexes_check.inc
+
+--echo # and after OPTIMIZE TABLE, which removes the rows that were deleted
+OPTIMIZE TABLE t;
+--let $q= SELECT COUNT(*) FROM t WHERE id BETWEEN 64001 AND 128000
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE dc > 24999
+--source suite/warp/include/skip_indexes_check.inc
+
+--echo # The partitions that an older version wrote have no ranges: they are
+--echo # read, and OPTIMIZE TABLE adds the ranges.  A range that is damaged is
+--echo # not used.
+CREATE TABLE o (id INT, dc DECIMAL(8,2), s VARCHAR(10) COLLATE utf8mb4_bin) ENGINE=WARP;
+INSERT INTO o SELECT x, x / 4, IF(x % 5, CONCAT('s', x), NULL) FROM seq WHERE x <= 70000;
+FLUSH TABLES;
+--let WARP_DIR= `SELECT CONCAT(@@datadir, DATABASE(), '/o.data')`
+perl;
+  foreach my $file (glob("$ENV{WARP_DIR}/p*/-part.txt")) {
+    open(my $in, '<', $file) or die; my @lines = <$in>; close($in);
+    @lines = grep { !/^skip_range/ } @lines;
+    open(my $out, '>', $file) or die; print $out @lines; close($out);
+  }
+EOF
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM o WHERE id > 69990
+--source suite/warp/include/skip_indexes_check.inc
+INSERT INTO o VALUES (80000, 1, 'new');
+--source suite/warp/include/skip_indexes_check.inc
+OPTIMIZE TABLE o;
+--source suite/warp/include/skip_indexes_check.inc
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM o WHERE dc > 17499 AND s = 's69999'
+--source suite/warp/include/skip_indexes_check.inc
+FLUSH TABLES;
+perl;
+  foreach my $file (glob("$ENV{WARP_DIR}/p*/-part.txt")) {
+    open(my $in, '<', $file) or die; my @lines = <$in>; close($in);
+    s/^(skip_range = \d+ i values) \S+ \S+/$1 1 2/ foreach @lines;
+    open(my $out, '>', $file) or die; print $out @lines; close($out);
+  }
+EOF
+--let $q= SELECT COUNT(*), MIN(id), MAX(id) FROM o WHERE id > 69990
+--source suite/warp/include/skip_indexes_check.inc
+
+DROP TABLE t, dim, o, seq;

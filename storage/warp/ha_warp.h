@@ -567,6 +567,11 @@ static MYSQL_THDVAR_BOOL(semi_key_pushdown, PLUGIN_VAR_NOCMDARG,
                           "another WARP table to the keys that the table has",
                           nullptr, nullptr, true);
 
+static MYSQL_THDVAR_BOOL(skip_indexes, PLUGIN_VAR_NOCMDARG,
+                          "Skip the partitions that can not have a row that the WHERE clause selects, by the smallest "
+                          "and the largest values of the columns that the metadata of every partition has",
+                          nullptr, nullptr, true);
+
 static MYSQL_THDVAR_ULONG(parallel_min_rows, PLUGIN_VAR_RQCMDARG,
                           "Smallest number of rows of a piece of a partition that is processed by a thread of its own "
                           "(see warp_max_degree_of_parallelism).",
@@ -629,6 +634,7 @@ SYS_VAR* system_variables[] = {
   MYSQL_SYSVAR(parallel_hash_join),
   MYSQL_SYSVAR(parallel_aggregation),
   MYSQL_SYSVAR(semi_key_pushdown),
+  MYSQL_SYSVAR(skip_indexes),
   MYSQL_SYSVAR(scan_rows_per_cost),
   MYSQL_SYSVAR(index_cost_factor),
   MYSQL_SYSVAR(lookup_cache_size),

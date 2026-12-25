@@ -2038,6 +2038,7 @@ static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
 
   ibis::partList parts;
   ibis::util::gatherParts(parts, plan.fact_handler->get_warp_share()->data_dir_name, true);
+  warp_skip_partitions(thd, parts, plan.fact_where);
   std::vector<ibis::part *> work;
   for(ibis::part *part : parts) {
     if(part != nullptr && part->nRows() > 0 &&

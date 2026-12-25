@@ -286,6 +286,10 @@ ibis::column::column(const part* tbl, FILE* file)
                 break;}
             }
         }
+        else if (strnicmp(buf, "skip_range", 10) == 0) {
+            // the name of the column comes first
+            m_range.parse(s1, m_name.c_str());
+        }
         else if (strnicmp(buf, "End", 3) && ibis::gVerbose > 4){
             ibis::util::logMessage("column::column",
                                    "skipping line:\n%s", buf);
@@ -317,7 +321,7 @@ ibis::column::column(const ibis::column& rhs) :
     thePart(rhs.thePart), mask_(rhs.mask_), m_type(rhs.m_type),
     m_name(rhs.m_name), m_desc(rhs.m_desc), m_bins(rhs.m_bins),
     m_sorted(rhs.m_sorted), lower(rhs.lower), upper(rhs.upper),
-    m_utscribe(rhs.m_utscribe), dataflag(0),
+    m_range(rhs.m_range), m_utscribe(rhs.m_utscribe), dataflag(0),
     idx(rhs.idx!=0 ? rhs.idx->dup() : 0), idxcnt() {
     if (pthread_rwlock_init(&rwlock, 0)) {
         throw "column::ctor failed to initialize the rwlock" IBIS_FILE_LINE;
@@ -348,6 +352,294 @@ ibis::column::~column() {
     pthread_mutex_destroy(&mutex);
     pthread_rwlock_destroy(&rwlock);
 } // destructor
+
+bool ibis::column::valueRange::start(const char* spec, ibis::TYPE_T type) {
+    *this = valueRange();
+    if (spec == 0) return false;
+    if (*spec == 'n') {
+        switch (type) {
+        case ibis::BYTE:
+        case ibis::SHORT:
+        case ibis::INT:
+        case ibis::LONG:
+            kind = SIGNED; break;
+        case ibis::UBYTE:
+        case ibis::USHORT:
+        case ibis::UINT:
+        case ibis::ULONG:
+            kind = UNSIGNED; break;
+        case ibis::FLOAT:
+        case ibis::DOUBLE:
+            kind = REAL; break;
+        default:
+            break;
+        }
+    }
+    else if (type == ibis::TEXT) {
+        if (*spec == 'd') {
+            kind = DECIMAL;
+        }
+        else if (*spec == 's') {
+            kind = STRING;
+            coll = static_cast<uint32_t>(strtoul(spec+1, 0, 10));
+        }
+    }
+    known = (kind != NONE);
+    return known;
+} // ibis::column::valueRange::start
+
+std::string ibis::column::valueRange::spec() const {
+    switch (kind) {
+    case SIGNED:
+    case UNSIGNED:
+    case REAL:
+        return "n";
+    case DECIMAL:
+        return "d";
+    case STRING:
+        return "s" + std::to_string(coll);
+    default:
+        return std::string();
+    }
+} // ibis::column::valueRange::spec
+
+int ibis::column::valueRange::compare(const char* a, size_t alen,
+                                      const char* b, size_t blen) const {
+    return (kind == DECIMAL ? ibis::util::decimalCompare(a, alen, b, blen) :
+            ibis::util::collationCompare(coll, a, alen, b, blen));
+} // ibis::column::valueRange::compare
+
+template <typename T, typename B>
+void ibis::column::valueRange::addNumbers(const T* vals, size_t begin,
+                                          size_t end,
+                                          const unsigned char* nulls,
+                                          B& lo, B& hi) {
+    size_t i = begin;
+    while (i < end && nulls != 0 && nulls[i] != 0) ++ i;
+    if (i >= end) return;
+    T mn = vals[i], mx = vals[i];
+    bool ordered = true; // false if there is a NaN
+    for (; i < end; ++ i) {
+        if (nulls != 0 && nulls[i] != 0) continue;
+        const T v = vals[i];
+        ordered = ordered && (v == v);
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    if (! ordered) known = false;
+    if (empty || static_cast<B>(mn) < lo) lo = mn;
+    if (empty || static_cast<B>(mx) > hi) hi = mx;
+    empty = false;
+} // ibis::column::valueRange::addNumbers
+
+void ibis::column::valueRange::addString(const std::string& val) {
+    const bool below =
+        (empty || compare(val.data(), val.size(), smin.data(), smin.size()) < 0);
+    const bool above =
+        (empty || compare(val.data(), val.size(), smax.data(), smax.size()) > 0);
+    if (! below && ! above) return;
+    if (val.size() > MAX_STRING || val.find('\0') != std::string::npos ||
+        (kind == DECIMAL && ! ibis::util::isDecimalString(val.c_str()))) {
+        known = false;
+        return;
+    }
+    if (below) smin = val;
+    if (above) smax = val;
+    empty = false;
+} // ibis::column::valueRange::addString
+
+void ibis::column::valueRange::add(const void* values, ibis::TYPE_T type,
+                                   size_t begin, size_t end,
+                                   const unsigned char* nulls) {
+    rows += end - begin;
+    if (! known) return;
+    switch (type) {
+    case ibis::BYTE:
+        addNumbers(static_cast<const signed char*>(values), begin, end,
+                   nulls, imin, imax); break;
+    case ibis::SHORT:
+        addNumbers(static_cast<const int16_t*>(values), begin, end,
+                   nulls, imin, imax); break;
+    case ibis::INT:
+        addNumbers(static_cast<const int32_t*>(values), begin, end,
+                   nulls, imin, imax); break;
+    case ibis::LONG:
+        addNumbers(static_cast<const int64_t*>(values), begin, end,
+                   nulls, imin, imax); break;
+    case ibis::UBYTE:
+        addNumbers(static_cast<const unsigned char*>(values), begin, end,
+                   nulls, umin, umax); break;
+    case ibis::USHORT:
+        addNumbers(static_cast<const uint16_t*>(values), begin, end,
+                   nulls, umin, umax); break;
+    case ibis::UINT:
+        addNumbers(static_cast<const uint32_t*>(values), begin, end,
+                   nulls, umin, umax); break;
+    case ibis::ULONG:
+        addNumbers(static_cast<const uint64_t*>(values), begin, end,
+                   nulls, umin, umax); break;
+    case ibis::FLOAT:
+        addNumbers(static_cast<const float*>(values), begin, end,
+                   nulls, dmin, dmax); break;
+    case ibis::DOUBLE:
+        addNumbers(static_cast<const double*>(values), begin, end,
+                   nulls, dmin, dmax); break;
+    case ibis::TEXT: {
+        const std::vector<std::string>& strs =
+            *static_cast<const std::vector<std::string>*>(values);
+        for (size_t i = begin; i < end && known; ++ i) {
+            if (nulls == 0 || nulls[i] == 0)
+                addString(strs[i]);
+        }
+        break;}
+    default:
+        known = false;
+        break;
+    }
+} // ibis::column::valueRange::add
+
+void ibis::column::valueRange::merge(const valueRange& rhs) {
+    rows += rhs.rows;
+    if (kind != rhs.kind || coll != rhs.coll || ! rhs.known)
+        known = false;
+    if (! known || rhs.empty) return;
+    switch (kind) {
+    case SIGNED:
+        if (empty || rhs.imin < imin) imin = rhs.imin;
+        if (empty || rhs.imax > imax) imax = rhs.imax;
+        break;
+    case UNSIGNED:
+        if (empty || rhs.umin < umin) umin = rhs.umin;
+        if (empty || rhs.umax > umax) umax = rhs.umax;
+        break;
+    case REAL:
+        if (empty || rhs.dmin < dmin) dmin = rhs.dmin;
+        if (empty || rhs.dmax > dmax) dmax = rhs.dmax;
+        break;
+    case DECIMAL:
+    case STRING:
+        addString(rhs.smin);
+        addString(rhs.smax);
+        break;
+    default:
+        break;
+    }
+    empty = false;
+} // ibis::column::valueRange::merge
+
+std::string ibis::column::valueRange::text(const char* cname) const {
+    if (kind == NONE) return std::string();
+    std::string out = std::to_string(rows);
+    switch (kind) {
+    case SIGNED: out += " i"; break;
+    case UNSIGNED: out += " u"; break;
+    case REAL: out += " r"; break;
+    default: out += " " + spec(); break;
+    }
+    if (! known) {
+        out += " unknown";
+    }
+    else if (empty) {
+        out += " empty";
+    }
+    else {
+        out += " values ";
+        if (kind == SIGNED) {
+            out += std::to_string(imin) + " " + std::to_string(imax);
+        }
+        else if (kind == UNSIGNED) {
+            out += std::to_string(umin) + " " + std::to_string(umax);
+        }
+        else if (kind == REAL) {
+            char num[80];
+            snprintf(num, sizeof(num), "%.17g %.17g", dmin, dmax);
+            out += num;
+        }
+        else {
+            // in hexadecimal, an x in front: a string can be empty
+            const char* digits = "0123456789abcdef";
+            for (const std::string* str : {&smin, &smax}) {
+                if (str != &smin) out += ' ';
+                out += 'x';
+                for (const char c : *str) {
+                    out += digits[static_cast<unsigned char>(c) >> 4];
+                    out += digits[static_cast<unsigned char>(c) & 15];
+                }
+            }
+        }
+    }
+    const std::string sum = std::string(cname) + " " + out;
+    return out + " " +
+        std::to_string(ibis::util::checksum(sum.c_str(), sum.size()));
+} // ibis::column::valueRange::text
+
+void ibis::column::valueRange::parse(const char* str, const char* cname) {
+    *this = valueRange();
+    if (str == 0 || cname == 0) return;
+    std::vector<std::string> words;
+    while (*str != 0) {
+        str += strspn(str, " \t\r\n");
+        const size_t len = strcspn(str, " \t\r\n");
+        if (len > 0) words.push_back(std::string(str, len));
+        str += len;
+    }
+    if (words.size() != 4 && words.size() != 6) return;
+
+    valueRange tmp;
+    tmp.rows = strtoull(words[0].c_str(), 0, 10);
+    switch (words[1][0]) {
+    case 'i': tmp.kind = SIGNED; break;
+    case 'u': tmp.kind = UNSIGNED; break;
+    case 'r': tmp.kind = REAL; break;
+    case 'd': tmp.kind = DECIMAL; break;
+    case 's':
+        tmp.kind = STRING;
+        tmp.coll = static_cast<uint32_t>(strtoul(words[1].c_str()+1, 0, 10));
+        break;
+    default: return;
+    }
+    tmp.known = (words[2] != "unknown");
+    tmp.empty = (words[2] != "values");
+    if (words.size() != (tmp.empty ? 4U : 6U)) return;
+    if (! tmp.empty) {
+        const char* lo = words[3].c_str();
+        const char* hi = words[4].c_str();
+        switch (tmp.kind) {
+        case SIGNED:
+            tmp.imin = strtoll(lo, 0, 10);
+            tmp.imax = strtoll(hi, 0, 10);
+            break;
+        case UNSIGNED:
+            tmp.umin = strtoull(lo, 0, 10);
+            tmp.umax = strtoull(hi, 0, 10);
+            break;
+        case REAL:
+            tmp.dmin = strtod(lo, 0);
+            tmp.dmax = strtod(hi, 0);
+            break;
+        default:
+            for (int k = 0; k < 2; ++ k) {
+                const std::string& hex = words[3+k];
+                std::string& val = (k == 0 ? tmp.smin : tmp.smax);
+                for (size_t j = 1; j + 1 < hex.size(); j += 2)
+                    val += static_cast<char>
+                        (strtoul(hex.substr(j, 2).c_str(), 0, 16));
+            }
+            break;
+        }
+    }
+    // the same text comes out again, with the same checksum
+    std::string again;
+    for (size_t j = 0; j < words.size(); ++ j)
+        again += (j > 0 ? " " : "") + words[j];
+    if (tmp.text(cname) == again)
+        *this = tmp;
+} // ibis::column::valueRange::parse
+
+const ibis::column::valueRange* ibis::column::usableRange() const {
+    return (m_range.known && thePart != 0 &&
+            m_range.rows == thePart->nRows() ? &m_range : 0);
+} // ibis::column::usableRange
 
 /// Write the current content to the metadata file -part.txt of the data
 /// partition.

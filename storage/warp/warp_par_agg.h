@@ -2001,6 +2001,7 @@ static bool warp_pa_execute(warp_pa_plan &plan, std::string *error) {
   warp_table_read_lock lock(plan.handler->get_warp_share()->data_dir_name);
   ibis::partList parts;
   ibis::util::gatherParts(parts, plan.handler->get_warp_share()->data_dir_name, true);
+  warp_skip_partitions(thd, parts, plan.where);
   std::vector<ibis::part *> work;
   for(ibis::part *part : parts) {
     if(part != nullptr && part->nRows() > 0 &&

@@ -64,6 +64,73 @@ namespace ibis { // additional names to the namespace ibis
 ///   letters in the column names, but do not mix them.
 class FASTBIT_CXX_DLLSPEC ibis::column {
 public:
+    /// The smallest and the largest value of the column in the data
+    /// partition, for a program that wants to skip the partition without
+    /// reading it.  It is optional: the writer of the partition has to ask
+    /// for it (ibis::tablex::setRange).  Unlike lowerBound and upperBound it
+    /// is exact, knows about NULL values and is never used by FastBit to
+    /// evaluate a condition.
+    ///
+    /// It is kept in the metadata file as the line
+    ///   skip_range = ROWS KIND STATE [MIN MAX] CHECKSUM
+    /// ROWS is the number of rows that the range was made of: the range
+    /// is only used if the partition has as many.  The checksum, which
+    /// includes the name of the column, is for a metadata file that was
+    /// being overwritten when the system crashed.  An older version
+    /// skips the line, and drops it when it writes the file.
+    struct FASTBIT_CXX_DLLSPEC valueRange {
+	enum KIND {NONE, SIGNED, UNSIGNED, REAL, DECIMAL, STRING};
+	/// The longest string that is kept.  The range of a partition
+	/// whose smallest or largest string is longer is not known.
+	static const size_t MAX_STRING = 128;
+
+	KIND kind;	///!< NONE: no range is wanted.
+	uint32_t coll;	///!< The collation of STRING, 0 is the default.
+	bool known;	///!< false: nothing is known about the values.
+	bool empty;	///!< There are no values other than NULL.
+	uint64_t rows;	///!< The number of rows, NULL or not.
+	int64_t imin, imax;	///!< SIGNED
+	uint64_t umin, umax;	///!< UNSIGNED
+	double dmin, dmax;	///!< REAL
+	std::string smin, smax;	///!< DECIMAL and STRING
+
+	valueRange() : kind(NONE), coll(0), known(false), empty(true),
+		       rows(0), imin(0), imax(0), umin(0), umax(0),
+		       dmin(0), dmax(0) {}
+	/// Start the range of no rows.  The specification is "n" for a
+	/// column of numbers, "d" for decimal numbers stored as strings and
+	/// "sN" for strings that are compared in the collation N.
+	bool start(const char* spec, ibis::TYPE_T type);
+	/// The specification that makes a range of this kind.
+	std::string spec() const;
+	/// Add the values of the rows begin to end-1.  The argument values
+	/// is a pointer to the first value of a column of a fixed size type,
+	/// or to a std::vector<std::string>.  A row whose value in nulls (if
+	/// there are any) is not 0 has no value.
+	void add(const void* values, ibis::TYPE_T type, size_t begin,
+		 size_t end, const unsigned char* nulls);
+	/// Add the values of another range.
+	void merge(const valueRange& rhs);
+	/// The text of the metadata file, for a column of this name.
+	std::string text(const char* cname) const;
+	/// Read the text.  The kind is NONE if it is not valid.
+	void parse(const char* str, const char* cname);
+	/// Compare two strings the way the values are compared.
+	int compare(const char* a, size_t alen,
+		    const char* b, size_t blen) const;
+
+    private:
+	template <typename T, typename B>
+	void addNumbers(const T* vals, size_t begin, size_t end,
+			const unsigned char* nulls, B& lo, B& hi);
+	void addString(const std::string& val);
+    };
+
+    /// The range of the values, as it was read from the metadata file.
+    const valueRange& range() const {return m_range;}
+    /// The range of the values if it is known and is the one of all the
+    /// rows that the partition has now, otherwise nil.
+    const valueRange* usableRange() const;
 
     virtual ~column();
     column(const column& rhs);
@@ -459,6 +526,7 @@ protected:
     bool m_sorted;	  ///!< Are the column values in ascending order?
     double lower;	  ///!< The nominal minimum value from the metadata file.
     double upper;	  ///!< The nominal maximum value from the metadata file.
+    valueRange m_range;	  ///!< The optional range from the metadata file.
     unixTimeScribe *m_utscribe;
     /// Presence of the data file.
     ///  0 -- don't know.

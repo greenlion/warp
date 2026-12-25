@@ -11,6 +11,8 @@ SET SESSION cte_max_recursion_depth = 1000000;
 --echo # The partitions of this test are small: index them all
 SET @min_rows = @@global.warp_index_min_rows;
 SET GLOBAL warp_index_min_rows = 0;
+--echo # and read them all: a partition that is skipped gets no index
+SET SESSION warp_skip_indexes = OFF;
 
 CREATE TABLE w (id BIGINT, a INT, b BIGINT, c SMALLINT, d DATE, e DOUBLE,
                 f TINYINT, g INT, n INT NULL) ENGINE=WARP
