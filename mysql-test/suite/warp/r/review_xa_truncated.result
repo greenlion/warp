@@ -1,27 +1,209 @@
-CREATE TABLE t1 (id INT NOT NULL, v INT) ENGINE=WARP;
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=WARP;
+CREATE TABLE i1 (id INT PRIMARY KEY) ENGINE=InnoDB;
 INSERT INTO t1 VALUES (1,10),(2,20),(3,30);
 XA START 'cut';
 DELETE FROM t1 WHERE id IN (2,3);
+INSERT INTO t1 VALUES (4,40);
+INSERT INTO i1 VALUES (1);
 XA END 'cut';
 XA PREPARE 'cut';
 # the last record of the transaction log loses half of its row id
 # restart
 XA COMMIT 'cut';
 ERROR XAE03: XAER_RMERR: Fatal error occurred in the transaction branch - check your data for consistency
-# it is over, and none of its deletes were applied
+# the XA COMMIT is in the binary log: its GTID is not used again
+include/assert.inc [the GTID of the XA COMMIT is executed]
+# it is over, and none of its changes were applied.  The part of InnoDB is
+# committed: the binary log has the XA COMMIT
 XA RECOVER;
 formatID	gtrid_length	bqual_length	data
-1	3	0	cut
+XA COMMIT 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+XA ROLLBACK 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+transaction logs left: 0
 SELECT id, v FROM t1 ORDER BY id;
 id	v
 1	10
 2	20
 3	30
-# its locks are released
+SELECT id FROM i1 ORDER BY id;
+id
+1
 SET SESSION warp_lock_wait_timeout=1;
-DELETE FROM t1 WHERE id = 2;
+XA START 'cut';
+UPDATE t1 SET v = v + 1 WHERE id IN (2,3);
+INSERT INTO t1 VALUES (4,40);
+XA END 'cut';
+XA PREPARE 'cut';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	3	0	cut
+XA ROLLBACK 'cut';
+SET SESSION warp_lock_wait_timeout=DEFAULT;
+# it does not come back after the server was killed, and after a restart
+# Kill and restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+XA COMMIT 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+XA ROLLBACK 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+transaction logs left: 0
 SELECT id, v FROM t1 ORDER BY id;
 id	v
 1	10
+2	20
 3	30
-DROP TABLE t1;
+SELECT id FROM i1 ORDER BY id;
+id
+1
+SET SESSION warp_lock_wait_timeout=1;
+XA START 'cut';
+UPDATE t1 SET v = v + 1 WHERE id IN (2,3);
+INSERT INTO t1 VALUES (4,40);
+XA END 'cut';
+XA PREPARE 'cut';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	3	0	cut
+XA ROLLBACK 'cut';
+SET SESSION warp_lock_wait_timeout=DEFAULT;
+# restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+XA COMMIT 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+XA ROLLBACK 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+transaction logs left: 0
+SELECT id, v FROM t1 ORDER BY id;
+id	v
+1	10
+2	20
+3	30
+SELECT id FROM i1 ORDER BY id;
+id
+1
+SET SESSION warp_lock_wait_timeout=1;
+XA START 'cut';
+UPDATE t1 SET v = v + 1 WHERE id IN (2,3);
+INSERT INTO t1 VALUES (4,40);
+XA END 'cut';
+XA PREPARE 'cut';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	3	0	cut
+XA ROLLBACK 'cut';
+SET SESSION warp_lock_wait_timeout=DEFAULT;
+#
+# The server is killed when the binary log has the XA COMMIT and WARP has
+# not ended the transaction (its files are put back): recovery ends it
+#
+XA START 'cut';
+DELETE FROM t1 WHERE id IN (2,3);
+INSERT INTO t1 VALUES (4,40);
+INSERT INTO i1 VALUES (2);
+XA END 'cut';
+XA PREPARE 'cut';
+# the last record of the transaction log loses half of its row id
+# restart
+XA COMMIT 'cut';
+ERROR XAE03: XAER_RMERR: Fatal error occurred in the transaction branch - check your data for consistency
+# Kill the server
+# restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+XA COMMIT 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+XA ROLLBACK 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+transaction logs left: 0
+SELECT id, v FROM t1 ORDER BY id;
+id	v
+1	10
+2	20
+3	30
+SELECT id FROM i1 ORDER BY id;
+id
+1
+2
+SET SESSION warp_lock_wait_timeout=1;
+XA START 'cut';
+UPDATE t1 SET v = v + 1 WHERE id IN (2,3);
+INSERT INTO t1 VALUES (4,40);
+XA END 'cut';
+XA PREPARE 'cut';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	3	0	cut
+XA ROLLBACK 'cut';
+SET SESSION warp_lock_wait_timeout=DEFAULT;
+#
+# XA ROLLBACK does not need the transaction log
+#
+XA START 'cut';
+DELETE FROM t1 WHERE id IN (2,3);
+INSERT INTO t1 VALUES (4,40);
+INSERT INTO i1 VALUES (3);
+XA END 'cut';
+XA PREPARE 'cut';
+# the last record of the transaction log loses half of its row id
+# restart
+XA ROLLBACK 'cut';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+XA COMMIT 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+XA ROLLBACK 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+transaction logs left: 0
+SELECT id, v FROM t1 ORDER BY id;
+id	v
+1	10
+2	20
+3	30
+SELECT id FROM i1 ORDER BY id;
+id
+1
+2
+SET SESSION warp_lock_wait_timeout=1;
+XA START 'cut';
+UPDATE t1 SET v = v + 1 WHERE id IN (2,3);
+INSERT INTO t1 VALUES (4,40);
+XA END 'cut';
+XA PREPARE 'cut';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	3	0	cut
+XA ROLLBACK 'cut';
+SET SESSION warp_lock_wait_timeout=DEFAULT;
+# Kill and restart
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+XA COMMIT 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+XA ROLLBACK 'cut';
+ERROR XAE04: XAER_NOTA: Unknown XID
+transaction logs left: 0
+SELECT id, v FROM t1 ORDER BY id;
+id	v
+1	10
+2	20
+3	30
+SELECT id FROM i1 ORDER BY id;
+id
+1
+2
+SET SESSION warp_lock_wait_timeout=1;
+XA START 'cut';
+UPDATE t1 SET v = v + 1 WHERE id IN (2,3);
+INSERT INTO t1 VALUES (4,40);
+XA END 'cut';
+XA PREPARE 'cut';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	3	0	cut
+XA ROLLBACK 'cut';
+SET SESSION warp_lock_wait_timeout=DEFAULT;
+DROP TABLE t1, i1;
