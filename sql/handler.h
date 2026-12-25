@@ -529,6 +529,16 @@ enum class SelectExecutedIn : bool { kPrimaryEngine, kSecondaryEngine };
 */
 #define HA_MULTI_VALUED_KEY_SUPPORT (1LL << 55)
 
+/**
+  A range of an index costs the storage engine at least a scan of the table,
+  even if it finds few rows.  When a table is not the first one of a join and
+  the plan is to scan it, the range optimizer is not asked again: a range that
+  is planned for each row of the other tables ("re-planned for each iteration")
+  would read the table for each of them, and a join buffer reads it once.
+  An index that is forced is still used.
+*/
+#define HA_NO_RANGE_RECHECK_IN_JOIN (1LL << 56)
+
 /*
   Bits in index_flags(index_number) for what you can do with index.
   If you do not implement indexes, just return zero here.

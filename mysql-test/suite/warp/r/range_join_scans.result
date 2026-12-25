@@ -1,0 +1,237 @@
+#
+# A join of a WARP table on an indexed column, or with a range of it,
+# reads the table once.  An index range of WARP is a scan with a
+# condition: a range that is planned again for each row of the other table
+# ("re-planned for each iteration") read the whole table for each of them.
+#
+SET SESSION cte_max_recursion_depth = 100000;
+CREATE TABLE seq (x INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO seq WITH RECURSIVE s(x) AS
+(SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 20000) SELECT x FROM s;
+CREATE TABLE w (id INT NOT NULL, s VARCHAR(20) COLLATE utf8mb4_bin, y INT,
+a INT, KEY(id), KEY(s)) ENGINE=WARP;
+CREATE TABLE i (id INT NOT NULL, s VARCHAR(20) COLLATE utf8mb4_bin, y INT,
+a INT) ENGINE=InnoDB;
+CREATE TABLE dw (k INT, g INT) ENGINE=WARP;
+CREATE TABLE di (k INT, g INT) ENGINE=InnoDB;
+INSERT INTO w SELECT x, CONCAT('k', LPAD(x, 7, '0')), x DIV 1000, x % 100 FROM seq;
+INSERT INTO i SELECT * FROM w;
+INSERT INTO dw SELECT x * 7, x % 5 FROM seq WHERE x <= 2000;
+INSERT INTO di SELECT * FROM dw;
+# A key and a range of another key, with LIMIT
+EXPLAIN FORMAT=TREE SELECT t.id, d.g FROM w t JOIN dw d ON d.k = t.id
+WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
+      AND t.a <= 50 ORDER BY 1, 2 LIMIT 4;
+EXPLAIN
+-> Limit: 4 row(s)
+    -> Sort: t.id, limit input to 4 row(s) per chunk
+        -> Stream results
+            -> Inner hash join (t.id = d.k)
+                -> Table scan on t
+                -> Hash
+                    -> Table scan on d
+
+Warnings:
+Note	1003	/* select#1 */ select `t`.`id` AS `id`,`d`.`g` AS `g` from `test`.`w` `t` join `test`.`dw` `d` where ((`t`.`id` = `d`.`k`) and (`t`.`y` = 9) and (`d`.`g` = 4) and (`t`.`s` between 'k0002000' and 'k0009500') and (`t`.`a` <= 50)) order by `t`.`id` limit 4
+FLUSH STATUS;
+SELECT t.id, d.g FROM w t JOIN dw d ON d.k = t.id
+WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
+      AND t.a <= 50 ORDER BY 1, 2 LIMIT 4;
+id	g
+9023	4
+9128	4
+9233	4
+9303	4
+each_table_is_read_once
+yes
+SELECT t.id, d.g FROM i t JOIN di d ON d.k = t.id
+WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
+      AND t.a <= 50 ORDER BY 1, 2 LIMIT 4;
+id	g
+9023	4
+9128	4
+9233	4
+9303	4
+# The other table is an InnoDB table
+EXPLAIN FORMAT=TREE SELECT t.id, d.g FROM w t JOIN di d ON d.k = t.id
+WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
+      AND t.a <= 50 ORDER BY 1, 2 LIMIT 4;
+EXPLAIN
+-> Limit: 4 row(s)
+    -> Sort: t.id, limit input to 4 row(s) per chunk
+        -> Stream results
+            -> Inner hash join (t.id = d.k)
+                -> Table scan on t
+                -> Hash
+                    -> Filter: (d.g = 4)
+                        -> Table scan on d
+
+Warnings:
+Note	1003	/* select#1 */ select `t`.`id` AS `id`,`d`.`g` AS `g` from `test`.`w` `t` join `test`.`di` `d` where ((`t`.`id` = `d`.`k`) and (`t`.`y` = 9) and (`d`.`g` = 4) and (`t`.`s` between 'k0002000' and 'k0009500') and (`t`.`a` <= 50)) order by `t`.`id` limit 4
+FLUSH STATUS;
+SELECT t.id, d.g FROM w t JOIN di d ON d.k = t.id
+WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
+      AND t.a <= 50 ORDER BY 1, 2 LIMIT 4;
+id	g
+9023	4
+9128	4
+9233	4
+9303	4
+each_table_is_read_once
+yes
+SELECT t.id, d.g FROM i t JOIN di d ON d.k = t.id
+WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
+      AND t.a <= 50 ORDER BY 1, 2 LIMIT 4;
+id	g
+9023	4
+9128	4
+9233	4
+9303	4
+# Ranges that depend on the other table
+EXPLAIN FORMAT=TREE SELECT COUNT(*), SUM(t.id) FROM dw d JOIN w t ON t.id > d.k
+WHERE d.g = 4 AND t.y = 9;
+EXPLAIN
+-> Aggregate: count(0), sum(t.id)
+    -> Filter: (t.id > d.k)
+        -> Inner hash join (no condition)
+            -> Table scan on t
+            -> Hash
+                -> Table scan on d
+
+Warnings:
+Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,sum(`t`.`id`) AS `SUM(t.id)` from `test`.`dw` `d` join `test`.`w` `t` where ((`t`.`y` = 9) and (`d`.`g` = 4) and (`t`.`id` > `d`.`k`))
+FLUSH STATUS;
+SELECT COUNT(*), SUM(t.id) FROM dw d JOIN w t ON t.id > d.k
+WHERE d.g = 4 AND t.y = 9;
+COUNT(*)	SUM(t.id)
+271098	2577676242
+each_table_is_read_once
+yes
+SELECT COUNT(*), SUM(t.id) FROM di d JOIN i t ON t.id > d.k
+WHERE d.g = 4 AND t.y = 9;
+COUNT(*)	SUM(t.id)
+271098	2577676242
+EXPLAIN FORMAT=TREE SELECT COUNT(*), SUM(t.id) FROM dw d
+JOIN w t ON t.id BETWEEN d.k AND d.k + 3 WHERE d.g = 4;
+EXPLAIN
+-> Aggregate: count(0), sum(t.id)
+    -> Filter: (t.id between d.k and (d.k + 3))
+        -> Inner hash join (no condition)
+            -> Table scan on t
+            -> Hash
+                -> Table scan on d
+
+Warnings:
+Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,sum(`t`.`id`) AS `SUM(t.id)` from `test`.`dw` `d` join `test`.`w` `t` where ((`d`.`g` = 4) and (`t`.`id` between `d`.`k` and (`d`.`k` + 3)))
+FLUSH STATUS;
+SELECT COUNT(*), SUM(t.id) FROM dw d
+JOIN w t ON t.id BETWEEN d.k AND d.k + 3 WHERE d.g = 4;
+COUNT(*)	SUM(t.id)
+1600	11219200
+each_table_is_read_once
+yes
+SELECT COUNT(*), SUM(t.id) FROM di d
+JOIN i t ON t.id BETWEEN d.k AND d.k + 3 WHERE d.g = 4;
+COUNT(*)	SUM(t.id)
+1600	11219200
+EXPLAIN FORMAT=TREE SELECT COUNT(*), COUNT(t.id), SUM(t.id) FROM dw d
+LEFT JOIN w t ON t.id BETWEEN d.k AND d.k + 3 AND t.y = 9
+WHERE d.g = 4;
+EXPLAIN
+-> Aggregate: count(0), count(t.id), sum(t.id)
+    -> Left hash join (no condition), extra conditions: (t.id between d.k and (d.k + 3))
+        -> Table scan on d
+        -> Hash
+            -> Table scan on t
+
+Warnings:
+Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,count(`t`.`id`) AS `COUNT(t.id)`,sum(`t`.`id`) AS `SUM(t.id)` from `test`.`dw` `d` left join `test`.`w` `t` on(((`t`.`y` = 9) and (`t`.`id` between `d`.`k` and (`d`.`k` + 3)))) where (`d`.`g` = 4)
+FLUSH STATUS;
+SELECT COUNT(*), COUNT(t.id), SUM(t.id) FROM dw d
+LEFT JOIN w t ON t.id BETWEEN d.k AND d.k + 3 AND t.y = 9
+WHERE d.g = 4;
+COUNT(*)	COUNT(t.id)	SUM(t.id)
+484	112	1063664
+each_table_is_read_once
+yes
+SELECT COUNT(*), COUNT(t.id), SUM(t.id) FROM di d
+LEFT JOIN i t ON t.id BETWEEN d.k AND d.k + 3 AND t.y = 9
+WHERE d.g = 4;
+COUNT(*)	COUNT(t.id)	SUM(t.id)
+484	112	1063664
+EXPLAIN FORMAT=TREE SELECT COUNT(*), SUM(d.k) FROM dw d WHERE d.g = 4 AND EXISTS
+(SELECT 1 FROM w t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
+EXPLAIN
+-> Aggregate: count(0), sum(d.k)
+    -> Hash semijoin (FirstMatch) (no condition), extra conditions: (t.id > d.k) and (t.id < (d.k + 3))
+        -> Table scan on d
+        -> Hash
+            -> Table scan on t
+
+Warnings:
+Note	1276	Field or reference 'test.d.k' of SELECT #2 was resolved in SELECT #1
+Note	1276	Field or reference 'test.d.k' of SELECT #2 was resolved in SELECT #1
+Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,sum(`d`.`k`) AS `SUM(d.k)` from `test`.`dw` `d` semi join (`test`.`w` `t`) where ((`t`.`y` = 9) and (`d`.`g` = 4) and (`t`.`id` > `d`.`k`) and (`t`.`id` < (`d`.`k` + 3)))
+FLUSH STATUS;
+SELECT COUNT(*), SUM(d.k) FROM dw d WHERE d.g = 4 AND EXISTS
+(SELECT 1 FROM w t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
+COUNT(*)	SUM(d.k)
+28	265874
+each_table_is_read_once
+yes
+SELECT COUNT(*), SUM(d.k) FROM di d WHERE d.g = 4 AND EXISTS
+(SELECT 1 FROM i t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
+COUNT(*)	SUM(d.k)
+28	265874
+EXPLAIN FORMAT=TREE SELECT COUNT(*), SUM(d.k) FROM dw d WHERE d.g = 4 AND NOT EXISTS
+(SELECT 1 FROM w t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
+EXPLAIN
+-> Aggregate: count(0), sum(d.k)
+    -> Hash antijoin (no condition), extra conditions: (t.id > d.k) and (t.id < (d.k + 3))
+        -> Table scan on d
+        -> Hash
+            -> Table scan on t
+
+Warnings:
+Note	1276	Field or reference 'test.d.k' of SELECT #2 was resolved in SELECT #1
+Note	1276	Field or reference 'test.d.k' of SELECT #2 was resolved in SELECT #1
+Note	1003	/* select#1 */ select count(0) AS `COUNT(*)`,sum(`d`.`k`) AS `SUM(d.k)` from `test`.`dw` `d` anti join (`test`.`w` `t`) on(((`t`.`y` = 9) and (`t`.`id` > `d`.`k`) and (`t`.`id` < (`d`.`k` + 3)))) where (`d`.`g` = 4)
+FLUSH STATUS;
+SELECT COUNT(*), SUM(d.k) FROM dw d WHERE d.g = 4 AND NOT EXISTS
+(SELECT 1 FROM w t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
+COUNT(*)	SUM(d.k)
+372	2538326
+each_table_is_read_once
+yes
+SELECT COUNT(*), SUM(d.k) FROM di d WHERE d.g = 4 AND NOT EXISTS
+(SELECT 1 FROM i t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
+COUNT(*)	SUM(d.k)
+372	2538326
+# A lookup of a key is still used, and so is an index that is forced
+EXPLAIN FORMAT=TREE SELECT d.k, t.y FROM di d LEFT JOIN w t ON t.id = d.k;
+EXPLAIN
+-> Nested loop left join
+    -> Table scan on d
+    -> Index lookup on t using id (id = d.k)
+
+Warnings:
+Note	1003	/* select#1 */ select `d`.`k` AS `k`,`t`.`y` AS `y` from `test`.`di` `d` left join `test`.`w` `t` on((`t`.`id` = `d`.`k`)) where true
+EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM dw d JOIN w t FORCE INDEX (id)
+ON t.id BETWEEN d.k AND d.k + 3 WHERE d.k < 30;
+EXPLAIN
+-> Aggregate: count(0)
+    -> Nested loop inner join
+        -> Table scan on d
+        -> Filter: (t.id between d.k and (d.k + 3))
+            -> Index range scan on t (re-planned for each iteration)
+
+Warnings:
+Note	1003	/* select#1 */ select count(0) AS `COUNT(*)` from `test`.`dw` `d` join `test`.`w` `t` FORCE INDEX (`id`) where ((`d`.`k` < 30) and (`t`.`id` between `d`.`k` and (`d`.`k` + 3)))
+SELECT COUNT(*) FROM dw d JOIN w t FORCE INDEX (id)
+ON t.id BETWEEN d.k AND d.k + 3 WHERE d.k < 30;
+COUNT(*)
+16
+SELECT COUNT(*) FROM di d JOIN i t ON t.id BETWEEN d.k AND d.k + 3 WHERE d.k < 30;
+COUNT(*)
+16
+DROP TABLE seq, w, i, dw, di;

@@ -1261,11 +1261,16 @@ struct warp_pa_plan;   /* warp_par_agg.h */
 
 struct warp_table_lock_set;
 
-/* The flags of the WARP tables, partitioned (ha_warp_part) or not */
+/* The flags of the WARP tables, partitioned (ha_warp_part) or not.
+   HA_NO_RANGE_RECHECK_IN_JOIN: a range of an index is a scan with the
+   condition of the range (warp_index_cost_factor), so a table that the
+   optimizer plans to scan for a join is scanned once for a hash join and not
+   with a range that is planned again for every row of the other tables. */
 static inline handler::Table_flags warp_table_flags() {
   return (HA_BINLOG_ROW_CAPABLE | HA_CAN_REPAIR |
           HA_NULL_IN_KEY | HA_GENERATED_COLUMNS |
-          HA_CAN_INDEX_VIRTUAL_GENERATED_COLUMN | HA_DUPLICATE_POS);
+          HA_CAN_INDEX_VIRTUAL_GENERATED_COLUMN | HA_DUPLICATE_POS |
+          HA_NO_RANGE_RECHECK_IN_JOIN);
 }
 
 /* The threads that read partitions ahead of a scan (ha_warp::start_prefetch).

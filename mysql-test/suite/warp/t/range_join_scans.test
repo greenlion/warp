@@ -1,0 +1,96 @@
+--echo #
+--echo # A join of a WARP table on an indexed column, or with a range of it,
+--echo # reads the table once.  An index range of WARP is a scan with a
+--echo # condition: a range that is planned again for each row of the other table
+--echo # ("re-planned for each iteration") read the whole table for each of them.
+--echo #
+
+SET SESSION cte_max_recursion_depth = 100000;
+
+CREATE TABLE seq (x INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO seq WITH RECURSIVE s(x) AS
+  (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 20000) SELECT x FROM s;
+
+CREATE TABLE w (id INT NOT NULL, s VARCHAR(20) COLLATE utf8mb4_bin, y INT,
+                a INT, KEY(id), KEY(s)) ENGINE=WARP;
+CREATE TABLE i (id INT NOT NULL, s VARCHAR(20) COLLATE utf8mb4_bin, y INT,
+                a INT) ENGINE=InnoDB;
+CREATE TABLE dw (k INT, g INT) ENGINE=WARP;
+CREATE TABLE di (k INT, g INT) ENGINE=InnoDB;
+INSERT INTO w SELECT x, CONCAT('k', LPAD(x, 7, '0')), x DIV 1000, x % 100 FROM seq;
+INSERT INTO i SELECT * FROM w;
+INSERT INTO dw SELECT x * 7, x % 5 FROM seq WHERE x <= 2000;
+INSERT INTO di SELECT * FROM dw;
+
+# W_ and D_: the tables of the join.  The plan, the result, and whether the
+# tables were read about once (22000 rows) or for each row of $d.
+let $n = 1;
+while ($n <= 7)
+{
+  if ($n == 1)
+  {
+    --echo # A key and a range of another key, with LIMIT
+    let $q = SELECT t.id, d.g FROM W_ t JOIN D_ d ON d.k = t.id
+      WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
+      AND t.a <= 50 ORDER BY 1, 2 LIMIT 4;
+  }
+  if ($n == 2)
+  {
+    --echo # The other table is an InnoDB table
+    let $q = SELECT t.id, d.g FROM W_ t JOIN di d ON d.k = t.id
+      WHERE d.g = 4 AND t.y = 9 AND t.s BETWEEN 'k0002000' AND 'k0009500'
+      AND t.a <= 50 ORDER BY 1, 2 LIMIT 4;
+  }
+  if ($n == 3)
+  {
+    --echo # Ranges that depend on the other table
+    let $q = SELECT COUNT(*), SUM(t.id) FROM D_ d JOIN W_ t ON t.id > d.k
+      WHERE d.g = 4 AND t.y = 9;
+  }
+  if ($n == 4)
+  {
+    let $q = SELECT COUNT(*), SUM(t.id) FROM D_ d
+      JOIN W_ t ON t.id BETWEEN d.k AND d.k + 3 WHERE d.g = 4;
+  }
+  if ($n == 5)
+  {
+    let $q = SELECT COUNT(*), COUNT(t.id), SUM(t.id) FROM D_ d
+      LEFT JOIN W_ t ON t.id BETWEEN d.k AND d.k + 3 AND t.y = 9
+      WHERE d.g = 4;
+  }
+  if ($n == 6)
+  {
+    let $q = SELECT COUNT(*), SUM(d.k) FROM D_ d WHERE d.g = 4 AND EXISTS
+      (SELECT 1 FROM W_ t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
+  }
+  if ($n == 7)
+  {
+    let $q = SELECT COUNT(*), SUM(d.k) FROM D_ d WHERE d.g = 4 AND NOT EXISTS
+      (SELECT 1 FROM W_ t WHERE t.id > d.k AND t.id < d.k + 3 AND t.y = 9);
+  }
+  let $qw = `SELECT REPLACE(REPLACE("$q", 'W_ t', 'w t'), 'D_ d', 'dw d')`;
+  let $qi = `SELECT REPLACE(REPLACE("$q", 'W_ t', 'i t'), 'D_ d', 'di d')`;
+  --replace_regex / +\(cost=[^)]*\)//
+  eval EXPLAIN FORMAT=TREE $qw;
+  FLUSH STATUS;
+  eval $qw;
+  --disable_query_log
+  SELECT IF(SUM(VARIABLE_VALUE) <= 60000, 'yes', SUM(VARIABLE_VALUE))
+    AS each_table_is_read_once FROM performance_schema.session_status
+    WHERE VARIABLE_NAME IN ('Handler_read_rnd_next', 'Handler_read_next');
+  --enable_query_log
+  eval $qi;
+  inc $n;
+}
+
+--echo # A lookup of a key is still used, and so is an index that is forced
+--replace_regex / +\(cost=[^)]*\)//
+EXPLAIN FORMAT=TREE SELECT d.k, t.y FROM di d LEFT JOIN w t ON t.id = d.k;
+--replace_regex / +\(cost=[^)]*\)//
+EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM dw d JOIN w t FORCE INDEX (id)
+  ON t.id BETWEEN d.k AND d.k + 3 WHERE d.k < 30;
+SELECT COUNT(*) FROM dw d JOIN w t FORCE INDEX (id)
+  ON t.id BETWEEN d.k AND d.k + 3 WHERE d.k < 30;
+SELECT COUNT(*) FROM di d JOIN i t ON t.id BETWEEN d.k AND d.k + 3 WHERE d.k < 30;
+
+DROP TABLE seq, w, i, dw, di;
