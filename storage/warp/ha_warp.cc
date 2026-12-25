@@ -323,6 +323,8 @@ static int show_warp_join_semi_keys(MYSQL_THD, SHOW_VAR *var, char *buff) {
   return 0;
 }
 
+static int show_warp_partitions_checked(MYSQL_THD, SHOW_VAR *var, char *buff);
+static int show_warp_partitions_skipped(MYSQL_THD, SHOW_VAR *var, char *buff);
 static int show_warp_purged_rows(MYSQL_THD, SHOW_VAR *var, char *buff);
 static int show_warp_purged_partitions(MYSQL_THD, SHOW_VAR *var, char *buff);
 static int show_warp_purge_failures(MYSQL_THD, SHOW_VAR *var, char *buff);
@@ -337,6 +339,8 @@ static SHOW_VAR warp_status_variables[] = {
     {"Warp_invalid_pushed_conditions", (char *)&show_warp_invalid_pushed_conditions, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_join_semi_keys", (char *)&show_warp_join_semi_keys, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_lookup_caches", (char *)&show_warp_lookup_caches, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"Warp_partitions_checked", (char *)&show_warp_partitions_checked, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"Warp_partitions_skipped", (char *)&show_warp_partitions_skipped, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {NullS, NullS, SHOW_LONG, SHOW_SCOPE_GLOBAL}};
 
 mysql_declare_plugin(warp){
@@ -926,9 +930,27 @@ static void forget_partitions(const char *table_name) {
 }
 
 
+static void warp_sync_path(const std::string &path, bool directory);
+#include "warp_skip.h"
 #include "warp_purge.h"
 #include "warp_ddl.h"
 #include "warp_xa.h"
+
+/* Warp_partitions_checked: the partitions whose ranges were compared with a
+   condition.  Warp_partitions_skipped: the ones that were not read (see
+   warp_skip.h) */
+static int show_warp_partitions_checked(MYSQL_THD, SHOW_VAR *var, char *buff) {
+  var->type = SHOW_LONGLONG;
+  var->value = buff;
+  *reinterpret_cast<longlong *>(buff) = (longlong)warp_partitions_checked.load();
+  return 0;
+}
+static int show_warp_partitions_skipped(MYSQL_THD, SHOW_VAR *var, char *buff) {
+  var->type = SHOW_LONGLONG;
+  var->value = buff;
+  *reinterpret_cast<longlong *>(buff) = (longlong)warp_partitions_skipped.load();
+  return 0;
+}
 
 static int show_warp_purged_rows(MYSQL_THD, SHOW_VAR *var, char *buff) {
   var->type = SHOW_LONGLONG;
@@ -3120,6 +3142,12 @@ int ha_warp::create_writer(TABLE *table_arg) {
                         "NULL marker for the correspondingly numbered column",
                         "<binning none/><encoding equality/>");
                         //"none");
+      writer->setRange(nname.c_str(), "n");
+    }
+    /* the smallest and the largest value of every partition (warp_skip.h) */
+    const std::string range_spec = warp_range_spec(*field);
+    if(!range_spec.empty()) {
+      writer->setRange(name.c_str(), range_spec.c_str(), is_nullable ? nname.c_str() : NULL);
     }
   }
   /* This is the psuedo-rowid which is used for deletes and updates */
@@ -3292,6 +3320,17 @@ int ha_warp::optimize(THD *, HA_CHECK_OPT *) {
           rc = HA_ADMIN_FAILED;
         }
       }
+    }
+    /* the ranges of the values that the partitions of an older version do
+       not have */
+    bool ranges_written = false;
+    try {
+      ranges_written = warp_add_ranges(dir, table->field);
+    } catch (...) {
+    }
+    if (!ranges_written) {
+      sql_print_error("WARP: OPTIMIZE could not add the ranges of the values to %s", dir);
+      rc = HA_ADMIN_FAILED;
     }
     ibis::fileManager::instance().flushDir(dir);
   }
@@ -3480,8 +3519,20 @@ static bool warp_partition_may_contain(const std::string &dir, const std::string
     if(col == nullptr || !col->isInteger()) {
       return true;
     }
-    lo = col->getActualMin();
-    hi = col->getActualMax();
+    const ibis::column::valueRange *range = col->usableRange();
+    if(range != nullptr && range->empty) {
+      return false;   // NULL in every row
+    }
+    if(range != nullptr && range->kind == ibis::column::valueRange::SIGNED) {
+      lo = (double)range->imin;
+      hi = (double)range->imax;
+    } else if(range != nullptr && range->kind == ibis::column::valueRange::UNSIGNED) {
+      lo = (double)range->umin;
+      hi = (double)range->umax;
+    } else {
+      lo = col->getActualMin();
+      hi = col->getActualMax();
+    }
     if(!(lo <= hi)) {
       return true;   // not known
     }
@@ -3643,6 +3694,7 @@ int ha_warp::rnd_init(bool) {
       // read all partitions unless a filter is set
       if(partition_filter_partition_name == "") {
         ibis::util::gatherParts(*partitions, share->data_dir_name, true);
+        warp_skip_partitions(table->in_use, *partitions, scan_where);
         part_it = partitions->begin();
       } else {
         // only read one partition if filter is set
@@ -3703,6 +3755,7 @@ int ha_warp::rnd_init(bool) {
         }
       } else {
         ibis::util::gatherParts(*partitions, share->data_dir_name, true);
+        warp_skip_partitions(table->in_use, *partitions, scan_where);
       }
       part_it = partitions->begin();
     }
@@ -7446,12 +7499,12 @@ std::string ha_warp::where_for_partition(const std::string &dir) {
     if(col == nullptr) {
       break;
     }
-    const double lo = col->getActualMin();
-    const double hi = col->getActualMax();
-    auto first = std::lower_bound(semi_keys->begin(), semi_keys->end(), (int64_t)std::floor(lo));
-    auto last = std::upper_bound(semi_keys->begin(), semi_keys->end(), (int64_t)std::ceil(hi));
+    int64_t lo, hi;
+    const bool has_values = warp_column_key_range(col, &lo, &hi);
+    auto first = std::lower_bound(semi_keys->begin(), semi_keys->end(), lo);
+    auto last = std::upper_bound(semi_keys->begin(), semi_keys->end(), hi);
     std::string cond;
-    if(first == last) {
+    if(!has_values || first == last) {
       cond = "1=0";
     } else if((size_t)(last - first) > 200000) {
       break;   // does not help
@@ -7587,6 +7640,7 @@ bool ha_warp::semi_keys_of(const std::shared_ptr<warp_semi_in> &candidate, std::
     ibis::util::gatherParts(parts, outer->share->data_dir_name, true);
     bool failed = false;
     const std::string where = outer->push_where_clause == "" ? "1=1" : outer->push_where_clause;
+    warp_skip_partitions(current_thd, parts, where);
     const std::string column = "c" + std::to_string(candidate->outer_col);
     for(ibis::part *part : parts) {
       if(failed || part == nullptr || part->nRows() == 0 ||
@@ -10667,6 +10721,10 @@ static void warp_repair_partition(const std::string &part_dir,
     std::ofstream out(tmp);
     const std::string name = part_dir.substr(part_dir.rfind('/') + 1);
     for(const std::string &line : meta.lines) {
+      if(line.compare(0, 10, "skip_range") == 0) {
+        /* the range of the rows that were there, see warp_skip.h */
+        continue;
+      }
       if(line.compare(0, 14, "Number_of_rows") == 0) {
         out << "Number_of_rows = " << rows << "\n";
       } else if(!meta_found && line.compare(0, 4, "Name") == 0) {

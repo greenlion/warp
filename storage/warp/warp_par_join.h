@@ -1343,6 +1343,7 @@ static bool warp_pj_build_parallel(warp_pj_table &t, const warp_star_snapshot &s
   warp_table_read_lock lock(handler->get_warp_share()->data_dir_name);
   ibis::partList parts;
   ibis::util::gatherParts(parts, handler->get_warp_share()->data_dir_name, true);
+  warp_skip_partitions(thd, parts, where);
   std::vector<ibis::part *> work;
   for(ibis::part *part : parts) {
     if(part != nullptr && part->nRows() > 0 &&
@@ -1782,9 +1783,15 @@ static bool warp_pj_partition(warp_pj_plan &plan, ibis::part *part, const warp_s
     const std::string name = "c" + std::to_string(limit.field);
     ibis::column *col = part->getColumn(name.c_str());
     if(col == nullptr) continue;
-    auto first = std::lower_bound(limit.keys.begin(), limit.keys.end(), (int64_t)std::floor(col->getActualMin()));
-    auto last = std::upper_bound(limit.keys.begin(), limit.keys.end(), (int64_t)std::ceil(col->getActualMax()));
-    if(first == last) {
+    int64_t lo, hi;
+    const bool has_values = warp_column_key_range(col, &lo, &hi);
+    auto first = std::lower_bound(limit.keys.begin(), limit.keys.end(), lo);
+    auto last = std::upper_bound(limit.keys.begin(), limit.keys.end(), hi);
+    if(!has_values || first == last) {
+      if(col->usableRange() != nullptr) {
+        warp_partitions_checked.fetch_add(1, std::memory_order_relaxed);
+        warp_partitions_skipped.fetch_add(1, std::memory_order_relaxed);
+      }
       return true;   // no row of the partition has a key of the other table
     }
     if((size_t)(last - first) > 10000) continue;
@@ -2294,6 +2301,7 @@ static bool warp_pj_execute(warp_pj_plan &plan, std::string *error) {
 
   ibis::partList parts;
   ibis::util::gatherParts(parts, plan.probe_handler->get_warp_share()->data_dir_name, true);
+  warp_skip_partitions(thd, parts, plan.probe_where);
   std::vector<ibis::part *> work;
   for(ibis::part *part : parts) {
     if(part != nullptr && part->nRows() > 0 &&

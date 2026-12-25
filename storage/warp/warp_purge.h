@@ -406,6 +406,21 @@ static uint64_t warp_rewrite_partitions(const std::string &data_dir,
                              col->indexSpec()) != 0) {
           return 0;
         }
+        /* the range of the rows that stay (warp_skip.h).  A partition of an
+           older version does not say how its strings are compared. */
+        std::string spec;
+        for(const auto &src : sources) {
+          const ibis::column *c2 = src.part->getColumn(col->name());
+          if(c2 != nullptr && spec.empty()) spec = c2->range().spec();
+        }
+        const std::string name(col->name());
+        if(spec.empty() && (name[0] == 'c' || name[0] == 'n')) spec = "n";
+        const std::string marker = "n" + name.substr(1);
+        if(!spec.empty()) {
+          writer->setRange(name.c_str(), spec.c_str(),
+                           name[0] == 'c' && model.getColumn(marker.c_str()) != nullptr
+                               ? marker.c_str() : nullptr);
+        }
       }
       uint32_t offset = 0;
       for(auto &src : sources) {

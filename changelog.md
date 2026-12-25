@@ -1,5 +1,38 @@
 # WarpSQL changelog
 
+## Unreleased
+
+### New features
+
+- **Skip indexes**: the metadata of a partition has the smallest and the
+  largest value of its columns, and a scan does not read the partitions that
+  can not have a row that the `WHERE` clause selects. Numbers, dates and times,
+  `DECIMAL` and strings have a range; `ENUM`, `SET`, `JSON`, `TEXT` and `BLOB`
+  do not, and neither does a partition whose smallest or largest string of the
+  column is longer than 128 bytes. `IS NULL` skips the partitions without a
+  NULL. Parallel aggregation, star aggregation and the parallel hash join use
+  the ranges too.
+- The gain depends on the order of the rows: a column whose values are in the
+  order of the load skips partitions, a column with random values does not. On
+  a table of 2 million rows in partitions of 100,000 rows, the first query for
+  one value of an ordered column, which builds the bitmap indexes, takes 50 ms
+  instead of 530 ms, and the next ones about 2 ms instead of 4 ms. Loading
+  rows takes about 3% longer.
+
+### Upgrade notes
+
+- **Existing partitions have no ranges and are read as before.**
+  `OPTIMIZE TABLE` adds the ranges. An older version reads the new partitions
+  and ignores the ranges.
+
+### New variables and status counters
+
+| Name | Kind | Default |
+|---|---|---|
+| `warp_skip_indexes` | session variable | ON |
+| `Warp_partitions_checked` | status | |
+| `Warp_partitions_skipped` | status | |
+
 ## WARP 2.0 beta 7 (2026-12-06)
 
 Changes since WARP 2.0 beta 6 (`a496847f5a7`, 2026-12-06): 30 commits on

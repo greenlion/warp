@@ -4,6 +4,7 @@
 #ifndef IBIS_TAFEL_H
 #define IBIS_TAFEL_H
 #include "table.h"	// ibis::table
+#include "column.h"	// ibis::column::valueRange
 #include "bitvector.h"	// ibis::bitvector
 
 ///@file
@@ -57,6 +58,8 @@ public:
     virtual void describe(std::ostream&) const;
     virtual table* toTable(const char* nm=0, const char* de=0);
     virtual void setASCIIDictionary(const char*, const char*);
+    virtual int setRange(const char* cname, const char* spec,
+			 const char* nullcol=0);
     virtual const char* getASCIIDictionary(const char*) const;
 
     /// In-memory version of a column.
@@ -71,6 +74,11 @@ public:
         /// format similar to the one produced by
         /// ibis::dictionary::toASCII.
         std::string dictfile;
+        /// The range that is kept in the metadata file, see
+        /// ibis::tablex::setRange.  Empty if there is none.
+        std::string rangeSpec;
+        /// The column that marks the null values, for the range.
+        std::string rangeNulls;
 	/// Type of the data.
 	ibis::TYPE_T type;
 	/// Pointer to the in-memory storage.  For fix-sized elements, this
@@ -112,6 +120,9 @@ protected:
     /// Make all short columns catch up with the longest one.
     void normalize();
 
+    std::string newRange(const column& col, size_t begin, size_t nnew,
+			 size_t nold,
+			 const ibis::column::valueRange* old) const;
     int writeData(const char* dir, const char* tname,
                   const char* tdesc, const char* idx,
                   const char* nvpairs, uint32_t offset) const;

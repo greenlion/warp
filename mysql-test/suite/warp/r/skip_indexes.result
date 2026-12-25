@@ -1,0 +1,337 @@
+#
+# Skip indexes: the metadata of a partition has the smallest and the
+# largest value of its columns, and a partition that can not have a row
+# that the WHERE clause selects is not read.
+#
+call mtr.add_suppression("MY-015655");
+SET SESSION cte_max_recursion_depth = 300000, SESSION warp_partition_max_rows = 64000;
+SELECT @@warp_skip_indexes;
+@@warp_skip_indexes
+1
+# partitions of 64000 rows: id 1..64000, 64001..128000, 128001..192000, 192001..200000
+CREATE TABLE seq (x INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO seq WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 200000) SELECT x FROM s;
+CREATE TABLE t (
+id INT NOT NULL,
+bu BIGINT UNSIGNED,
+bs BIGINT NOT NULL,
+f DOUBLE,
+d DATE,
+ts TIMESTAMP NULL,
+dc DECIMAL(12,2),
+s VARCHAR(20) COLLATE utf8mb4_bin,
+s9 VARCHAR(20) COLLATE utf8mb4_0900_as_cs,
+b VARBINARY(10),
+n INT,
+allnull INT
+) ENGINE=WARP;
+INSERT INTO t SELECT x, 18446744073709551615 - x, (x - 100000) * 90000000000001, x / 8 - 10000,
+DATE '2020-01-01' + INTERVAL (x DIV 100) DAY, TIMESTAMP '2020-01-01 00:00:00' + INTERVAL x MINUTE,
+(x - 100000) / 4, CONCAT('k', LPAD(x, 7, '0')), CONCAT(IF(x % 2, 'ä', 'a'), LPAD(x, 7, '0')),
+UNHEX(LPAD(HEX(x), 6, '0')), IF(x > 128000, NULL, x), NULL FROM seq;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id BETWEEN 100000 AND 100010;
+skipped
+3
+COUNT(*)	MIN(id)	MAX(id)
+11	100000	100010
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id < 1;
+skipped
+4
+COUNT(*)	MIN(id)	MAX(id)
+0	NULL	NULL
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id >= 200000;
+skipped
+3
+COUNT(*)	MIN(id)	MAX(id)
+1	200000	200000
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id IN (1, 64000, 199999);
+skipped
+2
+COUNT(*)	MIN(id)	MAX(id)
+3	1	199999
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id = 5 OR s = 'k0199999';
+skipped
+2
+COUNT(*)	MIN(id)	MAX(id)
+2	5	199999
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id > 150000 AND s < 'k0100000';
+skipped
+4
+COUNT(*)	MIN(id)	MAX(id)
+0	NULL	NULL
+# values that a double does not hold
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE bu = 18446744073709487615;
+skipped
+3
+COUNT(*)	MIN(id)	MAX(id)
+1	64000	64000
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE bu > 18446744073709551600;
+skipped
+3
+COUNT(*)	MIN(id)	MAX(id)
+14	1	14
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE bs = -3240000000000036000;
+skipped
+3
+COUNT(*)	MIN(id)	MAX(id)
+1	64000	64000
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE f BETWEEN -2000e0 AND -1999e0;
+skipped
+2
+COUNT(*)	MIN(id)	MAX(id)
+9	64000	64008
+# dates and times, DECIMAL (by value: '-9.00' and '-10.00'), strings
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE d >= DATE '2025-01-01';
+skipped
+2
+COUNT(*)	MIN(id)	MAX(id)
+17301	182700	200000
+SET time_zone = '+05:00';
+SELECT COUNT(*) FROM t WHERE ts < TIMESTAMP '2020-01-01 00:00:00';
+skipped
+4
+COUNT(*)
+0
+SET time_zone = DEFAULT;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE dc BETWEEN -10.00 AND -9.00;
+skipped
+3
+COUNT(*)	MIN(id)	MAX(id)
+5	99960	99964
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE s = 'k0064001 ';
+skipped
+3
+COUNT(*)	MIN(id)	MAX(id)
+1	64001	64001
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE s9 >= 'ä0199999';
+skipped
+3
+COUNT(*)	MIN(id)	MAX(id)
+2	199999	200000
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE b < 0x000100;
+skipped
+3
+COUNT(*)	MIN(id)	MAX(id)
+255	1	255
+# NULL is not in the ranges
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE n IS NULL;
+skipped
+2
+COUNT(*)	MIN(id)	MAX(id)
+72000	128001	200000
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE n IS NOT NULL;
+skipped
+2
+COUNT(*)	MIN(id)	MAX(id)
+128000	1	128000
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE n <= 0;
+skipped
+4
+COUNT(*)	MIN(id)	MAX(id)
+0	NULL	NULL
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE allnull = 0;
+skipped
+4
+COUNT(*)	MIN(id)	MAX(id)
+0	NULL	NULL
+# nothing can be skipped
+SELECT COUNT(*) FROM t WHERE id % 2 = 1 AND id <> 7;
+skipped
+0
+COUNT(*)
+99999
+# the rows are read, aggregated and joined in several ways
+SELECT id, s FROM t WHERE id BETWEEN 64000 AND 64001 ORDER BY id;
+skipped
+2
+id	s
+64000	k0064000
+64001	k0064001
+SELECT id % 3 AS g, SUM(dc) FROM t WHERE id > 199990 GROUP BY g ORDER BY g;
+skipped
+3
+g	SUM(dc)
+0	74996.25
+1	74997.00
+2	99995.50
+CREATE TABLE dim (k INT, g INT) ENGINE=WARP;
+INSERT INTO dim SELECT x * 1000, x % 3 FROM seq WHERE x <= 200;
+SELECT g, COUNT(*), SUM(t.dc) FROM t JOIN dim ON dim.k = t.id WHERE t.id > 192000 GROUP BY g ORDER BY g;
+skipped
+3
+g	COUNT(*)	SUM(t.dc)
+0	2	48250.00
+1	3	72000.00
+2	3	72750.00
+# a condition on the large table that MySQL does not move to the small one
+SELECT g, COUNT(*), SUM(t.dc) FROM t JOIN dim ON dim.k = t.id WHERE t.dc > 23000 GROUP BY g ORDER BY g;
+skipped
+3
+g	COUNT(*)	SUM(t.dc)
+0	2	48250.00
+1	3	72000.00
+2	3	72750.00
+SELECT t.id, g FROM t JOIN dim ON dim.k = t.id WHERE t.dc > 24000 ORDER BY t.id;
+skipped
+3
+id	g
+197000	2
+198000	0
+199000	1
+200000	2
+SET SESSION warp_parallel_hash_join = OFF, SESSION warp_star_aggregation = OFF, SESSION warp_parallel_aggregation = OFF;
+SELECT t.id, g FROM t JOIN dim ON dim.k = t.id WHERE t.dc > 24000 ORDER BY t.id;
+skipped
+6
+id	g
+197000	2
+198000	0
+199000	1
+200000	2
+SELECT t.id, g FROM t JOIN dim ON dim.k = t.id WHERE t.dc > 24000 ORDER BY t.id;
+skipped
+6
+id	g
+197000	2
+198000	0
+199000	1
+200000	2
+SELECT COUNT(*), SUM(dc) FROM t WHERE id > 192000;
+skipped
+3
+COUNT(*)	SUM(dc)
+8000	192001000.00
+SET SESSION warp_parallel_hash_join = DEFAULT, SESSION warp_star_aggregation = DEFAULT, SESSION warp_parallel_aggregation = DEFAULT;
+# the keys of a small table limit the scan of the large one
+CREATE TABLE small (k INT, g INT) ENGINE=WARP;
+INSERT INTO small VALUES (NULL, 1), (5, 1), (70000, 1), (500000, 1);
+SELECT COUNT(*), MIN(t.id), MAX(t.id) FROM t JOIN small ON t.n = small.k WHERE small.g = 1;
+skipped
+2
+COUNT(*)	MIN(t.id)	MAX(t.id)
+2	5	70000
+DROP TABLE small;
+# a prepared statement with other values
+PREPARE p FROM 'SELECT COUNT(*), MIN(id) FROM t WHERE id > ? AND id < ?';
+SET @a = 199000, @b = 199010;
+EXECUTE p USING @a, @b;
+COUNT(*)	MIN(id)
+9	199001
+SET @a = 0, @b = 5;
+EXECUTE p USING @a, @b;
+COUNT(*)	MIN(id)
+4	1
+DEALLOCATE PREPARE p;
+# rows that are added, changed, deleted and rolled back
+INSERT INTO t (id, bs, s) VALUES (-5, 1, 'a'), (999999, 2, 'zzz');
+SELECT id, s FROM t WHERE id < 0;
+skipped
+3
+id	s
+-5	a
+SELECT id, s FROM t WHERE s > 'z';
+skipped
+3
+id	s
+999999	zzz
+UPDATE t SET id = 5000000, s = NULL WHERE id = 1000;
+SELECT id, s FROM t WHERE id > 1000000 OR id = 1000;
+skipped
+2
+id	s
+5000000	NULL
+DELETE FROM t WHERE id BETWEEN 64001 AND 128000;
+SELECT COUNT(*) FROM t WHERE id BETWEEN 64001 AND 128000;
+skipped
+2
+COUNT(*)
+0
+BEGIN;
+INSERT INTO t (id, bs) VALUES (-777, 0);
+SELECT id FROM t WHERE id < -700;
+id
+-777
+ROLLBACK;
+SELECT id FROM t WHERE id < -700;
+id
+# a string that is too long for the metadata
+INSERT INTO dim VALUES (1, 1);
+CREATE TABLE l (id INT, s VARCHAR(300) COLLATE utf8mb4_bin) ENGINE=WARP;
+INSERT INTO l VALUES (1, 'm'), (2, REPEAT('z', 300));
+SELECT id FROM l WHERE s > 'y';
+id
+2
+SELECT id FROM l WHERE s < 'n';
+id
+1
+SELECT id FROM l WHERE id > 2;
+id
+DROP TABLE l;
+# the columns have their ranges after ALTER TABLE
+ALTER TABLE t ADD COLUMN added INT NOT NULL DEFAULT 42 FIRST, DROP COLUMN f, ALGORITHM=INPLACE;
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE id BETWEEN 150000 AND 150009 AND added = 42;
+skipped
+2
+COUNT(*)	MIN(id)	MAX(id)
+10	150000	150009
+SELECT COUNT(*) FROM t WHERE added > 42;
+skipped
+4
+COUNT(*)
+0
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE s = 'k0150000';
+skipped
+2
+COUNT(*)	MIN(id)	MAX(id)
+1	150000	150000
+# and after OPTIMIZE TABLE, which removes the rows that were deleted
+OPTIMIZE TABLE t;
+Table	Op	Msg_type	Msg_text
+test.t	optimize	status	OK
+SELECT COUNT(*) FROM t WHERE id BETWEEN 64001 AND 128000;
+skipped
+2
+COUNT(*)
+0
+SELECT COUNT(*), MIN(id), MAX(id) FROM t WHERE dc > 24999;
+skipped
+2
+COUNT(*)	MIN(id)	MAX(id)
+4	199997	200000
+# The partitions that an older version wrote have no ranges: they are
+# read, and OPTIMIZE TABLE adds the ranges.  A range that is damaged is
+# not used.
+CREATE TABLE o (id INT, dc DECIMAL(8,2), s VARCHAR(10) COLLATE utf8mb4_bin) ENGINE=WARP;
+INSERT INTO o SELECT x, x / 4, IF(x % 5, CONCAT('s', x), NULL) FROM seq WHERE x <= 70000;
+FLUSH TABLES;
+SELECT COUNT(*), MIN(id), MAX(id) FROM o WHERE id > 69990;
+skipped
+0
+COUNT(*)	MIN(id)	MAX(id)
+10	69991	70000
+INSERT INTO o VALUES (80000, 1, 'new');
+SELECT COUNT(*), MIN(id), MAX(id) FROM o WHERE id > 69990;
+skipped
+0
+COUNT(*)	MIN(id)	MAX(id)
+11	69991	80000
+OPTIMIZE TABLE o;
+Table	Op	Msg_type	Msg_text
+test.o	optimize	status	OK
+SELECT COUNT(*), MIN(id), MAX(id) FROM o WHERE id > 69990;
+skipped
+1
+COUNT(*)	MIN(id)	MAX(id)
+11	69991	80000
+SELECT COUNT(*), MIN(id), MAX(id) FROM o WHERE dc > 17499 AND s = 's69999';
+skipped
+1
+COUNT(*)	MIN(id)	MAX(id)
+1	69999	69999
+FLUSH TABLES;
+SELECT COUNT(*), MIN(id), MAX(id) FROM o WHERE id > 69990;
+skipped
+0
+COUNT(*)	MIN(id)	MAX(id)
+11	69991	80000
+DROP TABLE t, dim, o, seq;

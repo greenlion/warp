@@ -514,6 +514,12 @@ static std::string warp_alter_build(warp_alter_ctx *ctx, uint64_t rows) {
                              col->indexSpec()) != 0) {
           return std::string();
         }
+        if(!col->range().spec().empty()) {
+          const std::string marker = "n" + std::to_string(position);
+          writer->setRange(col->name(), col->range().spec().c_str(),
+                           kind[0] == 'c' && ctx->seed->getColumn(marker.c_str()) != nullptr
+                               ? marker.c_str() : nullptr);
+        }
         cols.push_back(col);
       }
     }
@@ -580,6 +586,34 @@ static bool warp_alter_stage_partition(warp_alter_ctx *ctx, const std::string &p
   }
   ctx->staged[part_dir] = rows;
   return true;
+}
+
+/* The metadata of the columns of a partition in the new definition: with the
+   ranges of the values (warp_skip.h) that the columns had in the partition,
+   under their new names, and the ones of the new columns. */
+static std::string warp_alter_columns_meta(warp_alter_ctx *ctx, const std::string &old_columns,
+                                           uint64_t rows) {
+  warp_range_map old_ranges, new_ranges;
+  (void) warp_meta_ranges(old_columns, &old_ranges, nullptr);
+  for(const auto &range : old_ranges) {
+    uint64_t position;
+    size_t rest;
+    if(!warp_alter_column_file(range.first, position, rest) || rest != range.first.size() ||
+       position >= ctx->positions.new_position.size()) {
+      continue;
+    }
+    const int to = ctx->positions.new_position[position];
+    if(to >= 0) new_ranges[range.first[0] + std::to_string(to)] = range.second;
+  }
+  const auto built = ctx->built.find(rows);
+  std::string meta;
+  if(rows > 0 && built != ctx->built.end() &&
+     warp_alter_read_file(built->second + "/-part.txt", meta)) {
+    warp_range_map added;
+    (void) warp_meta_ranges(meta, &added, nullptr);
+    for(const auto &range : added) new_ranges[range.first] = range.second;
+  }
+  return warp_meta_ranges(ctx->columns_meta, nullptr, &new_ranges);
 }
 
 /* A (see the top of the file): the files of a directory that change get the
@@ -899,7 +933,11 @@ bool ha_warp::commit_inplace_alter_table(TABLE *, Alter_inplace_info *,
         if(!warp_alter_read_file(part_dir + "/-part.txt", meta) ||
            !warp_alter_split_meta(meta, header, columns) ||
            !warp_alter_set_header_value(header, "Number_of_columns", ctx->column_count) ||
-           !warp_alter_prepare_dir(ctx, part_dir, header + ctx->columns_meta)) {
+           !warp_alter_prepare_dir(ctx, part_dir,
+                                   header + warp_alter_columns_meta(
+                                                ctx, columns,
+                                                strtoull(warp_alter_header_value(header, "Number_of_rows").c_str(),
+                                                         nullptr, 10)))) {
           failure = "WARP: could not prepare the files of " + part_dir;
           break;
         }

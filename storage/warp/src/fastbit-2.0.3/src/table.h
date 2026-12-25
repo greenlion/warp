@@ -730,6 +730,13 @@ public:
     /// Retrieve the name of the ASCII dictionary file associated with a
     /// column of categorical values.
     virtual const char* getASCIIDictionary(const char*) const =0;
+    /// Keep the smallest and the largest value of a column in the metadata
+    /// of the data partitions that are written.  See
+    /// ibis::column::valueRange for the specification.  The column nullcol,
+    /// if there is one, is of type UBYTE and is not 0 in the rows that
+    /// have no value.  Returns 0 if the column can have a range.
+    virtual int setRange(const char* cname, const char* spec,
+			 const char* nullcol=0) =0;
 
 protected:
     /// Protected default constructor.  Derived classes need a default

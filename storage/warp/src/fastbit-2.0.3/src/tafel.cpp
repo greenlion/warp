@@ -1896,6 +1896,68 @@ int ibis::tafel::write(const char* dir, const char* tname,
     return ierr;
 } // ibis::tafel::write
 
+/// The range of a column of a partition that has nold rows with the range
+/// old (nil if it is not known) and gets the rows begin to begin+nnew-1 of
+/// the memory, as the text of the metadata file.
+std::string ibis::tafel::newRange(const column& col, size_t begin,
+                                  size_t nnew, size_t nold,
+                                  const ibis::column::valueRange* old) const {
+    ibis::column::valueRange range;
+    if (! range.start(col.rangeSpec.c_str(), col.type))
+        return std::string();
+    const size_t end = begin + nnew;
+    const unsigned char* nulls = 0;
+    bool complete = true;
+    if (! col.rangeNulls.empty()) {
+        const columnList::const_iterator nit =
+            cols.find(col.rangeNulls.c_str());
+        complete = (nit != cols.end() && nit->second->type == ibis::UBYTE);
+        if (complete) {
+            const array_t<unsigned char>& marks =
+                *static_cast<const array_t<unsigned char>*>
+                (nit->second->values);
+            complete = (marks.size() >= end);
+            nulls = marks.begin();
+        }
+    }
+    const void* values = 0;
+    size_t size = 0;
+#define TAFEL_RANGE_VALUES(TYPE)                                        \
+    {const array_t<TYPE>& arr =                                         \
+            *static_cast<const array_t<TYPE>*>(col.values);             \
+        values = arr.begin(); size = arr.size();}
+    switch (col.type) {
+    case ibis::BYTE: TAFEL_RANGE_VALUES(signed char) break;
+    case ibis::UBYTE: TAFEL_RANGE_VALUES(unsigned char) break;
+    case ibis::SHORT: TAFEL_RANGE_VALUES(int16_t) break;
+    case ibis::USHORT: TAFEL_RANGE_VALUES(uint16_t) break;
+    case ibis::INT: TAFEL_RANGE_VALUES(int32_t) break;
+    case ibis::UINT: TAFEL_RANGE_VALUES(uint32_t) break;
+    case ibis::LONG: TAFEL_RANGE_VALUES(int64_t) break;
+    case ibis::ULONG: TAFEL_RANGE_VALUES(uint64_t) break;
+    case ibis::FLOAT: TAFEL_RANGE_VALUES(float) break;
+    case ibis::DOUBLE: TAFEL_RANGE_VALUES(double) break;
+    case ibis::TEXT:
+        values = col.values;
+        size = static_cast<const std::vector<std::string>*>(col.values)->size();
+        break;
+    default: break;
+    }
+#undef TAFEL_RANGE_VALUES
+    if (complete && size >= end) {
+        if (nold > 0 && old == 0) // do not look at the values
+            range.known = false;
+        range.add(values, col.type, begin, end, nulls);
+        if (old != 0)
+            range.merge(*old);
+    }
+    else {
+        range.known = false;
+    }
+    range.rows = nold + nnew;
+    return range.text(col.name.c_str());
+} // ibis::tafel::newRange
+
 int ibis::tafel::writeData(const char* dir, const char* tname,
                            const char* tdesc, const char* idx,
                            const char* nvpairs, uint32_t voffset) const {
@@ -1916,7 +1978,10 @@ int ibis::tafel::writeData(const char* dir, const char* tname,
     ibis::bitvector::word_t nold = 0;
     const char *mydir = dir;
     bool again = false;
+    // the ranges of the rows that the partition has
+    std::map<std::string, ibis::column::valueRange> oldranges;
     do { // read the existing meta data
+        oldranges.clear();
         if (ipart > 0) {
             const bool needdirsep = (FASTBIT_DIRSEP != dir[std::strlen(dir)-1]);
             do {
@@ -1976,6 +2041,9 @@ int ibis::tafel::writeData(const char* dir, const char* tname,
                  it != cols.end(); ++ it) {
                 const column& col = *((*it).second);
                 const ibis::column* old = tmp.getColumn((*it).first);
+                if (old != 0 && ! col.rangeSpec.empty() &&
+                    old->usableRange() != 0)
+                    oldranges[(*it).first] = old->range();
                 if (old != 0) { // check for conflicting types
                     bool conflict = false;
                     switch (col.type) {
@@ -2402,6 +2470,15 @@ int ibis::tafel::writeData(const char* dir, const char* tname,
             const char* str = ibis::gParameters()[idxkey.c_str()];
             if (str != 0)
                 md << "\nindex = " << str;
+        }
+        if (! col.rangeSpec.empty()) {
+            const std::map<std::string, ibis::column::valueRange>::iterator
+                old = oldranges.find((*it).first);
+            const std::string rtext =
+                newRange(col, voffset, prows, nold,
+                         old != oldranges.end() ? &old->second : 0);
+            if (! rtext.empty())
+                md << "\nskip_range = " << rtext;
         }
         md << "\nEnd Column\n";
         if (! col.dictfile.empty()) {
@@ -3872,6 +3949,18 @@ ibis::table* ibis::tafel::toTable(const char *nm, const char *de) {
     }
     return brd.release();
 } // ibis::tafel::toTable
+
+int ibis::tafel::setRange(const char* cname, const char* spec,
+                          const char* nullcol) {
+    columnList::iterator it = cols.find(cname);
+    if (it == cols.end()) return -1;
+    column& col = *(it->second);
+    ibis::column::valueRange tmp;
+    if (! tmp.start(spec, col.type)) return -2;
+    col.rangeSpec = spec;
+    col.rangeNulls = (nullcol != 0 ? nullcol : "");
+    return 0;
+} // ibis::tafel::setRange
 
 void ibis::tafel::setASCIIDictionary
 (const char *colname, const char *dictfile) {
