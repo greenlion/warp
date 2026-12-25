@@ -1631,8 +1631,25 @@ int ha_warp::close(void) {
 void ha_warp::start_bulk_insert(ha_rows) {
 }
 
+/* The rows that a killed statement has buffered are not written */
+int ha_warp::drop_buffered_rows() {
+  try {
+    writer->clearData();
+  } catch(...) {
+  }
+  buffered_rowids.clear();
+  return HA_ERR_QUERY_INTERRUPTED;
+}
+
 int ha_warp::end_bulk_insert() {
   if(writer != NULL) {
+    /* A statement that is killed is rolled back: the rows that it buffered are
+       dropped.  To compress and write them can take longer than a minute when
+       many sessions fill a materialized view.  The error makes sure that the
+       statement fails. */
+    if(writer->mRows() > 0 && thd_killed(ha_thd())) {
+      return drop_buffered_rows();
+    }
     /* foreground write actually because it is not executed in a different `thread */
     return write_buffered_rows_to_disk();
   }
@@ -1962,6 +1979,9 @@ int ha_warp::write_row_impl(uchar *buf) {
   /* a partition takes at most warp_partition_max_rows rows: FastBit does not
      write the rows of a larger buffer that do not fit */
   if(writer->mRows() >= std::min<uint64_t>(my_write_cache_size, my_partition_max_rows)) {
+    if(thd_killed(ha_thd())) {
+      DBUG_RETURN(drop_buffered_rows());
+    }
     // write the rows to disk and destroy the writer (a new one will be created)
     DBUG_RETURN(write_buffered_rows_to_disk());
   }

@@ -32,6 +32,9 @@
   share the rows of the tables that the first table is joined to, a string of
   these rows takes the space of its value and not of its column, and the
   generated `mv$row_id` is not locked and remembered for every row.
+- **`KILL` ends more statements early**: rows that a killed `INSERT ... SELECT`
+  or `CREATE MATERIALIZED VIEW` has buffered are not written any more, and the
+  aggregations stop while the groups of the threads are merged.
 - **The first use of a table with an `AUTO_INCREMENT` column is faster** after
   the server was started: the largest value is taken from the metadata of the
   partitions, the column is not read. This also applies to join views, which
