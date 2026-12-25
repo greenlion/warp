@@ -1,6 +1,6 @@
 # WarpSQL changelog
 
-## Unreleased
+## WARP 2.0 beta 8 (unreleased)
 
 ### New features
 
