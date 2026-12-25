@@ -21,6 +21,10 @@
    - The partitions that an older version wrote have no ranges and are always
      read.  OPTIMIZE TABLE adds them.
 
+   - A join also leaves out the partitions of the large table that have no key
+     of a small one in the range of the join column: warp_star_may_join and
+     warp_column_key_range.
+
    A partition is only left out if the condition is false for every value in
    the ranges.  What is not understood here can be true for any row.
 

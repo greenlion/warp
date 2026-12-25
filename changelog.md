@@ -12,6 +12,12 @@
   column is longer than 128 bytes. `IS NULL` skips the partitions without a
   NULL. Parallel aggregation, star aggregation and the parallel hash join use
   the ranges too.
+- **Star aggregation and the parallel hash join also skip the partitions that
+  have no key of a small table in the range of the join column**: a condition
+  on a dimension (`d_year = 1993`) skips partitions of the fact table when it
+  was loaded in the order of the join column. Star Schema Benchmark at scale
+  factor 200, `lineorder` loaded in the order of `lo_orderdatekey`, 13 queries
+  with a warm cache: 19.9 s to 12.7 s.
 - The gain depends on the order of the rows: a column whose values are in the
   order of the load skips partitions, a column with random values does not. On
   a table of 2 million rows in partitions of 100,000 rows, the first query for

@@ -64,6 +64,7 @@ static inline bool warp_star_no(int line) {
 }
 
 /* a dimension table of the star */
+static const size_t WARP_STAR_MAX_RANGE_KEYS = 100000;
 struct warp_star_dim {
   TABLE *table = nullptr;
   ha_warp *handler = nullptr;
@@ -89,6 +90,12 @@ struct warp_star_dim {
   uint64_t hash_mask = 0;
   std::vector<std::vector<uint32_t>> multi;      // the codes of a key that has several rows
   bool has_multi = false;
+  /* the keys that have a row, ascending: a partition of the fact table without
+     one of them is not read.  Empty if there are more than
+     WARP_STAR_MAX_RANGE_KEYS: then only the smallest and the largest. */
+  std::vector<int64_t> range_keys;
+  int64_t min_key = 0, max_key = 0;
+  bool no_keys = false;
 
   static inline uint64_t hash_of(int64_t key) {
     uint64_t h = (uint64_t)key * 0x9E3779B97F4A7C15ULL;
@@ -1114,6 +1121,28 @@ static bool warp_star_build_dim(warp_star_dim &dim, std::string *error) {
     dim.ncodes = 1;
   }
 
+  /* the keys in order, for the ranges of the partitions (warp_star_may_join):
+     of many keys only the smallest and the largest */
+  dim.range_keys.clear();
+  dim.no_keys = keys.empty();
+  if(!keys.empty()) {
+    if(keys.size() <= WARP_STAR_MAX_RANGE_KEYS) {
+      dim.range_keys.reserve(keys.size());
+      for(const entry &e : keys) {
+        dim.range_keys.push_back(e.key);
+      }
+      std::sort(dim.range_keys.begin(), dim.range_keys.end());
+      dim.min_key = dim.range_keys.front();
+      dim.max_key = dim.range_keys.back();
+    } else {
+      dim.min_key = dim.max_key = keys[0].key;
+      for(const entry &e : keys) {
+        dim.min_key = std::min(dim.min_key, e.key);
+        dim.max_key = std::max(dim.max_key, e.key);
+      }
+    }
+  }
+
   /* the lookup: a table indexed by key if the keys are close together */
   auto add = [&dim](uint32_t &slot, uint32_t code) {
     if(slot == 0) {
@@ -1158,6 +1187,32 @@ static bool warp_star_build_dim(warp_star_dim &dim, std::string *error) {
       dim.hash_init(keys.size());
       for(const entry &e : keys) {
         add(dim.hash_slot(e.key), e.code);
+      }
+    }
+  }
+  return true;
+}
+
+/* Can a row of the partition join every dimension?  Only if the range that
+   the metadata of the partition has for the join column (see warp_skip.h)
+   has a key of the dimension in it.  A partition of an older version has no
+   range: *known is false if none of the join columns has one. */
+static bool warp_star_may_join(const warp_star_agg &plan, const ibis::part *part, bool *known) {
+  *known = false;
+  for(const auto &dim : plan.dims) {
+    const ibis::column *col = part->getColumn(("c" + std::to_string(dim.fact_key)).c_str());
+    int64_t lo, hi;
+    if(col == nullptr || col->usableRange() == nullptr) {
+      continue;
+    }
+    *known = true;
+    if(dim.no_keys || !warp_column_key_range(col, &lo, &hi) || dim.max_key < lo || dim.min_key > hi) {
+      return false;
+    }
+    if(!dim.range_keys.empty()) {
+      auto first = std::lower_bound(dim.range_keys.begin(), dim.range_keys.end(), lo);
+      if(first == dim.range_keys.end() || *first > hi) {
+        return false;
       }
     }
   }
@@ -2039,11 +2094,26 @@ static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
   ibis::partList parts;
   ibis::util::gatherParts(parts, plan.fact_handler->get_warp_share()->data_dir_name, true);
   warp_skip_partitions(thd, parts, plan.fact_where);
+  /* the partitions that have no key of a dimension are not read either.  The
+     ones that warp_skip_partitions looked at are counted there. */
+  const bool skip = THDVAR(thd, skip_indexes);
+  const bool counted = !plan.fact_where.empty() && plan.fact_where != "1=1";
   std::vector<ibis::part *> work;
   for(ibis::part *part : parts) {
     if(part != nullptr && part->nRows() > 0 &&
        std::string(part->currentDataDir()) !=
            std::string(plan.fact_handler->get_warp_share()->data_dir_name)) {
+      if(skip) {
+        bool known = false;
+        const bool may_join = warp_star_may_join(plan, part, &known);
+        if(known && !counted) {
+          warp_partitions_checked.fetch_add(1, std::memory_order_relaxed);
+        }
+        if(!may_join) {
+          warp_partitions_skipped.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+      }
       work.push_back(part);
     }
   }
