@@ -5557,6 +5557,50 @@ static std::string warp_autoinc_file(const char *data_dir) {
   return std::string(data_dir) + "/auto_increment";
 }
 
+/* The value after the largest one that the column has in a partition, 1 if it
+   has none.  The metadata of the partition has the largest value (see
+   warp_skip.h), the values are only read if it does not: the partition is of
+   an older version. */
+static uint64_t autoinc_after_partition(const ibis::part *part, const ibis::column *col,
+                                        bool is_unsigned) {
+  uint64_t next = 1;
+  const auto seen = [&next](uint64_t value) {
+    if(value != UINT64_MAX && value + 1 > next) {
+      next = value + 1;
+    }
+  };
+  const ibis::column::valueRange *range = col->usableRange();
+  if(range != nullptr) {
+    if(range->empty) {
+      return next;
+    }
+    if(range->kind == ibis::column::valueRange::SIGNED) {
+      seen(range->imax > 0 ? static_cast<uint64_t>(range->imax) : 0);
+      return next;
+    }
+    /* UINT64_MAX is not a value to go on from: the one before it is needed */
+    if(range->kind == ibis::column::valueRange::UNSIGNED && range->umax != UINT64_MAX) {
+      seen(range->umax);
+      return next;
+    }
+  }
+  std::unique_ptr<ibis::table> base(ibis::table::create(part->currentDataDir()));
+  std::unique_ptr<ibis::table> rows(base ? base->select(col->name(), "1=1") : nullptr);
+  std::unique_ptr<ibis::table::cursor> cursor(rows ? rows->createCursor() : nullptr);
+  while(cursor && cursor->fetch() == 0) {
+    if(is_unsigned) {
+      uint64_t value = 0;
+      cursor->getColumnAsULong(col->name(), value);
+      seen(value);
+    } else {
+      int64_t value = 0;
+      cursor->getColumnAsLong(col->name(), value);
+      seen(value > 0 ? static_cast<uint64_t>(value) : 0);
+    }
+  }
+  return next;
+}
+
 void ha_warp::load_autoinc() {
   mysql_mutex_lock(&share->mutex);
   const bool loaded = share->autoinc_loaded;
@@ -5579,28 +5623,18 @@ void ha_warp::load_autoinc() {
   if(field != nullptr) {
     try {
       warp_table_read_lock data_lock(share->data_dir_name);
-      ibis::table *base = ibis::mensa::create(share->data_dir_name);
-      if(base != NULL && base->nRows() > 0) {
-        const std::string column = "c" + std::to_string(field->field_index());
-        ibis::table *rows = base->select(column.c_str(), "1=1");
-        ibis::table::cursor *cursor = rows != NULL ? rows->createCursor() : NULL;
-        while(cursor != NULL && cursor->fetch() == 0) {
-          uint64_t value = 0;
-          if(field->is_unsigned()) {
-            cursor->getColumnAsULong(column.c_str(), value);
-          } else {
-            int64_t signed_value = 0;
-            cursor->getColumnAsLong(column.c_str(), signed_value);
-            value = signed_value > 0 ? static_cast<uint64_t>(signed_value) : 0;
-          }
-          if(value != UINT64_MAX && value + 1 > next) {
-            next = value + 1;
-          }
+      const std::string column = "c" + std::to_string(field->field_index());
+      ibis::partList parts;
+      ibis::util::gatherParts(parts, share->data_dir_name, true);
+      for(ibis::part *&part : parts) {
+        const ibis::column *col =
+            part != nullptr && part->nRows() > 0 ? part->getColumn(column.c_str()) : nullptr;
+        if(col != nullptr) {
+          next = std::max(next, autoinc_after_partition(part, col, field->is_unsigned()));
         }
-        delete cursor;
-        delete rows;
+        delete part;
+        part = nullptr;
       }
-      delete base;
     } catch(...) {
     }
   }
