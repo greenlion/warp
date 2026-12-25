@@ -1,0 +1,64 @@
+--echo #
+--echo # The background purge remembers which partitions have nothing to remove.
+--echo # Rows that are deleted, updated or rolled back after it looked at a
+--echo # partition are still removed.
+--echo #
+call mtr.add_suppression("MY-015655");
+SET @old_interval = @@global.warp_purge_interval, @old_threshold = @@global.warp_purge_threshold;
+SET SESSION cte_max_recursion_depth = 100000;
+CREATE TABLE t1 (id INT, v INT) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO t1 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 1000) SELECT x, x FROM s;
+connect (con1,localhost,root,,test);
+SET SESSION cte_max_recursion_depth = 100000;
+connection default;
+SET GLOBAL warp_purge_threshold = 0;
+SET GLOBAL warp_purge_interval = 1;
+let $rows_file = $MYSQLTEST_VARDIR/mysqld.1/data/test/t1.data/p0/-part.txt;
+let $status = SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_purged_rows';
+let $start = `$status`;
+
+--echo # the purge looks at the partition a few times
+--sleep 3
+--exec grep -h Number_of_rows $rows_file
+
+--echo # deleted rows
+DELETE FROM t1 WHERE id <= 100;
+let $wait_condition = SELECT VARIABLE_VALUE - $start = 100 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_purged_rows';
+--source include/wait_condition.inc
+--exec grep -h Number_of_rows $rows_file
+--sleep 3
+
+--echo # updated rows
+UPDATE t1 SET v = -1 WHERE id > 900;
+let $wait_condition = SELECT VARIABLE_VALUE - $start = 200 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_purged_rows';
+--source include/wait_condition.inc
+
+--echo # the purge looks at the rows of an open transaction, which rolls back later
+connection con1;
+BEGIN;
+INSERT INTO t1 SELECT id + 10000, v FROM t1 LIMIT 300;
+connection default;
+--sleep 3
+SELECT COUNT(*), SUM(v) FROM t1;
+connection con1;
+ROLLBACK;
+connection default;
+let $wait_condition = SELECT VARIABLE_VALUE - $start = 500 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_purged_rows';
+--source include/wait_condition.inc
+
+--echo # and the rows of one that commits
+connection con1;
+BEGIN;
+INSERT INTO t1 VALUES (20000, 5), (20001, 6);
+connection default;
+--sleep 3
+connection con1;
+COMMIT;
+disconnect con1;
+connection default;
+--sleep 2
+SELECT COUNT(*), SUM(v), MAX(id) FROM t1;
+let $removed = `SELECT VARIABLE_VALUE - $start FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_purged_rows'`;
+--echo rows removed: $removed
+SET GLOBAL warp_purge_interval = @old_interval, GLOBAL warp_purge_threshold = @old_threshold;
+DROP TABLE t1;

@@ -1,0 +1,37 @@
+#
+# The background purge remembers which partitions have nothing to remove.
+# Rows that are deleted, updated or rolled back after it looked at a
+# partition are still removed.
+#
+call mtr.add_suppression("MY-015655");
+SET @old_interval = @@global.warp_purge_interval, @old_threshold = @@global.warp_purge_threshold;
+SET SESSION cte_max_recursion_depth = 100000;
+CREATE TABLE t1 (id INT, v INT) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO t1 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 1000) SELECT x, x FROM s;
+SET SESSION cte_max_recursion_depth = 100000;
+SET GLOBAL warp_purge_threshold = 0;
+SET GLOBAL warp_purge_interval = 1;
+# the purge looks at the partition a few times
+Number_of_rows = 1000
+# deleted rows
+DELETE FROM t1 WHERE id <= 100;
+Number_of_rows = 900
+# updated rows
+UPDATE t1 SET v = -1 WHERE id > 900;
+# the purge looks at the rows of an open transaction, which rolls back later
+BEGIN;
+INSERT INTO t1 SELECT id + 10000, v FROM t1 LIMIT 300;
+SELECT COUNT(*), SUM(v) FROM t1;
+COUNT(*)	SUM(v)
+900	400300
+ROLLBACK;
+# and the rows of one that commits
+BEGIN;
+INSERT INTO t1 VALUES (20000, 5), (20001, 6);
+COMMIT;
+SELECT COUNT(*), SUM(v), MAX(id) FROM t1;
+COUNT(*)	SUM(v)	MAX(id)
+902	400311	20001
+rows removed: 500
+SET GLOBAL warp_purge_interval = @old_interval, GLOBAL warp_purge_threshold = @old_threshold;
+DROP TABLE t1;

@@ -42,6 +42,12 @@
   query such as `SELECT d_year, lo_discount, SUM(lo_extendedprice *
   lo_discount) ... GROUP BY d_year, lo_discount` was joined by the engine but
   aggregated by MySQL in one thread.
+- **The background purge does not read partitions that have nothing to
+  remove**: it read two columns of every partition each `warp_purge_interval`
+  (60 seconds) and pushed the partitions out of the cache. It now reads a
+  partition once after the server starts, and again only if its files changed
+  or rows of it were deleted. A shutdown waits for one partition instead of
+  the whole table.
 - **`KILL` ends more statements early**: rows that a killed `INSERT ... SELECT`
   or `CREATE MATERIALIZED VIEW` has buffered are not written any more, and the
   aggregations stop while the groups of the threads are merged.
