@@ -30,8 +30,6 @@ EXPLAIN
     -> Aggregate using temporary table
         -> Table scan on f
 
-Warnings:
-Note	1003	/* select#1 */ select `test`.`d1`.`g1` AS `g1`,`test`.`f`.`d` AS `d`,`test`.`f`.`q` AS `q`,sum(0) AS `SUM(a * d)` from `test`.`f` join `test`.`d1` where (`test`.`d1`.`k` = `test`.`f`.`k1`) group by `test`.`d1`.`g1`,`test`.`f`.`d`,`test`.`f`.`q`
 # Too many values (w, id) and columns that are no integers (c) are left to MySQL
 EXPLAIN FORMAT=TREE SELECT g1, w, SUM(a * d) FROM f JOIN d1 ON f.k1 = d1.k GROUP BY g1, w;
 EXPLAIN
@@ -41,8 +39,6 @@ EXPLAIN
             -> Table scan on f
             -> Single-row index lookup on d1 using PRIMARY (k = f.k1)
 
-Warnings:
-Note	1003	/* select#1 */ select `test`.`d1`.`g1` AS `g1`,`test`.`f`.`w` AS `w`,sum((`test`.`f`.`a` * `test`.`f`.`d`)) AS `SUM(a * d)` from `test`.`f` join `test`.`d1` where (`test`.`d1`.`k` = `test`.`f`.`k1`) group by `test`.`d1`.`g1`,`test`.`f`.`w`
 EXPLAIN FORMAT=TREE SELECT g1, c, SUM(a * d) FROM f JOIN d1 ON f.k1 = d1.k GROUP BY g1, c;
 EXPLAIN
 -> Table scan on <temporary>
@@ -51,8 +47,6 @@ EXPLAIN
             -> Table scan on f
             -> Single-row index lookup on d1 using PRIMARY (k = f.k1)
 
-Warnings:
-Note	1003	/* select#1 */ select `test`.`d1`.`g1` AS `g1`,`test`.`f`.`c` AS `c`,sum((`test`.`f`.`a` * `test`.`f`.`d`)) AS `SUM(a * d)` from `test`.`f` join `test`.`d1` where (`test`.`d1`.`k` = `test`.`f`.`k1`) group by `test`.`d1`.`g1`,`test`.`f`.`c`
 a product by two columns with NULL: 612 rows
 only columns of the fact table: 12 rows
 unsigned, smallint and bigint: 60 rows
