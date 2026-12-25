@@ -1833,7 +1833,13 @@ bool split_rows(Internal_session *session, const Mview_def &def, size_t parts,
 /** What the sessions that fill a view share. */
 bool start_warp_snapshot(THD *thd);
 
+/** Identifies the fills of views. */
+std::atomic<ulonglong> next_fill{1};
+/** The fill that this thread is a session of. */
+thread_local ulonglong current_fill = 0;
+
 struct Populate_work {
+  const ulonglong fill{next_fill++};
   /// INSERT ... SELECT ... WHERE [(<where>) AND ]: a condition follows.
   std::string statement;
   std::vector<std::string> conditions;
@@ -1888,6 +1894,10 @@ THD *make_populate_session(const void *stack_base, ulong lock_wait_timeout) {
   thd->real_id = my_thread_self();
   thd->set_time();
   thd->variables.lock_wait_timeout = lock_wait_timeout;
+  /* The view was empty and nobody else writes to it: the values that the
+     engine generates for mv$row_id are unique, it does not have to lock and
+     remember each of them until the end (ha_warp::unique_keys_are_generated). */
+  thd->variables.option_bits |= OPTION_RELAXED_UNIQUE_CHECKS;
   /* as the session of the statement, see Internal_session */
   thd->variables.time_zone = my_tz_UTC;
   Global_THD_manager::get_instance()->add_thd(thd);
@@ -1905,6 +1915,7 @@ void destroy_populate_session(THD *thd) {
     the decision to commit or roll back. */
 void populate_worker(Populate_work *work) {
   my_thread_init();
+  current_fill = work->fill;
   int stack_base;
   THD *thd = make_populate_session(&stack_base, work->lock_wait_timeout);
   if (thd == nullptr) {
@@ -3219,3 +3230,5 @@ bool mview_show_create(THD *thd, Table_ref *table_ref, String *buffer) {
   buffer->length(0);
   return buffer->append(sql.data(), sql.size());
 }
+
+ulonglong mview_current_fill() { return current_fill; }

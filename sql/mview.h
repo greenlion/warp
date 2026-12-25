@@ -343,4 +343,11 @@ bool mview_in_maintenance_mode(const THD *thd);
 */
 std::string mview_refresh_statement(const Mview_def &def);
 
+/**
+  The fill of a materialized view that this thread is one of the sessions of,
+  0 if none.  The base tables of the view have the same rows for all sessions
+  of a fill.
+*/
+unsigned long long mview_current_fill();
+
 #endif  // SQL_MVIEW_INCLUDED
