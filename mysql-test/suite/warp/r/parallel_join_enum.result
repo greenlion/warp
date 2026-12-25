@@ -1,0 +1,53 @@
+#
+# The parallel hash join (warp_parallel_hash_join) could not read an ENUM
+# column of the probe table: every join that read one, for a condition or
+# for the select list, failed with "Out of memory".  Every query is run
+# against the WARP tables (suffix w) and against InnoDB copies of them
+# (suffix i) and the rows are compared.  The columns of the
+# other types that are not stored as numbers are read too.
+#
+call mtr.add_suppression("MY-015655");
+SET SESSION warp_parallel_join_min_rows = 0;
+SET SESSION cte_max_recursion_depth = 10000;
+CREATE TABLE f_w (id INT, k INT, e ENUM('a', 'b', 'c'), en ENUM('x', 'y') NOT NULL, st SET('p', 'q', 'r'),
+bt BIT(9), y YEAR, j JSON, tx TEXT, vb VARBINARY(10), dc DECIMAL(10,2), tm TIME(3))
+ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE d_w (k INT, g INT, e ENUM('c', 'b', 'a')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO f_w WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 3000)
+SELECT x, 1 + x % 40, IF(x % 7 = 0, NULL, ELT(1 + x % 3, 'a', 'b', 'c')), ELT(1 + x % 2, 'x', 'y'),
+IF(x % 5 = 0, NULL, x % 8), IF(x % 11 = 0, NULL, x % 512), IF(x % 9 = 0, NULL, 1970 + x % 50),
+IF(x % 4 = 0, NULL, JSON_OBJECT('v', x)), IF(x % 6 = 0, NULL, CONCAT('t', x)),
+IF(x % 8 = 0, NULL, CONCAT(CHAR(x % 3), 'b')), ROUND(x / 7, 2), SEC_TO_TIME(x) FROM s;
+INSERT INTO d_w WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 30)
+SELECT x, x % 5, IF(x % 6 = 0, NULL, ELT(1 + x % 3, 'c', 'b', 'a')) FROM s;
+CREATE TABLE f_i LIKE f_w;
+CREATE TABLE d_i LIKE d_w;
+ALTER TABLE f_i ENGINE=InnoDB;
+ALTER TABLE d_i ENGINE=InnoDB;
+INSERT INTO f_i SELECT * FROM f_w;
+INSERT INTO d_i SELECT * FROM d_w;
+# the join is done by the engine
+EXPLAIN FORMAT=TREE SELECT f.id, d.g FROM f_w f JOIN d_w d ON d.k = f.k WHERE f.e = 'a';
+EXPLAIN
+-> Nested loop inner join
+    -> Table scan on f, with parallel hash join
+    -> Table scan on d, joined by the parallel hash join
+
+Warnings:
+Note	1003	/* select#1 */ select `f`.`id` AS `id`,`d`.`g` AS `g` from `test`.`f_w` `f` join `test`.`d_w` `d` where ((`f`.`k` = `d`.`k`) and (`f`.`e` = 'a'))
+SELECT f.id, f.e, f.en, d.g, d.e FROM f_w f JOIN d_w d ON d.k = f.k WHERE f.e = 'a' ORDER BY f.id LIMIT 3;
+id	e	en	g	e
+3	a	y	4	b
+6	a	x	2	b
+9	a	y	0	b
+# warp_parallel_hash_join = 1, warp_star_aggregation = 1, warp_parallel_aggregation = 1
+24 queries checked, 18333 rows
+# warp_parallel_hash_join = 1, warp_star_aggregation = 0, warp_parallel_aggregation = 0
+24 queries checked, 18333 rows
+# warp_parallel_hash_join = 0, warp_star_aggregation = 1, warp_parallel_aggregation = 1
+24 queries checked, 18333 rows
+# warp_parallel_hash_join = 0, warp_star_aggregation = 0, warp_parallel_aggregation = 0
+24 queries checked, 18333 rows
+SET SESSION warp_parallel_hash_join = DEFAULT, warp_star_aggregation = DEFAULT, warp_parallel_aggregation = DEFAULT;
+SET SESSION warp_parallel_join_min_rows = DEFAULT;
+DROP TABLE f_w, d_w, f_i, d_i;

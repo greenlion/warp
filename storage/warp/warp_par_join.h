@@ -2514,9 +2514,14 @@ void ha_warp::pj_close() {
 
 /* The rows of a partition that the result of the join has, as a table in memory
    with the columns of the select list: the columns are read for those rows
-   only, the conditions of the probe table are not evaluated again. */
+   only, the conditions of the probe table are not evaluated again.  Returns a
+   nil pointer and the reason in error if it can not be made; out_of_cache is
+   false if the reason is not that the data could not be read into memory. */
 static ibis::table *warp_pj_rows_table(const std::string &dir, const std::string &columns,
-                                       const std::vector<uint32_t> &rows) {
+                                       const std::vector<uint32_t> &rows, std::string *error,
+                                       bool *out_of_cache) {
+  *error = "could not open " + dir;
+  *out_of_cache = true;
   ibis::partList parts;
   ibis::util::gatherParts(parts, dir.c_str(), true);
   ibis::table *result = nullptr;
@@ -2539,6 +2544,8 @@ static ibis::table *warp_pj_rows_table(const std::string &dir, const std::string
       const ibis::column *col = part->getColumn(name.c_str());
       void *values = nullptr;
       if(col == nullptr) {
+        *error = "there is no column " + name + " in " + dir;
+        *out_of_cache = false;
         ok = false;
         break;
       }
@@ -2553,10 +2560,19 @@ static ibis::table *warp_pj_rows_table(const std::string &dir, const std::string
         case ibis::ULONG:  values = part->selectULongs(name.c_str(), mask); break;
         case ibis::FLOAT:  values = part->selectFloats(name.c_str(), mask); break;
         case ibis::DOUBLE: values = part->selectDoubles(name.c_str(), mask); break;
-        case ibis::TEXT:   values = part->selectStrings(name.c_str(), mask); break;
-        default: break;
+        case ibis::TEXT:
+        case ibis::CATEGORY:   // an ENUM column
+          values = part->selectStrings(name.c_str(), mask);
+          break;
+        default:
+          *error = "column " + name + " of " + dir + " has a type that the join can not read";
+          *out_of_cache = false;
+          ok = false;
+          break;
       }
+      if(!ok) break;
       if(values == nullptr) {
+        *error = "could not read column " + name + " of " + dir;
         ok = false;
         break;
       }
@@ -2595,10 +2611,21 @@ int ha_warp::pj_next(uchar *buf) {
         const uint32_t row = result.data[r * result.stride];
         if(plan.out_rows.empty() || plan.out_rows.back() != row) plan.out_rows.push_back(row);
       }
-      plan.out_filtered = warp_pj_rows_table(result.dir, column_set, plan.out_rows);
+      std::string error;
+      bool out_of_cache = false;
+      plan.out_filtered = warp_pj_rows_table(result.dir, column_set, plan.out_rows, &error, &out_of_cache);
       if(plan.out_filtered == nullptr) {
         plan.close_output();
-        return HA_ERR_OUT_OF_MEM;
+        if(out_of_cache) {
+          sql_print_error("WARP: could not read the rows of the parallel hash join of %s: %s.  The FastBit cache "
+                          "(warp_cache_size = %llu bytes) may be too small for this query.",
+                          share->data_dir_name, error.c_str(), (unsigned long long)my_cache_size);
+          return HA_ERR_OUT_OF_MEM;
+        }
+        sql_print_error("WARP: could not read the rows of the parallel hash join of %s: %s",
+                        share->data_dir_name, error.c_str());
+        my_error(ER_UNKNOWN_ERROR, MYF(0));
+        return HA_ERR_INTERNAL_ERROR;
       }
       plan.out_cursor = plan.out_filtered->createCursor();
       register_cursor(plan.out_cursor, plan.out_filtered);
