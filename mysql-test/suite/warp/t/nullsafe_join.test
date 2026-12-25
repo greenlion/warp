@@ -1,0 +1,95 @@
+--echo #
+--echo # A join with <=> has the rows of two NULLs.  WARP stores a NULL as 0, and
+--echo # several paths limit the scan of a table to the keys of another one: a
+--echo # NULL must match a NULL and nothing else, a 0 only a 0, and = no NULL.
+--echo # The results are compared with the ones of InnoDB.
+--echo #
+
+--disable_query_log
+call mtr.add_suppression("MY-015655");
+SET SESSION warp_partition_max_rows = 64000;
+SET SESSION cte_max_recursion_depth = 200000;
+
+# n: the NULLs are in partitions of their own, a: all NULL, m: every second row
+CREATE TABLE t_w (id INT, n INT, a INT, m INT, nn INT NOT NULL, v VARCHAR(10) COLLATE utf8mb4_bin, d DATE, e DECIMAL(10,2), KEY(m)) ENGINE=WARP;
+INSERT INTO t_w WITH RECURSIVE x(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM x WHERE i < 139999)
+  SELECT i, IF(i >= 128000, NULL, i), NULL, IF(i % 2, NULL, i % 1000), i % 1000, IF(i % 3, CONCAT('v', i % 1000), NULL),
+         IF(i % 3, DATE_ADD('2020-01-01', INTERVAL i % 1000 DAY), NULL), IF(i % 3, (i % 1000) / 4, NULL) FROM x;
+# g = 1: NULL, 0 and others, g = 2: no NULL, g = 3: no 0
+CREATE TABLE s_w (id INT, k INT, kn INT NOT NULL, v VARCHAR(10) COLLATE utf8mb4_bin, d DATE, e DECIMAL(10,2), g INT) ENGINE=WARP;
+INSERT INTO s_w VALUES (1, NULL, 0, NULL, NULL, NULL, 1), (2, 0, 1, 'v0', '2020-01-01', 0, 1), (3, 5, 2, 'v5', '2020-01-06', 1.25, 1),
+  (4, 70000, 3, '', '2030-01-01', 70000, 1), (5, 500000, 4, 'x', '2031-01-01', -1, 1),
+  (6, 0, 5, 'v0', '2020-01-01', 0, 2), (7, 6, 6, 'v6', '2020-01-07', 1.5, 2),
+  (8, NULL, 7, NULL, NULL, NULL, 3), (9, 8, 8, 'v8', '2020-01-09', 2, 3);
+# an outer join to s has rows without a row of s
+CREATE TABLE u_w (id INT, h INT) ENGINE=WARP;
+INSERT INTO u_w VALUES (2, 1), (4, 1), (100, 1), (6, 2);
+
+CREATE TABLE t_i (KEY(m)) ENGINE=InnoDB AS SELECT * FROM t_w;
+CREATE TABLE s_i ENGINE=InnoDB AS SELECT * FROM s_w;
+CREATE TABLE u_i ENGINE=InnoDB AS SELECT * FROM u_w;
+
+# OP is replaced by <=> and by =
+CREATE TABLE queries (i INT AUTO_INCREMENT PRIMARY KEY, q TEXT);
+INSERT INTO queries(q) VALUES
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n OP s.k WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n OP s.k WHERE s.g = 2'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n OP s.k WHERE s.g = 3'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.a OP s.k WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.m OP s.k WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.nn OP s.k WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.v OP s.v WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.d OP s.d WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.e OP s.e WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s STRAIGHT_JOIN t_# t ON t.n OP s.k WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t STRAIGHT_JOIN s_# s ON t.n OP s.k WHERE s.g = 1'),
+ ('SELECT GROUP_CONCAT(CONCAT_WS(" ", id, c, i) ORDER BY id) FROM (SELECT s.id, COUNT(*) c, SUM(t.id) i FROM t_# t JOIN s_# s ON t.n OP s.k WHERE s.g = 1 GROUP BY s.id) x'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n OP s.k AND t.m = s.k WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n OP s.k AND t.nn = s.kn WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id)) FROM t_# t WHERE EXISTS (SELECT 1 FROM s_# s WHERE t.n OP s.k AND s.g = 1)'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id)) FROM t_# t WHERE NOT EXISTS (SELECT 1 FROM s_# s WHERE t.n OP s.k AND s.g = 1)'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(s.id)) FROM s_# s WHERE s.g < 3 AND EXISTS (SELECT 1 FROM t_# t WHERE t.n OP s.k)'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(s.id)) FROM s_# s WHERE s.g < 3 AND NOT EXISTS (SELECT 1 FROM t_# t WHERE t.n OP s.k)'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t LEFT JOIN s_# s ON t.n OP s.k AND s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s LEFT JOIN t_# t ON t.n OP s.k WHERE s.g < 3'),
+# lookups with the index
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s STRAIGHT_JOIN t_# t FORCE INDEX (m) ON t.m OP s.k WHERE s.g = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s LEFT JOIN t_# t FORCE INDEX (m) ON t.m OP s.k WHERE s.g = 1'),
+# the rows of u that have no row of s have a NULL that no partition of s has
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(u.id)) FROM u_# u LEFT JOIN s_# s ON s.id = u.id JOIN t_# t ON t.n OP s.k WHERE u.h = 1'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(x.c)) FROM u_# u LEFT JOIN s_# s ON s.id = u.id JOIN (SELECT m, COUNT(*) c FROM t_# GROUP BY m) x ON x.m OP s.k'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(x.c)) FROM u_# u LEFT JOIN s_# s ON s.id = u.id JOIN (SELECT m, COUNT(*) c FROM t_# GROUP BY m) x ON x.m OP s.kn'),
+ ('SELECT CONCAT_WS(" ", COUNT(*), SUM(s.id), SUM(x.c)) FROM s_# s JOIN (SELECT m, COUNT(*) c FROM t_# GROUP BY m) x ON x.m OP s.k WHERE s.g = 1');
+
+--let $n = `SELECT COUNT(*) FROM queries`
+--let $i = 1
+while ($i <= $n)
+{
+  --let $o = 1
+  while ($o <= 2)
+  {
+    --let $q = `SELECT REPLACE(q, 'OP', ELT($o, '<=>', '=')) FROM queries WHERE i = $i`
+    --echo # $q
+    --let $qi = `SELECT REPLACE(q, 'OP', ELT($o, '<=>', '=')) FROM (SELECT REPLACE(q, '#', 'i') q FROM queries WHERE i = $i) x`
+    --let $qw = `SELECT REPLACE(q, 'OP', ELT($o, '<=>', '=')) FROM (SELECT REPLACE(q, '#', 'w') q FROM queries WHERE i = $i) x`
+    --let $expected = `$qi`
+    --echo $expected
+    --let $s = 1
+    while ($s <= 4)
+    {
+      --let $set = `SELECT ELT($s, 'warp_parallel_join_min_rows=DEFAULT', 'warp_parallel_join_min_rows=0', 'warp_parallel_hash_join=OFF', 'warp_skip_indexes=OFF')`
+      eval SET SESSION $set;
+      --let $got = `$qw`
+      if ($got != $expected)
+      {
+        --echo WARP with $set: $got
+      }
+      SET SESSION warp_parallel_join_min_rows=DEFAULT, warp_parallel_hash_join=DEFAULT, warp_skip_indexes=DEFAULT;
+      --inc $s
+    }
+    --inc $o
+  }
+  --inc $i
+}
+
+DROP TABLE queries, t_w, s_w, u_w, t_i, s_i, u_i;

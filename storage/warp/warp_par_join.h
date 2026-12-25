@@ -529,6 +529,18 @@ static bool warp_pj_int_field(const Field *field) {
   }
 }
 
+/* Can the lookup by part k of the key find rows that are NULL for a value that
+   is NULL?  The lookup is marked as one that rejects NULL if the comparison is
+   not <=> and the value can be NULL (also in a row that an outer join made). */
+static bool warp_ref_matches_null(const Index_lookup *ref, uint k) {
+  const Item *value = ref->items[k]->real_item();
+  if((ref->null_rejecting & ((key_part_map)1 << k)) != 0 || value->type() != Item::FIELD_ITEM) {
+    return false;
+  }
+  const Field *field = down_cast<const Item_field *>(value)->field;
+  return field != nullptr && (field->is_nullable() || field->table->is_nullable());
+}
+
 static bool warp_pj_add_equality(Item_eq_base *condition, warp_pj_collector &collector, TABLE *null_table) {
   if(condition->functype() != Item_func::EQ_FUNC) {
     return warp_pj_no(__LINE__);  // <=> is NULL safe
@@ -690,6 +702,9 @@ static bool warp_pj_collect_null_side(AccessPath *path, warp_pj_collector &colle
     if(outer_field == nullptr || key_field == nullptr || outer_field->table == table) {
       return warp_pj_no(__LINE__);
     }
+    if(key_field->is_nullable() && warp_ref_matches_null(ref, 0)) {
+      return warp_pj_no(__LINE__);  // <=> is NULL safe
+    }
     warp_pj_pair_info pair;
     pair.a = outer_field;
     pair.b = key_field;
@@ -748,6 +763,9 @@ static bool warp_pj_collect(AccessPath *path, warp_pj_collector &collector) {
         Field *key_field = table->key_info[ref->key].key_part[k].field;
         if(outer_field == nullptr || key_field == nullptr || outer_field->table == table) {
           return warp_pj_no(__LINE__);
+        }
+        if(key_field->is_nullable() && warp_ref_matches_null(ref, k)) {
+          return warp_pj_no(__LINE__);  // <=> is NULL safe
         }
         warp_pj_pair_info pair;
         pair.a = outer_field;
@@ -2815,6 +2833,9 @@ static void warp_pj_find_semi(AccessPath *inner, JOIN *join, std::vector<warp_pj
      !warp_pj_int_key(key) || dynamic_cast<ha_warp *>(outer->table->file) == nullptr) {
     return;
   }
+  if(key->is_nullable() && warp_ref_matches_null(ref, 0)) {
+    return;  // <=> is NULL safe, the keys that are read have no NULL
+  }
   warp_pj_semi semi;
   semi.materialize = inner;
   semi.join = join;
@@ -2844,6 +2865,11 @@ static void warp_pj_find_semi_hash(AccessPath *inner, JOIN *join,
   TABLE *derived = table_path->table_scan().table;
   if(derived == nullptr || expr == nullptr) {
     return;
+  }
+  for(Item_eq_base *condition : expr->equijoin_conditions) {
+    if(condition->functype() != Item_func::EQ_FUNC) {
+      return;  // <=> is NULL safe, the keys that are read have no NULL
+    }
   }
   for(Item_eq_base *condition : expr->equijoin_conditions) {
     if(condition->argument_count() != 2) {

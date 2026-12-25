@@ -1560,6 +1560,7 @@ class ha_warp : public handler {
     uint outer_col = 0;             // its column
     TABLE *inner_table = nullptr;   // the table that is limited to the keys
     uint inner_col = 0;             // the column of this table that is materialized
+    bool null_safe = false;         // compared with <=>: NULL is one of the keys
     /* the other table is a derived table that MySQL materializes once (the
        path that materializes it): its keys are read from its rows when the
        scan of this table starts (derived_keys_of) */
@@ -1573,6 +1574,7 @@ class ha_warp : public handler {
   std::shared_ptr<warp_semi_in> semi_in;
   std::shared_ptr<std::vector<int64_t>> semi_pick_keys;
   void semi_pick();
+  bool semi_values_of(const std::shared_ptr<warp_semi_in> &candidate, std::vector<int64_t> *keys, uint64_t max_keys);
   bool semi_keys_of(const std::shared_ptr<warp_semi_in> &candidate, std::vector<int64_t> *keys, uint64_t max_keys);
   bool derived_keys_of(const std::shared_ptr<warp_semi_in> &candidate, std::vector<int64_t> *keys, uint64_t max_keys);
   /* more keys than a condition of the scan can list: each partition lists the

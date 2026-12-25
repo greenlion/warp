@@ -25,6 +25,13 @@
   `OPTIMIZE TABLE` adds the ranges. An older version reads the new partitions
   and ignores the ranges.
 
+### Bug fixes
+
+- **Joins with `<=>` lost the rows that are NULL on both sides** when the other
+  table had a condition, when the key came from an outer join, when a derived
+  table with `GROUP BY` was joined, or when the engine joined through an index
+  lookup. Joins with `=` were not affected.
+
 ### New variables and status counters
 
 | Name | Kind | Default |

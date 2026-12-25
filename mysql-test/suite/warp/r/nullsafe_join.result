@@ -1,0 +1,110 @@
+#
+# A join with <=> has the rows of two NULLs.  WARP stores a NULL as 0, and
+# several paths limit the scan of a table to the keys of another one: a
+# NULL must match a NULL and nothing else, a 0 only a 0, and = no NULL.
+# The results are compared with the ones of InnoDB.
+#
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n <=> s.k WHERE s.g = 1
+12003 1608064005 12009
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n = s.k WHERE s.g = 1
+3 70005 9
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n <=> s.k WHERE s.g = 2
+2 6 13
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n = s.k WHERE s.g = 2
+2 6 13
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n <=> s.k WHERE s.g = 3
+12001 1607994008 96009
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n = s.k WHERE s.g = 3
+1 8 9
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.a <=> s.k WHERE s.g = 1
+140000 9799930000 140000
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.a = s.k WHERE s.g = 1
+0
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.m <=> s.k WHERE s.g = 1
+70140 4909730000 70280
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.m = s.k WHERE s.g = 1
+140 9730000 280
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.nn <=> s.k WHERE s.g = 1
+280 19460700 700
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.nn = s.k WHERE s.g = 1
+280 19460700 700
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.v <=> s.v WHERE s.g = 1
+46853 3279570798 47132
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.v = s.v WHERE s.g = 1
+186 12927465 465
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.d <=> s.d WHERE s.g = 1
+46853 3279570798 47132
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.d = s.d WHERE s.g = 1
+186 12927465 465
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.e <=> s.e WHERE s.g = 1
+46853 3279570798 47132
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.e = s.e WHERE s.g = 1
+186 12927465 465
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s STRAIGHT_JOIN t_# t ON t.n <=> s.k WHERE s.g = 1
+12003 1608064005 12009
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s STRAIGHT_JOIN t_# t ON t.n = s.k WHERE s.g = 1
+3 70005 9
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t STRAIGHT_JOIN s_# s ON t.n <=> s.k WHERE s.g = 1
+12003 1608064005 12009
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t STRAIGHT_JOIN s_# s ON t.n = s.k WHERE s.g = 1
+3 70005 9
+# SELECT GROUP_CONCAT(CONCAT_WS(" ", id, c, i) ORDER BY id) FROM (SELECT s.id, COUNT(*) c, SUM(t.id) i FROM t_# t JOIN s_# s ON t.n <=> s.k WHERE s.g = 1 GROUP BY s.id) x
+1 12000 1607994000,2 1 0,3 1 5,4 1 70000
+# SELECT GROUP_CONCAT(CONCAT_WS(" ", id, c, i) ORDER BY id) FROM (SELECT s.id, COUNT(*) c, SUM(t.id) i FROM t_# t JOIN s_# s ON t.n = s.k WHERE s.g = 1 GROUP BY s.id) x
+2 1 0,3 1 5,4 1 70000
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n <=> s.k AND t.m = s.k WHERE s.g = 1
+1 0 2
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n = s.k AND t.m = s.k WHERE s.g = 1
+1 0 2
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n <=> s.k AND t.nn = s.kn WHERE s.g = 1
+12 1602000 12
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t JOIN s_# s ON t.n = s.k AND t.nn = s.kn WHERE s.g = 1
+0
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id)) FROM t_# t WHERE EXISTS (SELECT 1 FROM s_# s WHERE t.n <=> s.k AND s.g = 1)
+12003 1608064005
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id)) FROM t_# t WHERE EXISTS (SELECT 1 FROM s_# s WHERE t.n = s.k AND s.g = 1)
+3 70005
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id)) FROM t_# t WHERE NOT EXISTS (SELECT 1 FROM s_# s WHERE t.n <=> s.k AND s.g = 1)
+127997 8191865995
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id)) FROM t_# t WHERE NOT EXISTS (SELECT 1 FROM s_# s WHERE t.n = s.k AND s.g = 1)
+139997 9799859995
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(s.id)) FROM s_# s WHERE s.g < 3 AND EXISTS (SELECT 1 FROM t_# t WHERE t.n <=> s.k)
+6 23
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(s.id)) FROM s_# s WHERE s.g < 3 AND EXISTS (SELECT 1 FROM t_# t WHERE t.n = s.k)
+5 22
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(s.id)) FROM s_# s WHERE s.g < 3 AND NOT EXISTS (SELECT 1 FROM t_# t WHERE t.n <=> s.k)
+1 5
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(s.id)) FROM s_# s WHERE s.g < 3 AND NOT EXISTS (SELECT 1 FROM t_# t WHERE t.n = s.k)
+2 6
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t LEFT JOIN s_# s ON t.n <=> s.k AND s.g = 1
+140000 9799930000 12009
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM t_# t LEFT JOIN s_# s ON t.n = s.k AND s.g = 1
+140000 9799930000 9
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s LEFT JOIN t_# t ON t.n <=> s.k WHERE s.g < 3
+12006 1608064011 12027
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s LEFT JOIN t_# t ON t.n = s.k WHERE s.g < 3
+7 70011 28
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s STRAIGHT_JOIN t_# t FORCE INDEX (m) ON t.m <=> s.k WHERE s.g = 1
+70140 4909730000 70280
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s STRAIGHT_JOIN t_# t FORCE INDEX (m) ON t.m = s.k WHERE s.g = 1
+140 9730000 280
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s LEFT JOIN t_# t FORCE INDEX (m) ON t.m <=> s.k WHERE s.g = 1
+70143 4909730000 70292
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(s.id)) FROM s_# s LEFT JOIN t_# t FORCE INDEX (m) ON t.m = s.k WHERE s.g = 1
+144 9730000 293
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(u.id)) FROM u_# u LEFT JOIN s_# s ON s.id = u.id JOIN t_# t ON t.n <=> s.k WHERE u.h = 1
+12002 1608064000 1200006
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(t.id), SUM(u.id)) FROM u_# u LEFT JOIN s_# s ON s.id = u.id JOIN t_# t ON t.n = s.k WHERE u.h = 1
+2 70000 6
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(x.c)) FROM u_# u LEFT JOIN s_# s ON s.id = u.id JOIN (SELECT m, COUNT(*) c FROM t_# GROUP BY m) x ON x.m <=> s.k
+3 70280
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(x.c)) FROM u_# u LEFT JOIN s_# s ON s.id = u.id JOIN (SELECT m, COUNT(*) c FROM t_# GROUP BY m) x ON x.m = s.k
+2 280
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(x.c)) FROM u_# u LEFT JOIN s_# s ON s.id = u.id JOIN (SELECT m, COUNT(*) c FROM t_# GROUP BY m) x ON x.m <=> s.kn
+1 70000
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(x.c)) FROM u_# u LEFT JOIN s_# s ON s.id = u.id JOIN (SELECT m, COUNT(*) c FROM t_# GROUP BY m) x ON x.m = s.kn
+0
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(s.id), SUM(x.c)) FROM s_# s JOIN (SELECT m, COUNT(*) c FROM t_# GROUP BY m) x ON x.m <=> s.k WHERE s.g = 1
+2 3 70140
+# SELECT CONCAT_WS(" ", COUNT(*), SUM(s.id), SUM(x.c)) FROM s_# s JOIN (SELECT m, COUNT(*) c FROM t_# GROUP BY m) x ON x.m = s.k WHERE s.g = 1
+1 2 140
