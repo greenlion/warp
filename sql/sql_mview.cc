@@ -316,6 +316,18 @@ class Internal_session {
         m_gtid_next(thd->variables.gtid_next),
         m_substatement_guard(thd) {
     m_internal_sctx.skip_grants();
+    /*
+      The session is still the one of the user: they see it in the process
+      list, and can KILL it without the privileges for other sessions.
+    */
+    if (m_sctx->user().length > 0) {
+      m_internal_sctx.assign_user(m_sctx->user().str, m_sctx->user().length);
+      m_internal_sctx.assign_host(m_sctx->host().str, m_sctx->host().length);
+      m_internal_sctx.assign_ip(m_sctx->ip().str, m_sctx->ip().length);
+      m_internal_sctx.set_host_or_ip_ptr(m_sctx->host_or_ip().str,
+                                         m_sctx->host_or_ip().length);
+    }
+    show_user_query();
     thd->set_security_context(&m_internal_sctx);
     thd->mview_maintenance_mode = true;
     thd->variables.sql_mode = 0;
@@ -390,6 +402,7 @@ class Internal_session {
     m_thd->sp_runtime_ctx = nullptr;
     const bool error = connection.execute_direct(text);
     m_thd->sp_runtime_ctx = sp_runtime_ctx;
+    show_user_query();
     if (error) {
       if (report && !m_thd->is_error()) {
         const unsigned int error = connection.get_last_errno();
@@ -418,6 +431,7 @@ class Internal_session {
     m_thd->sp_runtime_ctx = nullptr;
     const bool error = connection.execute_direct(text);
     m_thd->sp_runtime_ctx = sp_runtime_ctx;
+    show_user_query();
     if (error) {
       if (!m_thd->is_error()) {
         const unsigned int code = connection.get_last_errno();
@@ -446,6 +460,13 @@ class Internal_session {
   THD *thd() const { return m_thd; }
 
  private:
+  /** An internal statement shows its own text, and none is shown when it
+      has ended: the text of the statement of the user is shown again. */
+  void show_user_query() {
+    if (m_thd->query().str != nullptr && m_sctx->user().length > 0)
+      m_thd->set_query_for_display(m_thd->query().str, m_thd->query().length);
+  }
+
   THD *m_thd;
   bool m_maintenance;
   Security_context *m_sctx;
@@ -2007,6 +2028,9 @@ bool populate_parallel(Internal_session *session, const Mview_def &def,
   work.snapshots_pending = snapshot ? workers : 0;
 
   ticket->downgrade_lock(MDL_SHARED_UPGRADABLE);
+  static PSI_stage_info stage_filling = {0, "filling materialized view", 0,
+                                         PSI_DOCUMENT_ME};
+  THD_STAGE_INFO(thd, stage_filling);
   __atomic_fetch_add(&mview_populate_parallel, 1, __ATOMIC_RELAXED);
   __atomic_fetch_add(&mview_populate_sessions, workers, __ATOMIC_RELAXED);
   std::vector<std::thread> pool;

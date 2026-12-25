@@ -921,7 +921,13 @@ void THD::store_cached_properties(cached_properties prop_mask) {
             static_cast<int>(prop_mask) & static_cast<int>(property));
   };
 
-  if (is_selected(cached_properties::IS_ALIVE))
+  /*
+    Protocol_local takes the result of an internal statement and has no
+    connection.  The one of the client is as it was: without this the session
+    is missing in the process list while the statement runs.
+  */
+  if (is_selected(cached_properties::IS_ALIVE) &&
+      m_protocol->type() != Protocol::PROTOCOL_LOCAL)
     m_cached_is_connection_alive.store(m_protocol->connection_alive());
 
   if (is_selected(cached_properties::RW_STATUS))

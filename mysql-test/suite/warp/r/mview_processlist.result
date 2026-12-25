@@ -1,0 +1,42 @@
+#
+# The session that fills a materialized view has its user and the text of
+# its statement in the process list, and its user can KILL it
+#
+CREATE TABLE a (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=WARP;
+CREATE TABLE b (id INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=WARP;
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO a WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 20000) SELECT x, x FROM n;
+INSERT INTO b SELECT * FROM a;
+CREATE USER u@localhost;
+GRANT ALL ON test.* TO u@localhost;
+# mview_populate_threads = 4
+SET SESSION mview_populate_threads = 4;
+CREATE MATERIALIZED VIEW mv ENGINE=WARP AS SELECT a.id AS a_id, b.id AS b_id FROM a JOIN b ON a.v <= b.v;
+# the user sees the session that fills the view, and its statement
+KILL QUERY <id>
+ERROR 70100: Query execution was interrupted
+SELECT COUNT(*) FROM mv;
+ERROR 42S02: Table 'test.mv' doesn't exist
+SELECT user, host, info FROM information_schema.processlist WHERE id = CONNECTION_ID();
+user	host	info
+u	localhost	SELECT user, host, info FROM information_schema.processlist WHERE id = CONNECTION_ID()
+SELECT CURRENT_USER(), USER();
+CURRENT_USER()	USER()
+u@localhost	u@localhost
+# mview_populate_threads = 1
+SET SESSION mview_populate_threads = 1;
+# an aggregate view is filled by one session
+CREATE MATERIALIZED VIEW mv ENGINE=WARP AS SELECT a.id AS a_id, COUNT(*) AS n, SUM(b.v) AS s FROM a JOIN b ON a.v <= b.v GROUP BY a.id;
+# the user sees the session that fills the view, and its statement
+KILL QUERY <id>
+ERROR 70100: Query execution was interrupted
+SELECT COUNT(*) FROM mv;
+ERROR 42S02: Table 'test.mv' doesn't exist
+SELECT user, host, info FROM information_schema.processlist WHERE id = CONNECTION_ID();
+user	host	info
+u	localhost	SELECT user, host, info FROM information_schema.processlist WHERE id = CONNECTION_ID()
+SELECT CURRENT_USER(), USER();
+CURRENT_USER()	USER()
+u@localhost	u@localhost
+DROP USER u@localhost;
+DROP TABLE a, b;
