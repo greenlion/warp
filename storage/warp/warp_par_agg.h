@@ -1775,6 +1775,26 @@ struct warp_pa_shared {
   static constexpr size_t SHARDS = 64;
   std::mutex mutex[SHARDS];
   warp_pa_table table[SHARDS];
+
+  /* Without a result (the statement failed or was killed) the groups are still
+     here.  To free millions of them takes one thread seconds. */
+  ~warp_pa_shared() {
+    size_t groups = 0;
+    for(auto &t : table) groups += t.size();
+    if(groups < 100000) return;
+    std::atomic<size_t> next(0);
+    auto work = [&]() {
+      for(size_t t; (t = next.fetch_add(1)) < SHARDS;) table[t] = warp_pa_table();
+    };
+    std::vector<std::thread> threads;
+    try {
+      for(int i = 0; i < 7; ++i) threads.emplace_back(work);
+    } catch(...) {
+      // no more threads: the ones that run and this one do it
+    }
+    work();
+    for(auto &thread : threads) thread.join();
+  }
 };
 
 static void warp_pa_merge_into(const warp_pa_plan &plan, warp_pa_shared *shared, std::vector<warp_pa_worker> *local) {
@@ -1787,6 +1807,9 @@ static void warp_pa_merge_into(const warp_pa_plan &plan, warp_pa_shared *shared,
     for(size_t s = 0; s < warp_pa_shared::SHARDS; ++s) {
       if(by_shard[s].empty()) continue;
       std::lock_guard<std::mutex> guard(shared->mutex[s]);
+      /* a killed statement has no result, the callers look at it again when
+         the threads are done */
+      if(thd_killed(plan.thd)) break;
       for(uint32_t i : by_shard[s]) {
         bool added;
         warp_pa_group *dst = shared->table[s].find_or_add(w.groups.key(i), w.groups.entries[i].hash, &added);

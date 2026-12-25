@@ -1407,6 +1407,7 @@ class ha_warp : public handler {
   void load_partition_rows();
   uint64_t claim_writer_partition();
   uint64_t table_row_count();
+  int drop_buffered_rows();
   int write_buffered_rows_to_disk();
   /* write_row does its work in write_row_impl so that exceptions thrown by
      FastBit are turned into handler errors */
