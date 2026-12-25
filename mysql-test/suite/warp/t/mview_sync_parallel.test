@@ -16,6 +16,10 @@ SHOW GLOBAL VARIABLES LIKE 'warp_mview_apply_threads';
 eval CREATE TABLE pd (id INT NOT NULL, region VARCHAR(10), PRIMARY KEY (id)) $wopt;
 eval CREATE TABLE pf (id INT NOT NULL, d_id INT, amount INT) $wopt;
 INSERT INTO pd VALUES (0, 'north'), (1, 'south'), (2, 'east'), (3, NULL), (4, 'west'), (5, 'north'), (6, 'south');
+# The daemon reads the binary log after the fact: wait until it has read
+# CREATE TABLE, or it may take it for a change of the tables of the views
+# and refresh them.
+--source suite/warp/include/mview_sync_wait.inc
 
 --let $sel_join = SELECT d.region, COUNT(*) AS n, SUM(f.amount) AS s, COUNT(f.amount) AS c FROM pf f JOIN pd d ON f.d_id = d.id WHERE d.id <> 6 GROUP BY d.region
 --let $sel_minmax = SELECT d.region, MIN(f.amount) AS mn, MAX(f.amount) AS mx FROM pf f JOIN pd d ON f.d_id = d.id GROUP BY d.region

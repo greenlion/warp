@@ -83,6 +83,8 @@ CREATE MATERIALIZED VIEW v2 REFRESH MANUAL AS
 --source $q_check
 --echo # the reasons, with mview_rewrite_trace
 SET SESSION mview_rewrite_trace = ON;
+# the position depends on the tests that ran before
+--replace_regex /session 1:[0-9]+/session 1:POS/
 SELECT l_orderkey, o_custkey FROM lineitem, orders, part WHERE l_orderkey = o_orderkey AND l_partkey = p_partkey AND l_partkey >= 2 AND o_custkey = 12 AND p_name LIKE '%steel%' AND l_orderkey < 0;
 SET SESSION mview_rewrite_trace = OFF;
 

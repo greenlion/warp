@@ -82,7 +82,7 @@ SET SESSION mview_rewrite_trace = ON;
 SELECT l_orderkey, o_custkey FROM lineitem, orders, part WHERE l_orderkey = o_orderkey AND l_partkey = p_partkey AND l_partkey >= 2 AND o_custkey = 12 AND p_name LIKE '%steel%' AND l_orderkey < 0;
 l_orderkey	o_custkey
 Warnings:
-Note	1105	mview_rewrite: positions: session 1:16916 applied none
+Note	1105	mview_rewrite: positions: session 1:POS applied none
 Note	1105	mview_rewrite: view `test`.`v2`: a range of the view does not contain the range of the query
 SET SESSION mview_rewrite_trace = OFF;
 # SELECT *, ranges on strings and dates
