@@ -36,6 +36,12 @@
   groups to one table instead of keeping a copy each, and the rows of the
   result are made when they are read. 5.6 million groups with 8 threads: less
   than 2 GB instead of more than 4 GB until the groups are ready.
+- **Star aggregation groups by integer columns of the large table too**, not
+  only by columns of the dimensions, if the columns have at most 1,048,576
+  combinations of values according to the metadata of the partitions. A
+  query such as `SELECT d_year, lo_discount, SUM(lo_extendedprice *
+  lo_discount) ... GROUP BY d_year, lo_discount` was joined by the engine but
+  aggregated by MySQL in one thread.
 - **`KILL` ends more statements early**: rows that a killed `INSERT ... SELECT`
   or `CREATE MATERIALIZED VIEW` has buffered are not written any more, and the
   aggregations stop while the groups of the threads are merged.
@@ -64,6 +70,11 @@
 - **Joins that lost rows**: a join of a `FLOAT`, `DOUBLE` or `DECIMAL` column
   with an integer column, and a join with a condition on two columns of one
   table (`t.int_col = t.float_col`).
+- **Star aggregation returned `NULL` or 0 for a column of the large table that
+  is not in the `GROUP BY`**, also when MySQL removes it because the condition
+  makes it constant: `lo_quantity` in `SELECT lo_quantity, d_year,
+  SUM(lo_revenue) ... WHERE lo_quantity = 7 GROUP BY lo_quantity, d_year`. The
+  sums were correct.
 - **Joins with `<=>` lost the rows that are NULL on both sides** when the other
   table had a condition, when the key came from an outer join, when a derived
   table with `GROUP BY` was joined, or when the engine joined through an index

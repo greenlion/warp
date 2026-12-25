@@ -1,0 +1,137 @@
+#
+# Star aggregation that groups by integer columns of the fact table: the
+# results must be the ones of InnoDB.
+#
+call mtr.add_suppression("MY-015655");
+SET SESSION cte_max_recursion_depth = 1000000;
+SET SESSION warp_parallel_hash_join = 0;
+CREATE TABLE f (id INT NOT NULL, k1 INT NOT NULL, k3 INT NOT NULL,
+q TINYINT, d INT, u INT UNSIGNED NOT NULL, s SMALLINT NOT NULL,
+b BIGINT NOT NULL, w BIGINT NOT NULL, a INT NOT NULL, v INT,
+e INT, c VARCHAR(4))
+ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE d1 (k INT NOT NULL PRIMARY KEY, g1 VARCHAR(8), n1 INT) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE d3 (k INT, g3 INT) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO f WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 140000)
+SELECT x, 1 + x % 50, x % 7, IF(x % 13 = 0, NULL, x % 50 - 25), IF(x % 17 = 0, NULL, x % 11),
+4294967295 - x % 4, x % 3 - 1, -9000000000000000000 + x % 5,
+IF(x % 2, 9000000000000000000, -9000000000000000000), x % 1000,
+IF(x % 11 = 0, NULL, x % 37 - 10), NULL, IF(x % 2, 'x', 'y') FROM s;
+INSERT INTO d1 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 45)
+SELECT x, CONCAT('G', x % 6), x % 4 FROM s;
+INSERT INTO d3 VALUES (0,10),(1,11),(2,12),(3,13),(3,14),(4,15),(5,16),(5,16),(6,17);
+CREATE TABLE fi ENGINE=InnoDB SELECT * FROM f;
+CREATE TABLE d1i (PRIMARY KEY (k)) ENGINE=InnoDB SELECT * FROM d1;
+CREATE TABLE d3i ENGINE=InnoDB SELECT * FROM d3;
+# The engine aggregates: a scan of the fact table below the aggregation
+EXPLAIN FORMAT=TREE SELECT g1, d, q, SUM(a * d) FROM f JOIN d1 ON f.k1 = d1.k GROUP BY g1, d, q;
+EXPLAIN
+-> Table scan on <temporary>
+    -> Aggregate using temporary table
+        -> Table scan on f
+
+Warnings:
+Note	1003	/* select#1 */ select `test`.`d1`.`g1` AS `g1`,`test`.`f`.`d` AS `d`,`test`.`f`.`q` AS `q`,sum(0) AS `SUM(a * d)` from `test`.`f` join `test`.`d1` where (`test`.`d1`.`k` = `test`.`f`.`k1`) group by `test`.`d1`.`g1`,`test`.`f`.`d`,`test`.`f`.`q`
+# Too many values (w, id) and columns that are no integers (c) are left to MySQL
+EXPLAIN FORMAT=TREE SELECT g1, w, SUM(a * d) FROM f JOIN d1 ON f.k1 = d1.k GROUP BY g1, w;
+EXPLAIN
+-> Table scan on <temporary>
+    -> Aggregate using temporary table
+        -> Nested loop inner join
+            -> Table scan on f
+            -> Single-row index lookup on d1 using PRIMARY (k = f.k1)
+
+Warnings:
+Note	1003	/* select#1 */ select `test`.`d1`.`g1` AS `g1`,`test`.`f`.`w` AS `w`,sum((`test`.`f`.`a` * `test`.`f`.`d`)) AS `SUM(a * d)` from `test`.`f` join `test`.`d1` where (`test`.`d1`.`k` = `test`.`f`.`k1`) group by `test`.`d1`.`g1`,`test`.`f`.`w`
+EXPLAIN FORMAT=TREE SELECT g1, c, SUM(a * d) FROM f JOIN d1 ON f.k1 = d1.k GROUP BY g1, c;
+EXPLAIN
+-> Table scan on <temporary>
+    -> Aggregate using temporary table
+        -> Nested loop inner join
+            -> Table scan on f
+            -> Single-row index lookup on d1 using PRIMARY (k = f.k1)
+
+Warnings:
+Note	1003	/* select#1 */ select `test`.`d1`.`g1` AS `g1`,`test`.`f`.`c` AS `c`,sum((`test`.`f`.`a` * `test`.`f`.`d`)) AS `SUM(a * d)` from `test`.`f` join `test`.`d1` where (`test`.`d1`.`k` = `test`.`f`.`k1`) group by `test`.`d1`.`g1`,`test`.`f`.`c`
+a product by two columns with NULL: 612 rows
+only columns of the fact table: 12 rows
+unsigned, smallint and bigint: 60 rows
+a column that is always NULL: 4 rows
+a range too wide: 2 rows
+an average: 12 rows
+conditions: 18 rows
+no rows: 0 rows
+several rows per key: 96 rows
+the join column: 45 rows
+count distinct with a group column: 12 rows
+count distinct of a wide range: 12 rows
+an expression and having: 8 rows
+many groups: 126000 rows
+#
+# Columns that are read but are not in the GROUP BY, or are removed from it
+#
+a constant column of the fact table: 6 rows
+a constant column and another condition: 1 rows
+a constant string: 3 rows
+a constant column of a dimension: 36 rows
+the join column by the key of the dimension: 45 rows
+columns of a dimension by its key: 45 rows
+columns of a dimension by the join column: 45 rows
+# A prepared statement with other constants
+PREPARE p FROM 'SELECT d, n1, SUM(a) sa FROM f JOIN d1 ON f.k1 = d1.k WHERE d = ? GROUP BY d, n1 ORDER BY n1';
+PREPARE pi FROM 'SELECT d, n1, SUM(a) sa FROM fi JOIN d1i ON fi.k1 = d1i.k WHERE d = ? GROUP BY d, n1 ORDER BY n1';
+SET @x = 3;
+EXECUTE p USING @x;
+d	n1	sa
+3	0	1310758
+3	1	1428494
+3	2	1308835
+3	3	1309192
+EXECUTE pi USING @x;
+d	n1	sa
+3	0	1310758
+3	1	1428494
+3	2	1308835
+3	3	1309192
+SET @x = 4;
+EXECUTE p USING @x;
+d	n1	sa
+4	0	1314577
+4	1	1429140
+4	2	1304613
+4	3	1309220
+EXECUTE pi USING @x;
+d	n1	sa
+4	0	1314577
+4	1	1429140
+4	2	1304613
+4	3	1309220
+DEALLOCATE PREPARE p;
+DEALLOCATE PREPARE pi;
+# The range grows after the ranges were read, rows are deleted and updated
+INSERT INTO f VALUES (140001, 1, 1, 127, 500, 7, 300, 5, 5, 11, 1, 3, 'z');
+INSERT INTO fi VALUES (140001, 1, 1, 127, 500, 7, 300, 5, 5, 11, 1, 3, 'z');
+after an insert: 613 rows
+DELETE FROM f WHERE d = 0 OR id % 5 = 0;
+DELETE FROM fi WHERE d = 0 OR id % 5 = 0;
+UPDATE f SET d = -40 WHERE d = 3 AND id < 20000;
+UPDATE fi SET d = -40 WHERE d = 3 AND id < 20000;
+after deletes and updates: 505 rows
+after deletes and updates, few groups: 13 rows
+# A transaction sees its own rows
+BEGIN;
+INSERT INTO f VALUES (140002, 2, 1, -128, -900, 7, 300, 5, 5, 11, 1, 3, 'z');
+INSERT INTO fi VALUES (140002, 2, 1, -128, -900, 7, 300, 5, 5, 11, 1, 3, 'z');
+Warnings:
+Warning	6414	Combining the storage engines InnoDB and WARP is deprecated, but the statement or transaction updates both the InnoDB table test.fi and the WARP table test.f.
+SELECT d, q, SUM(a * d) FROM f JOIN d1 ON f.k1 = d1.k WHERE d < -100 OR d > 100 GROUP BY d, q ORDER BY d;
+d	q	SUM(a * d)
+-900	-128	-9900
+500	127	5500
+SELECT d, q, SUM(a * d) FROM fi JOIN d1i ON fi.k1 = d1i.k WHERE d < -100 OR d > 100 GROUP BY d, q ORDER BY d;
+d	q	SUM(a * d)
+-900	-128	-9900
+500	127	5500
+ROLLBACK;
+after the rollback: 13 rows
+DROP TABLE f, d1, d3, fi, d1i, d3i;
