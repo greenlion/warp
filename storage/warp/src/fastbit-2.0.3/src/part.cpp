@@ -20989,87 +20989,40 @@ ibis::part::indexBuilderPool::indexBuilderPool
         opt[j] = p[j];
 } // ibis::part::indexBuilderPool
 
-/// Examining the given directory to look for the metadata files and to
-/// construct ibis::part.  Can only descend into subdirectories through
-/// opendir family of functions.
+/// Construct the data partitions of a directory and of its subdirectories.
+/// They are appended to found in the order in which they are read.
 ///
-/// Returns the number of data partitions found.
-unsigned ibis::util::gatherParts(ibis::partList &tlist, const char *dir1,
-                                 bool ro) {
-    if (dir1 == 0) return 0;
-    unsigned int cnt = 0;
+/// The subdirectories of the outermost directory are read by several threads
+/// if there are many of them; the order of found does not depend on that.
+static void findParts(std::vector<ibis::part*> &found, const char *dir1,
+                      bool ro, bool outermost) {
     LOGGER(ibis::gVerbose > 1)
         << "util::gatherParts -- examining " << dir1;
 
     try {
-        ibis::part* tmp = new ibis::part(dir1, ro);
-        if (tmp != 0) {
-            if (tmp->name() != 0 && tmp->nColumns() > 0) {
-                ++ cnt;
-                ibis::util::mutexLock
-                    lock(&ibis::util::envLock, "gatherParts");
-                ibis::partAssoc sorted;
-                for (ibis::partList::iterator it = tlist.begin();
-                     it != tlist.end(); ++ it) {
-                    sorted[(*it)->name()] = *it;
-                }
-                ibis::partAssoc::const_iterator it = sorted.find(tmp->name());
-                if (it != sorted.end()) { // deallocate the old table
-                    if (it->second->timestamp() == tmp->timestamp() &&
-                        it->second->nColumns()  == tmp->nColumns() &&
-                        it->second->nRows()     == tmp->nRows()) {
-                        LOGGER(ibis::gVerbose > 0)
-                            << "Warning -- util::gatherParts finds the data "
-                            "partition in " << dir1 << " to have exactly the "
-                            "same name, number of rows, number of columns, "
-                            "and time stamp as the one in "
-                            << it->second->currentDataDir()
-                            << " already in memory, discards the new one and "
-                            "keeps the old one";
-                        delete tmp;
-                        tmp = 0;
-                    }
-                    else {
-                        tmp->rename(sorted);
-                        it = sorted.find(tmp->name());
-                        if (it != sorted.end()) {
-                            LOGGER(ibis::gVerbose > 0)
-                                << "Warning -- util::gatherParts could not "
-                                "rename the data partition from " << dir1
-                                << " to a unique name, have to drop it";
-                            delete tmp;
-                            tmp = 0;
-                        }
-                    }
-                }
-
-                if (tmp != 0) {
-                    sorted[tmp->name()] = tmp;
-
-                    tlist.clear();
-                    for (it = sorted.begin(); it != sorted.end(); ++ it)
-                        tlist.push_back(it->second);
-                }
-            }
-            else {
-                LOGGER(ibis::gVerbose > 4)
-                    << "util::gatherParts -- directory " << dir1
-                    << "does not contain a valid \"-part.txt\" file "
-                    "or contains an empty partition";
-                delete tmp;
-            }
+        std::unique_ptr<ibis::part> tmp(new ibis::part(dir1, ro));
+        if (tmp->name() != 0 && tmp->nColumns() > 0) {
+            found.push_back(tmp.get());
+            tmp.release();
+        }
+        else {
+            LOGGER(ibis::gVerbose > 4)
+                << "util::gatherParts -- directory " << dir1
+                << "does not contain a valid \"-part.txt\" file "
+                "or contains an empty partition";
         }
     }
     catch (const std::exception &e) {
-        logMessage("gatherParts", "received a std::exception -- %s",
-                   e.what());
+        ibis::util::logMessage("gatherParts",
+                               "received a std::exception -- %s", e.what());
     }
     catch (const char* s) {
-        logMessage("gatherParts", "received a string exception -- %s",
-                   s);
+        ibis::util::logMessage("gatherParts",
+                               "received a string exception -- %s", s);
     }
     catch (...) {
-        logMessage("gatherParts", "received an unexpected exception");
+        ibis::util::logMessage("gatherParts",
+                               "received an unexpected exception");
     }
 #if defined(HAVE_DIRENT_H) || defined(__unix__) || defined(__HOS_AIX__) \
     || defined(__APPLE__) || defined(__CYGWIN__) || defined(__MINGW32__) \
@@ -21080,7 +21033,8 @@ unsigned ibis::util::gatherParts(ibis::partList &tlist, const char *dir1,
     long len = std::strlen(dir1);
 
     DIR* dirp = opendir(dir1);
-    if (dirp == 0) return cnt;
+    if (dirp == 0) return;
+    std::vector<std::string> subdirs;
     struct dirent* ent = 0;
     while ((ent = readdir(dirp)) != 0) {
         if ((ent->d_name[1] == 0 || ent->d_name[1] == '.') &&
@@ -21104,13 +21058,136 @@ unsigned ibis::util::gatherParts(ibis::partList &tlist, const char *dir1,
         Stat_T st1;
         if (UnixStat(nm1, &st1)==0) {
             if ((st1.st_mode & S_IFDIR) == S_IFDIR) {
-                cnt += gatherParts(tlist, nm1, ro);
+                subdirs.push_back(nm1);
             }
         }
     }
     closedir(dirp);
+
+    const size_t minPerThread = 32, maxThreads = 8;
+    size_t nthr = 1;
+    if (outermost)
+        nthr = std::min(std::min(maxThreads, subdirs.size() / minPerThread),
+                        static_cast<size_t>
+                        (std::thread::hardware_concurrency()));
+    if (nthr < 2) {
+        for (size_t j = 0; j < subdirs.size(); ++ j)
+            findParts(found, subdirs[j].c_str(), ro, false);
+        return;
+    }
+
+    std::vector< std::vector<ibis::part*> > each(subdirs.size());
+    std::atomic<size_t> next(0);
+    std::atomic<bool> failed(false);
+    auto work = [&]() {
+        try {
+            for (size_t j = next++; j < subdirs.size(); j = next++)
+                findParts(each[j], subdirs[j].c_str(), ro, false);
+        }
+        catch (...) { // out of memory
+            failed = true;
+        }
+    };
+    std::vector<std::thread> threads;
+    try {
+        threads.reserve(nthr - 1);
+        for (size_t j = 1; j < nthr; ++ j)
+            threads.emplace_back(work);
+    }
+    catch (...) { // no more threads: the ones that run do the work
+        LOGGER(ibis::gVerbose > 1)
+            << "util::gatherParts could not start " << nthr << " threads";
+    }
+    work();
+    for (size_t j = 0; j < threads.size(); ++ j)
+        threads[j].join();
+    size_t total = found.size();
+    for (size_t j = 0; j < each.size(); ++ j)
+        total += each[j].size();
+    try {
+        if (failed) throw std::bad_alloc();
+        found.reserve(total);
+    }
+    catch (...) { // a part of the partitions must not pass for all of them
+        for (size_t j = 0; j < each.size(); ++ j)
+            for (size_t k = 0; k < each[j].size(); ++ k)
+                delete each[j][k];
+        throw;
+    }
+    for (size_t j = 0; j < each.size(); ++ j)
+        found.insert(found.end(), each[j].begin(), each[j].end());
 #endif
-    return cnt;
+} // findParts
+
+/// Examining the given directory to look for the metadata files and to
+/// construct ibis::part.  Can only descend into subdirectories through
+/// opendir family of functions.
+///
+/// Returns the number of data partitions found.
+unsigned ibis::util::gatherParts(ibis::partList &tlist, const char *dir1,
+                                 bool ro) {
+    if (dir1 == 0) return 0;
+    std::vector<ibis::part*> found;
+    try {
+        findParts(found, dir1, ro, true);
+    }
+    catch (...) { // out of memory
+        for (size_t j = 0; j < found.size(); ++ j)
+            delete found[j];
+        throw;
+    }
+    if (found.empty()) return 0;
+
+    // The names are put in order once for all new partitions: doing it for
+    // each of them takes a time that is quadratic in their number.
+    ibis::util::mutexLock lock(&ibis::util::envLock, "gatherParts");
+    ibis::partAssoc sorted;
+    for (ibis::partList::iterator it = tlist.begin();
+         it != tlist.end(); ++ it) {
+        sorted[(*it)->name()] = *it;
+    }
+    for (size_t j = 0; j < found.size(); ++ j) {
+        ibis::part* tmp = found[j];
+        ibis::partAssoc::const_iterator it = sorted.find(tmp->name());
+        if (it != sorted.end()) { // the name is in use
+            if (it->second->timestamp() == tmp->timestamp() &&
+                it->second->nColumns()  == tmp->nColumns() &&
+                it->second->nRows()     == tmp->nRows()) {
+                LOGGER(ibis::gVerbose > 0)
+                    << "Warning -- util::gatherParts finds the data "
+                    "partition in " << tmp->currentDataDir()
+                    << " to have exactly the "
+                    "same name, number of rows, number of columns, "
+                    "and time stamp as the one in "
+                    << it->second->currentDataDir()
+                    << " already in memory, discards the new one and "
+                    "keeps the old one";
+                delete tmp;
+                tmp = 0;
+            }
+            else {
+                tmp->rename(sorted);
+                it = sorted.find(tmp->name());
+                if (it != sorted.end()) {
+                    LOGGER(ibis::gVerbose > 0)
+                        << "Warning -- util::gatherParts could not "
+                        "rename the data partition from "
+                        << tmp->currentDataDir()
+                        << " to a unique name, have to drop it";
+                    delete tmp;
+                    tmp = 0;
+                }
+            }
+        }
+        if (tmp != 0)
+            sorted[tmp->name()] = tmp;
+    }
+
+    tlist.clear();
+    for (ibis::partAssoc::const_iterator it = sorted.begin();
+         it != sorted.end(); ++ it)
+        tlist.push_back(it->second);
+    return static_cast<unsigned>(found.size());
 } // ibis::util::gatherParts
 
 /// Read the two directories, if there are matching subdirs, construct an

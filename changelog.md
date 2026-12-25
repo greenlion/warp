@@ -25,6 +25,10 @@
   instead of 530 ms, and the next ones about 2 ms instead of 4 ms. Loading
   rows takes about 3% longer.
 
+- **Opening the partitions of a table is faster**: the time was quadratic in
+  the number of partitions, and their metadata is now read by up to 8 threads.
+  1362 partitions: 220 ms to 18 ms.
+
 ### Upgrade notes
 
 - **Existing partitions have no ranges and are read as before.**
