@@ -6,21 +6,33 @@
 # made again.
 #
 CREATE TABLE t1 (id INT, e ENUM('ASIA','EUROPE','AFRICA')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE t3 LIKE t1;
+CREATE TABLE t4 LIKE t1;
 CREATE TABLE t2 (id INT, e ENUM('','x')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 SET SESSION cte_max_recursion_depth = 1000000;
 INSERT INTO t1 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 9000) SELECT x, 1 + x % 3 FROM s;
 INSERT INTO t2 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 9000) SELECT x, 1 FROM s;
+INSERT INTO t3 SELECT * FROM t1;
+# one value in all the rows: nothing is wrong with its files
+INSERT INTO t4 SELECT id, 'ASIA' FROM t1;
 SELECT COUNT(*) FROM t1 WHERE e = 'ASIA';
 COUNT(*)
 3000
+SELECT COUNT(*) FROM t3 WHERE e = 'ASIA';
+COUNT(*)
+3000
+SELECT COUNT(*) FROM t4 WHERE e = 'ASIA';
+COUNT(*)
+9000
 SELECT COUNT(*) FROM t2 WHERE e = 'x';
 COUNT(*)
 0
 SELECT COUNT(*) FROM t2 WHERE e = '';
 COUNT(*)
 9000
-# the files of a column with empty strings only: what a failed read left
-3 files
+# the files of a column with empty strings only, and a dictionary without
+# any string, which is what a failed read left
+6 files
 # restart
 SELECT COUNT(*) FROM t1 WHERE e = 'ASIA';
 COUNT(*)
@@ -39,7 +51,18 @@ id	e
 2	AFRICA
 3	ASIA
 4	EUROPE
+SELECT COUNT(*) FROM t3 WHERE e = 'ASIA';
+COUNT(*)
+3000
+SELECT e, COUNT(*), SUM(id) FROM t3 GROUP BY e ORDER BY e;
+e	COUNT(*)	SUM(id)
+ASIA	3000	13504500
+EUROPE	3000	13498500
+AFRICA	3000	13501500
+SELECT e, COUNT(*) FROM t4 WHERE e = 'ASIA' GROUP BY e;
+e	COUNT(*)
+ASIA	9000
 SELECT e = '', COUNT(*) FROM t2 GROUP BY e;
 e = ''	COUNT(*)
 1	9000
-DROP TABLE t1, t2;
+DROP TABLE t1, t2, t3, t4;
