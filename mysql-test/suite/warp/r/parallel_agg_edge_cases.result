@@ -1,0 +1,229 @@
+#
+# Cases in which the parallel aggregation returned other results than MySQL.
+# Every query is run for a WARP and an InnoDB table with the same rows.
+#
+SET SESSION warp_parallel_join_min_rows = 0, warp_parallel_min_rows = 1;
+CREATE TABLE t1 (id INT, g INT, v INT, d DECIMAL(12,2), x DOUBLE(10,2), b BIGINT, k DECIMAL(18,0), f DOUBLE, c CHAR(5)) ENGINE=WARP;
+INSERT INTO t1 VALUES (1,1,10,5.50,0.1,1,5,1.5,'yy'), (2,1,NULL,NULL,0.2,-2,-7,2.5,'a'),
+(3,2,NULL,NULL,0.7,3,11,-3.5,NULL), (4,2,NULL,NULL,1.1,4,NULL,NULL,'zz');
+CREATE TABLE t2 ENGINE=InnoDB AS SELECT * FROM t1;
+ALTER TABLE t2 MODIFY x DOUBLE(10,2);
+CREATE TABLE big1 (g INT, b BIGINT, u BIGINT UNSIGNED, k DECIMAL(18,0), e DECIMAL(18,2), f DOUBLE) ENGINE=WARP;
+INSERT INTO big1 VALUES (1, 4611686018427387904, 18446744073709551615, 100000000000000005, 9999999999999999.99, 1e200),
+(1, 2, 1, 2, -1, 1), (2, 4611686018427387900, 9223372036854775808, 999999999999999999, 9999999999999999.99, -1e200);
+CREATE TABLE big2 ENGINE=InnoDB AS SELECT * FROM big1;
+SELECT MAX(d), MIN(b), COUNT(*) FROM t1 WHERE id > 100
+# WARP
+MAX(d)	MIN(b)	COUNT(*)
+NULL	NULL	0
+# InnoDB
+MAX(d)	MIN(b)	COUNT(*)
+NULL	NULL	0
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT HEX(MAX(c)), HEX(MIN(c)) FROM t1
+SET SESSION sql_mode = 'PAD_CHAR_TO_FULL_LENGTH';
+# WARP
+HEX(MAX(c))	HEX(MIN(c))
+7A7A202020	6120202020
+# InnoDB
+HEX(MAX(c))	HEX(MIN(c))
+7A7A202020	6120202020
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT SUM(v / 7), AVG(v / 7), SUM(d / 7) FROM t1
+SET SESSION div_precision_increment = 30;
+# WARP
+SUM(v / 7)	AVG(v / 7)	SUM(d / 7)
+1.428571428571428571428571428571	1.428571428571428571428571428571	0.785714285714285714285714285714
+# InnoDB
+SUM(v / 7)	AVG(v / 7)	SUM(d / 7)
+1.428571428571428571428571428571	1.428571428571428571428571428571	0.785714285714285714285714285714
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT SUM(k * (1 - e)), SUM(k * (1 - e) * (1 + g)) FROM big1
+# WARP
+SUM(k * (1 - e))	SUM(k * (1 - e) * (1 + g))
+-10999999999999998928999999999999991.96	-31999999999999996837999999999999984.93
+# InnoDB
+SUM(k * (1 - e))	SUM(k * (1 - e) * (1 + g))
+-10999999999999998928999999999999991.96	-31999999999999996837999999999999984.93
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT SUM(b), MAX(b), MIN(b), AVG(b) FROM big1
+# WARP
+SUM(b)	MAX(b)	MIN(b)	AVG(b)
+9223372036854775806	4611686018427387904	2	3074457345618258602.0000
+# InnoDB
+SUM(b)	MAX(b)	MIN(b)	AVG(b)
+9223372036854775806	4611686018427387904	2	3074457345618258602.0000
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT SUM(u), MAX(u), MIN(u), AVG(u) FROM big1
+# WARP
+SUM(u)	MAX(u)	MIN(u)	AVG(u)
+27670116110564327424	18446744073709551615	1	9223372036854775808.0000
+# InnoDB
+SUM(u)	MAX(u)	MIN(u)	AVG(u)
+27670116110564327424	18446744073709551615	1	9223372036854775808.0000
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT SUM(b * 2), 1 FROM big1 WHERE g = 1 AND b < 100
+# WARP
+SUM(b * 2)	1
+4	1
+# InnoDB
+SUM(b * 2)	1
+4	1
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT SUM(b * 4 - b * 4), 1 FROM big1
+# WARP
+# InnoDB
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT COUNT(b * 4), 1 FROM big1
+# WARP
+# InnoDB
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT MAX(b * 4), 1 FROM big1
+# WARP
+# InnoDB
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT COUNT(f * f), 1 FROM big1
+# WARP
+# InnoDB
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT MAX(f * f), 1 FROM big1
+# WARP
+# InnoDB
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT SUM(f * f), 1 FROM big1
+# WARP
+# InnoDB
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT g, SUM(e * e) FROM big1 GROUP BY g ORDER BY g
+# WARP
+g	SUM(e * e)
+1	99999999999999999800000000000001.0001
+2	99999999999999999800000000000000.0001
+# InnoDB
+g	SUM(e * e)
+1	99999999999999999800000000000001.0001
+2	99999999999999999800000000000000.0001
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT SUM(e * e), AVG(e * e), MAX(e * e) FROM big1
+# WARP
+SUM(e * e)	AVG(e * e)	MAX(e * e)
+199999999999999999600000000000001.0002	66666666666666666533333333333333.66673333	99999999999999999800000000000000.0001
+# InnoDB
+SUM(e * e)	AVG(e * e)	MAX(e * e)
+199999999999999999600000000000001.0002	66666666666666666533333333333333.66673333	99999999999999999800000000000000.0001
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT SUM(k * k), MAX(k * k), MIN(k * k) FROM big1
+# WARP
+SUM(k * k)	MAX(k * k)	MIN(k * k)
+1009999999999999999000000000000000030	999999999999999998000000000000000001	4
+# InnoDB
+SUM(k * k)	MAX(k * k)	MIN(k * k)
+1009999999999999999000000000000000030	999999999999999998000000000000000001	4
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT g, SUM(v) FROM t1 GROUP BY g HAVING SUM(v) IS NULL
+# WARP
+g	SUM(v)
+2	NULL
+# InnoDB
+g	SUM(v)
+2	NULL
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT g, COUNT(*), MAX(id) FROM t1 GROUP BY g HAVING COUNT(*) < 18446744073709551615 ORDER BY g
+# WARP
+g	COUNT(*)	MAX(id)
+1	2	2
+2	2	4
+# InnoDB
+g	COUNT(*)	MAX(id)
+1	2	2
+2	2	4
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT g, SUM(x) FROM t1 GROUP BY g HAVING SUM(x) > 0.3
+# WARP
+g	SUM(x)
+2	1.80
+# InnoDB
+g	SUM(x)
+2	1.80
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT g, SUM(x) FROM t1 GROUP BY g HAVING SUM(x) = 0.3
+# WARP
+g	SUM(x)
+1	0.30
+# InnoDB
+g	SUM(x)
+1	0.30
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT COUNT(NULL), COUNT(NULLIF(1, 1)), COUNT(1 + 1), SUM(v) FROM t1
+# WARP
+COUNT(NULL)	COUNT(NULLIF(1, 1))	COUNT(1 + 1)	SUM(v)
+0	0	4	10
+# InnoDB
+COUNT(NULL)	COUNT(NULLIF(1, 1))	COUNT(1 + 1)	SUM(v)
+0	0	4	10
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT g, COUNT(id), AVG(id), (SELECT COUNT(v) FROM t1 WHERE t1.id > o.g) AS s FROM t1 o GROUP BY g ORDER BY g
+# WARP
+g	COUNT(id)	AVG(id)	s
+1	2	1.5000	0
+2	2	3.5000	0
+# InnoDB
+g	COUNT(id)	AVG(id)	s
+1	2	1.5000	0
+2	2	3.5000	0
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT g, COUNT(id), AVG(id), IF(g > 0, (SELECT SUM(v) FROM t1), 0) AS s FROM t1 GROUP BY g ORDER BY g
+# WARP
+g	COUNT(id)	AVG(id)	s
+1	2	1.5000	10
+2	2	3.5000	10
+# InnoDB
+g	COUNT(id)	AVG(id)	s
+1	2	1.5000	10
+2	2	3.5000	10
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT g, COUNT(DISTINCT id), MIN(d), MAX(d), SUM(d) FROM t1 GROUP BY g ORDER BY g
+# WARP
+g	COUNT(DISTINCT id)	MIN(d)	MAX(d)	SUM(d)
+1	2	5.50	5.50	5.50
+2	2	NULL	NULL	NULL
+# InnoDB
+g	COUNT(DISTINCT id)	MIN(d)	MAX(d)	SUM(d)
+1	2	5.50	5.50	5.50
+2	2	NULL	NULL	NULL
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+SELECT MAX(d), MIN(d + 1) FROM t1 WHERE g = 2
+# WARP
+MAX(d)	MIN(d + 1)
+NULL	NULL
+# InnoDB
+MAX(d)	MIN(d + 1)
+NULL	NULL
+SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
+# WARP calculates decimals in 128 bits (38 digits): a value that does not fit is an error
+SELECT SUM(k * k * k) FROM big1;
+ERROR 22003: DECIMAL value is out of range in '((`test`.`big1`.`k` * `test`.`big1`.`k`) * `test`.`big1`.`k`)'
+SELECT MAX(k * k * k) FROM big1;
+ERROR 22003: DECIMAL value is out of range in '((`test`.`big1`.`k` * `test`.`big1`.`k`) * `test`.`big1`.`k`)'
+SELECT COUNT(k * k * k) FROM big1;
+COUNT(k * k * k)
+3
+# a value that fits, although the types allow larger ones
+SELECT SUM(k * k * k), MAX(k * k * k) FROM big1 WHERE k = 2;
+SUM(k * k * k)	MAX(k * k * k)
+8	8
+# a prepared statement that is executed again without the aggregation of the engine
+PREPARE s FROM 'SELECT COUNT(v), COUNT(*), AVG(id) FROM t1';
+EXECUTE s;
+COUNT(v)	COUNT(*)	AVG(id)
+1	4	2.5000
+SET SESSION warp_parallel_aggregation = OFF;
+EXECUTE s;
+COUNT(v)	COUNT(*)	AVG(id)
+1	4	2.5000
+SET SESSION warp_parallel_aggregation = ON;
+EXECUTE s;
+COUNT(v)	COUNT(*)	AVG(id)
+1	4	2.5000
+DROP PREPARE s;
+DROP TABLE t1, t2, big1, big2;

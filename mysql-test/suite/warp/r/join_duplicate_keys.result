@@ -1,0 +1,115 @@
+#
+# A join that is pushed down to the scan of the larger table returned one
+# row of the other table for every key: rows were missing when the rows of
+# that table have the same key.
+#
+CREATE TABLE f (id INT, a INT, u BIGINT UNSIGNED, d DATE, b INT) ENGINE=WARP;
+INSERT INTO f WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 60)
+SELECT x, x % 9 - 4, x % 5, DATE'2020-01-01' + INTERVAL x % 9 DAY, IF(x % 7 = 0, NULL, x % 5) FROM n;
+CREATE TABLE g (id INT, a INT, u BIGINT UNSIGNED, d DATE, b INT) ENGINE=WARP;
+INSERT INTO g SELECT * FROM f WHERE id > 35;
+CREATE TABLE fi ENGINE=InnoDB AS SELECT * FROM f;
+CREATE TABLE gi ENGINE=InnoDB AS SELECT * FROM g;
+SET SESSION warp_parallel_hash_join = 1;
+# x.u = y.u
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.u = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.u = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	175,5230,8270	175,5230,8270
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.u = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.u = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	421,12568,12568	421,12568,12568
+# x.d = y.d
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.d = y.d WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.d = y.d WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	100,3007,4771	100,3007,4771
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.d = y.d WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.d = y.d WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	237,7045,7153	237,7045,7153
+# x.a = y.u
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.a = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.a = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	97,3033,4658	97,3033,4658
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.a = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.a = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	229,7173,6982	229,7173,6982
+# x.u = y.a
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.u = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.u = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	92,2711,4625	92,2711,4625
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.u = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.u = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	225,6685,7340	225,6685,7340
+# x.a = y.a
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.a = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.a = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	100,3007,4771	100,3007,4771
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.a = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.a = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	237,7045,7153	237,7045,7153
+SET SESSION warp_parallel_hash_join = 0;
+# x.u = y.u
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.u = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.u = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	175,5230,8270	175,5230,8270
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.u = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.u = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	421,12568,12568	421,12568,12568
+# x.d = y.d
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.d = y.d WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.d = y.d WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	100,3007,4771	100,3007,4771
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.d = y.d WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.d = y.d WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	237,7045,7153	237,7045,7153
+# x.a = y.u
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.a = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.a = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	97,3033,4658	97,3033,4658
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.a = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.a = y.u WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	229,7173,6982	229,7173,6982
+# x.u = y.a
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.u = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.u = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	92,2711,4625	92,2711,4625
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.u = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.u = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	225,6685,7340	225,6685,7340
+# x.a = y.a
+SELECT 'two tables', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN g y ON x.a = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN gi y ON x.a = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+two tables	w	i
+two tables	100,3007,4771	100,3007,4771
+SELECT 'self join', (SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM f x JOIN f y ON x.a = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+(SELECT CONCAT_WS(',', COUNT(*), SUM(x.id), SUM(y.id)) FROM fi x JOIN fi y ON x.a = y.a WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+self join	w	i
+self join	237,7045,7153	237,7045,7153
+# an unsigned column of the other table with values above 2^31
+CREATE TABLE p (k BIGINT) ENGINE=WARP;
+CREATE TABLE q (k INT UNSIGNED, n INT) ENGINE=WARP;
+INSERT INTO p VALUES (4000000000), (1), (2), (4294967295);
+INSERT INTO q VALUES (4000000000, 1), (4000000000, 2), (4294967295, 3);
+SELECT p.k, q.n FROM p JOIN q ON p.k = q.k WHERE q.n > 0;
+k	n
+4000000000	1
+4000000000	2
+4294967295	3
+DROP TABLE f, g, fi, gi, p, q;

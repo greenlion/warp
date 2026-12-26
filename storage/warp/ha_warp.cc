@@ -8892,6 +8892,14 @@ int ha_warp::bitmap_merge_join() {
     
     auto matches = new std::unordered_map<uint64_t, uint64_t>;
     uint64_t rownum = 0;
+    /* The rows of the dimension table that have the key of an earlier row, by
+       the number of that row: the scan of the dimension table returns all of
+       them. */
+    std::unordered_map<uint64_t, std::vector<uint64_t>> same_key;
+    const auto add_match = [&](uint64_t key) {
+      const auto added = matches->emplace(key, rownum);
+      if(!added.second) same_key[added.first->second].push_back(rownum);
+    };
     last_trx_id = 0;
     while(dim_cursor->fetch() == 0) {
       
@@ -8908,7 +8916,7 @@ int ha_warp::bitmap_merge_join() {
         continue;
       }
   
-      bool is_unsigned = fact_field->is_unsigned();
+      bool is_unsigned = dim_field->is_unsigned();   // the column that is read
       int rc=0;
       switch(dim_field->real_type()) {
 
@@ -8917,11 +8925,11 @@ int ha_warp::bitmap_merge_join() {
           if(is_unsigned) {
             unsigned int tmp = 0;
             rc = dim_cursor->getColumnAsUInt(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));
+            add_match(tmp);
           } else {
             int tmp = 0;
             rc = dim_cursor->getColumnAsInt(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));            
+            add_match(tmp);
           }
           
         } break;
@@ -8930,12 +8938,12 @@ int ha_warp::bitmap_merge_join() {
           if(is_unsigned) {
             uint16_t tmp = 0;
             rc = dim_cursor->getColumnAsUShort(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));
+            add_match(tmp);
 
           } else {
             int16_t tmp = 0;
             rc = dim_cursor->getColumnAsShort(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));
+            add_match(tmp);
           }
         } break;
 
@@ -8943,12 +8951,12 @@ int ha_warp::bitmap_merge_join() {
           if(is_unsigned) {
             uint32_t tmp = 0;
             rc = dim_cursor->getColumnAsUInt(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));
+            add_match(tmp);
 
           } else {
             int32_t tmp = 0;
             rc = dim_cursor->getColumnAsInt(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));
+            add_match(tmp);
 
           }
         } break;
@@ -8957,12 +8965,12 @@ int ha_warp::bitmap_merge_join() {
           uint64_t tmp = 0;
           if(is_unsigned) {
             rc = dim_cursor->getColumnAsULong(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));
+            add_match(tmp);
 
           } else {
             int64_t tmp = 0;
             rc = dim_cursor->getColumnAsLong(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));
+            add_match(tmp);
 
           }
         } break;
@@ -8971,12 +8979,12 @@ int ha_warp::bitmap_merge_join() {
           if(is_unsigned) {
             uint32_t tmp;
             rc = dim_cursor->getColumnAsUInt(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));
+            add_match(tmp);
 
           } else {
             int32_t tmp;
             rc = dim_cursor->getColumnAsInt(dim_colname.c_str(), tmp);
-            matches->insert(std::make_pair(tmp, rownum));
+            add_match(tmp);
 
           }
         } break;
@@ -8991,7 +8999,7 @@ int ha_warp::bitmap_merge_join() {
         case MYSQL_TYPE_DATETIME2: {
           uint64_t tmp;
           rc = dim_cursor->getColumnAsULong(dim_colname.c_str(), tmp); 
-          matches->insert(std::make_pair(tmp, rownum));
+          add_match(tmp);
 
         } break;
 
@@ -9009,6 +9017,7 @@ int ha_warp::bitmap_merge_join() {
     delete dim_cursor;
     if( matches->size() > 0 ) {
       auto filter_info = new warp_filter_info(fact_colname, dim_alias, dim_colname);
+      filter_info->same_key = std::move(same_key);
       fact_table_filters.insert(std::make_pair(filter_info, matches));
     } else {
       delete matches;
@@ -11236,7 +11245,10 @@ uint64_t warp_global_data::get_history_lock(uint64_t rowid) {
 
 void warp_global_data::add_history_lock(uint64_t rowid, uint64_t trx_id) {
   std::unique_lock<std::shared_mutex> guard(history_lock_mtx);
-  history_locks.emplace(std::pair<uint64_t, uint64_t>(rowid, trx_id));
+  /* The lock of a transaction that was rolled back may still be there (it stays
+     while an older transaction is open): the caller has the row lock, the
+     history lock is its now. */
+  history_locks[rowid] = trx_id;
   ++history_lock_inserts;
   history_lock_count.store(history_locks.size(), std::memory_order_release);
 }

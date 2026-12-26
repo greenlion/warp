@@ -1,0 +1,39 @@
+--echo #
+--echo # A join that is pushed down to the scan of the larger table returned one
+--echo # row of the other table for every key: rows were missing when the rows of
+--echo # that table have the same key.
+--echo #
+CREATE TABLE f (id INT, a INT, u BIGINT UNSIGNED, d DATE, b INT) ENGINE=WARP;
+INSERT INTO f WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 60)
+  SELECT x, x % 9 - 4, x % 5, DATE'2020-01-01' + INTERVAL x % 9 DAY, IF(x % 7 = 0, NULL, x % 5) FROM n;
+CREATE TABLE g (id INT, a INT, u BIGINT UNSIGNED, d DATE, b INT) ENGINE=WARP;
+INSERT INTO g SELECT * FROM f WHERE id > 35;
+CREATE TABLE fi ENGINE=InnoDB AS SELECT * FROM f;
+CREATE TABLE gi ENGINE=InnoDB AS SELECT * FROM g;
+
+let $hash = 2;
+while ($hash)
+{
+  dec $hash;
+  eval SET SESSION warp_parallel_hash_join = $hash;
+  let $k = 5;
+  while ($k)
+  {
+    let $on = `SELECT ELT($k, 'x.a = y.a', 'x.u = y.a', 'x.a = y.u', 'x.d = y.d', 'x.u = y.u')`;
+    --echo # $on
+    let $q = COUNT(*), SUM(x.id), SUM(y.id);
+    eval SELECT 'two tables', (SELECT CONCAT_WS(',', $q) FROM f x JOIN g y ON $on WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+      (SELECT CONCAT_WS(',', $q) FROM fi x JOIN gi y ON $on WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+    eval SELECT 'self join', (SELECT CONCAT_WS(',', $q) FROM f x JOIN f y ON $on WHERE y.b IS NOT NULL AND x.b > 0) AS w,
+      (SELECT CONCAT_WS(',', $q) FROM fi x JOIN fi y ON $on WHERE y.b IS NOT NULL AND x.b > 0) AS i;
+    dec $k;
+  }
+}
+--echo # an unsigned column of the other table with values above 2^31
+CREATE TABLE p (k BIGINT) ENGINE=WARP;
+CREATE TABLE q (k INT UNSIGNED, n INT) ENGINE=WARP;
+INSERT INTO p VALUES (4000000000), (1), (2), (4294967295);
+INSERT INTO q VALUES (4000000000, 1), (4000000000, 2), (4294967295, 3);
+--sorted_result
+SELECT p.k, q.n FROM p JOIN q ON p.k = q.k WHERE q.n > 0;
+DROP TABLE f, g, fi, gi, p, q;
