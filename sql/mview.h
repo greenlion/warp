@@ -147,6 +147,11 @@ struct Mview_table {
   std::vector<unsigned> ref_ordinals;
   /// True if the instance is on the NULL-supplying side of an outer join.
   bool null_supplying{false};
+  /// Join views: an ON condition that does not reject NULL reads columns of
+  /// the instance after an outer join has NULL-extended it.  A row of the
+  /// instance that comes or goes changes rows of the join that it is not
+  /// part of: a change of the table refreshes the view completely.
+  bool null_extension_read{false};
 };
 
 /** One stored aggregate state of an aggregate view. */

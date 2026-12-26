@@ -905,6 +905,46 @@ bool for_each_join_condition(const mem_root_deque<Table_ref *> &tables,
   return false;
 }
 
+/** Is `inner` in the join nest `nest` (or the same)? */
+bool in_nest(const Table_ref *inner, const Table_ref *nest) {
+  for (; inner != nullptr; inner = inner->embedding)
+    if (inner == nest) return true;
+  return false;
+}
+
+/** Call a function for every ON condition, with the operand that has it. */
+template <typename T>
+void for_each_join_operand(const mem_root_deque<Table_ref *> &tables,
+                           T &&function) {
+  for (Table_ref *tr : tables) {
+    if (tr->join_cond() != nullptr) function(tr);
+    if (tr->nested_join != nullptr)
+      for_each_join_operand(tr->nested_join->m_tables, function);
+  }
+}
+
+/** See Mview_table::null_extension_read. */
+bool null_extension_read(Query_block *qb, const Table_ref *leaf) {
+  bool found = false;
+  for_each_join_operand(qb->m_table_nest, [&](const Table_ref *operand) {
+    Item *cond = operand->join_cond();
+    if ((cond->used_tables() & leaf->map()) == 0 ||
+        (cond->not_null_tables() & leaf->map()) != 0)
+      return;
+    /* the outer joins that NULL-extend the table before the condition is
+       evaluated */
+    for (const Table_ref *tr = leaf; tr != nullptr; tr = tr->embedding) {
+      if (!tr->outer_join || tr == operand) continue;
+      if (in_nest(tr, operand) ||
+          (!operand->outer_join &&
+           (operand->embedding == nullptr || in_nest(tr, operand->embedding)) &&
+           tr != operand->embedding))
+        found = true;
+    }
+  });
+  return found;
+}
+
 /** Checks of the resolved query block; fills in the analysis. */
 bool check_resolved_query(Query_block *qb, Mview_analysis *analysis) {
   if (qb->has_windows()) return unsupported("window functions");
@@ -1227,6 +1267,8 @@ bool build_tables(THD *thd, Query_block *qb,
     mt.table = tr->table_name;
     mt.alias = tr->alias;
     mt.null_supplying = tr->is_inner_table_of_outer_join();
+    mt.null_extension_read =
+        !aggregate && mt.null_supplying && null_extension_read(qb, tr);
     for (const Mview_table &other : def->tables) {
       if (my_strcasecmp(table_alias_charset, other.alias.c_str(),
                         mt.alias.c_str()) == 0) {

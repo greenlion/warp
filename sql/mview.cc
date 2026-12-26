@@ -237,6 +237,10 @@ std::string mview_def_to_json(const Mview_def &def,
     put(&w, "ref_columns", t.ref_columns);
     w.Key("null_supplying");
     w.Bool(t.null_supplying);
+    if (t.null_extension_read) {
+      w.Key("null_extension_read");
+      w.Bool(true);
+    }
     w.EndObject();
   }
   w.EndArray();
@@ -397,6 +401,7 @@ bool mview_def_from_dd(const char *db, const dd::Abstract_table &table,
       *reason = "the list of tables of the definition is broken";
       return true;
     }
+    (void)get(t, "null_extension_read", &mt.null_extension_read);
     if (t.HasMember("key_kind")) {
       std::string kind;
       bool known = !get(t, "key_kind", &kind);
