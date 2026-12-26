@@ -1,0 +1,65 @@
+#
+# Query rewrite with the foreign keys of WARP tables: a view of a star
+# schema with all the dimensions answers the queries that use some of them
+#
+SET default_storage_engine = WARP;
+CREATE DATABASE fk COLLATE utf8mb4_bin;
+USE fk;
+CREATE TABLE dates (d_key INT NOT NULL PRIMARY KEY, d_year INT NOT NULL);
+CREATE TABLE customer (c_key INT NOT NULL PRIMARY KEY, c_nation VARCHAR(15) NOT NULL);
+CREATE TABLE part (p_key INT NOT NULL PRIMARY KEY, p_brand VARCHAR(10) NOT NULL);
+CREATE TABLE sales (s_id INT NOT NULL, s_date INT NOT NULL, s_cust INT NOT NULL,
+s_part INT, s_price INT NOT NULL,
+CONSTRAINT s_d FOREIGN KEY (s_date) REFERENCES dates (d_key),
+CONSTRAINT s_c FOREIGN KEY (s_cust) REFERENCES customer (c_key));
+INSERT INTO dates VALUES (1, 1992), (2, 1992), (3, 1993), (4, 1994);
+INSERT INTO customer VALUES (1, 'PERU'), (2, 'CHINA'), (3, 'PERU'), (4, 'KENYA');
+INSERT INTO part VALUES (1, 'B1'), (2, 'B2'), (3, 'B1');
+INSERT INTO sales
+WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 200)
+SELECT k, 1 + k % 4, 1 + k % 3, IF(k % 10 = 0, NULL, 1 + k % 3), k FROM s;
+CREATE MATERIALIZED VIEW mv REFRESH MANUAL AS
+SELECT d_year, c_nation, SUM(s_price) AS price, COUNT(*) AS cnt
+FROM sales JOIN dates ON s_date = d_key JOIN customer ON s_cust = c_key
+GROUP BY d_year, c_nation;
+SET SESSION mview_rewrite_use_manual_views = ON;
+SET SESSION mview_rewrite_enabled = ON;
+# one of the two dimensions, or none
+SELECT d_year, SUM(s_price) FROM sales JOIN dates ON s_date = d_key GROUP BY d_year;
+# rewritten
+SELECT `mv`.`mv$g0` AS `d_year`, SUM(`mv`.`mv$s1`) AS `SUM(s_price)` FROM `fk`.`mv` `mv` GROUP BY `mv`.`mv$g0`
+SELECT c_nation, SUM(s_price), COUNT(*) FROM sales JOIN customer ON s_cust = c_key WHERE c_nation <> 'KENYA' GROUP BY c_nation;
+# rewritten
+SELECT `mv`.`mv$g1` AS `c_nation`, SUM(`mv`.`mv$s1`) AS `SUM(s_price)`, CAST(COALESCE(SUM(`mv`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `fk`.`mv` `mv` WHERE ((`mv`.`mv$g1` <> 'KENYA')) GROUP BY `mv`.`mv$g1`
+SELECT SUM(s_price), COUNT(*) FROM sales;
+# rewritten
+SELECT SUM(`mv`.`mv$s1`) AS `SUM(s_price)`, CAST(COALESCE(SUM(`mv`.`mv$count`),0) AS SIGNED) AS `COUNT(*)` FROM `fk`.`mv` `mv`
+# not with the variable that turns the foreign keys off
+SET SESSION mview_rewrite_use_foreign_keys = OFF;
+SELECT d_year, SUM(s_price) FROM sales JOIN dates ON s_date = d_key GROUP BY d_year;
+# not rewritten
+SET SESSION mview_rewrite_use_foreign_keys = ON;
+# not without the foreign key, and again when it is back
+ALTER TABLE sales DROP FOREIGN KEY s_c;
+SELECT d_year, SUM(s_price) FROM sales JOIN dates ON s_date = d_key GROUP BY d_year;
+# not rewritten
+ALTER TABLE sales ADD CONSTRAINT s_c FOREIGN KEY (s_cust) REFERENCES customer (c_key);
+SELECT d_year, SUM(s_price) FROM sales JOIN dates ON s_date = d_key GROUP BY d_year;
+# rewritten
+SELECT `mv`.`mv$g0` AS `d_year`, SUM(`mv`.`mv$s1`) AS `SUM(s_price)` FROM `fk`.`mv` `mv` GROUP BY `mv`.`mv$g0`
+# A foreign key that can be NULL: the join of the view loses rows, it is
+# only used if the query does not want the rows with a NULL
+ALTER TABLE sales ADD CONSTRAINT s_p FOREIGN KEY (s_part) REFERENCES part (p_key);
+CREATE MATERIALIZED VIEW mvp REFRESH MANUAL AS
+SELECT s_part, p_brand, SUM(s_price) AS price, COUNT(*) AS cnt
+FROM sales JOIN part ON s_part = p_key GROUP BY s_part, p_brand;
+SELECT s_part, SUM(s_price) FROM sales GROUP BY s_part;
+# not rewritten
+SELECT s_part, SUM(s_price) FROM sales WHERE s_part > 1 GROUP BY s_part;
+# rewritten
+SELECT `mvp`.`mv$g0` AS `s_part`, SUM(`mvp`.`mv$s1`) AS `SUM(s_price)` FROM `fk`.`mvp` `mvp` WHERE (`mvp`.`mv$g0` > 1) GROUP BY `mvp`.`mv$g0`
+DROP MATERIALIZED VIEW mvp;
+DROP MATERIALIZED VIEW mv;
+DROP TABLE sales, part, customer, dates;
+USE test;
+DROP DATABASE fk;

@@ -79,6 +79,9 @@
 #include <optional>
 #include "ha_warp.h"
 #include "sql/tztime.h"
+#include "sql/derror.h"
+#include "sql/mysqld.h"
+#include "sql/sql_partition.h"
 #ifdef WARP_USE_SIMD_INTERSECTION
 #include "include/lemire-sorted-simd/codecfactory.h"
 #include "include/lemire-sorted-simd/intersection.h"
@@ -122,9 +125,13 @@ static void warp_post_ddl(THD *) {}
 static handler *warp_create_handler(handlerton *hton, TABLE_SHARE *table,
                                     bool partitioned, MEM_ROOT *mem_root);
 
-/* WARP takes no table locks, has no unique keys and no foreign keys: there
-   is nothing to say about partitioning */
-static uint warp_partition_flags() { return 0; }
+/* A partitioned table can not have or be referenced by a foreign key, as for
+   InnoDB */
+static uint warp_partition_flags() { return HA_CANNOT_PARTITION_FK; }
+
+static bool warp_check_fk_column_compat(const Ha_fk_column_type *child,
+                                        const Ha_fk_column_type *parent,
+                                        bool check_charsets);
 
 /* TIME values are stored as signed microseconds biased by WARP_TIME_BIAS so
    that they fit in an unsigned Fastbit column and still sort correctly.
@@ -612,6 +619,16 @@ static int warp_init_func(void *p) {
     warp_hton->set_prepared_in_tc = warp_set_prepared_in_tc;
     warp_hton->set_prepared_in_tc_by_xid = warp_set_prepared_in_tc_by_xid;
     warp_hton->recover_prepared_in_tc = warp_recover_prepared_in_tc;
+    /* FOREIGN KEY: the server checks them (warp_fk.h).  The changes of the
+       data dictionary for them need atomic DDL statements. */
+    warp_hton->flags |= HTON_SUPPORTS_FOREIGN_KEYS | HTON_SUPPORTS_SQL_FK;
+    warp_hton->foreign_keys_flags = HTON_FKS_WITH_PREFIX_PARENT_KEYS |
+                                    HTON_FKS_NEED_DIFFERENT_PARENT_AND_SUPPORTING_KEYS;
+    warp_hton->check_fk_column_compat = warp_check_fk_column_compat;
+    if(innodb_native_foreign_keys) {
+      sql_print_warning("WARP: the foreign keys of WARP tables are not checked, "
+                        "innodb_native_foreign_keys is ON");
+    }
   }
   /* ALTER TABLE ... SECONDARY_LOAD calls it when it has ended */
   warp_hton->post_ddl = warp_post_ddl;
@@ -3401,8 +3418,18 @@ enum_alter_inplace_result ha_warp::check_if_supported_inplace_alter(
   static const Alter_inplace_info::HA_ALTER_FLAGS index_changes =
       Alter_inplace_info::ADD_INDEX | Alter_inplace_info::DROP_INDEX |
       Alter_inplace_info::DROP_UNIQUE_INDEX | Alter_inplace_info::DROP_PK_INDEX |
-      Alter_inplace_info::RENAME_INDEX | Alter_inplace_info::ALTER_INDEX_COMMENT;
+      Alter_inplace_info::RENAME_INDEX | Alter_inplace_info::ALTER_INDEX_COMMENT |
+      Alter_inplace_info::ADD_FOREIGN_KEY | Alter_inplace_info::DROP_FOREIGN_KEY;
   const Alter_inplace_info::HA_ALTER_FLAGS flags = ha_alter_info->handler_flags;
+
+  /* A foreign key is kept by the data dictionary.  The rows of the table are
+     checked by the copy, they are not with foreign_key_checks = OFF. */
+  if((flags & Alter_inplace_info::ADD_FOREIGN_KEY) &&
+     !thd_test_options(ha_thd(), OPTION_NO_FOREIGN_KEY_CHECKS)) {
+    ha_alter_info->unsupported_reason =
+        ER_THD(ha_thd(), ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_CHECK);
+    DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
+  }
 
   /* SECONDARY_ENGINE [=] name and SECONDARY_ENGINE_ATTRIBUTE are kept by the
      data dictionary, nothing of the table changes: the table is not copied
@@ -3461,7 +3488,8 @@ enum_alter_inplace_result ha_warp::check_if_supported_inplace_alter(
   /* The server must be told "in place" if the statement asks for ALGORITHM=INPLACE;
      "instant" otherwise.  Nothing is locked: no data is read or written. */
   if(ha_alter_info->alter_info->requested_algorithm ==
-     Alter_info::ALTER_TABLE_ALGORITHM_INPLACE) {
+     Alter_info::ALTER_TABLE_ALGORITHM_INPLACE ||
+     (flags & (Alter_inplace_info::ADD_FOREIGN_KEY | Alter_inplace_info::DROP_FOREIGN_KEY))) {
     DBUG_RETURN(HA_ALTER_INPLACE_NO_LOCK);
   }
   DBUG_RETURN(HA_ALTER_INPLACE_INSTANT);
@@ -4589,7 +4617,21 @@ fetch_again:
      transaction.
   */
 
-  
+
+  /* the check of a foreign key reads the latest state of the table */
+  if(fk_scan) {
+    bool exists = false;
+    const int fk_rc = fk_scan_row(current_rowid, row_trx_id, &exists);
+    if(fk_rc != 0) {
+      DBUG_RETURN(fk_rc);
+    }
+    if(!exists) {
+      goto fetch_again;
+    }
+    find_current_row(buf, cursor);
+    DBUG_RETURN(0);
+  }
+
   is_trx_visible_to_read(row_trx_id);
   
   if(!is_trx_visible) {
@@ -4815,6 +4857,7 @@ int ha_warp::end_scan(bool finish) {
     write_rc = flush_statement_rows();
   }
   index_scan_open = false;
+  fk_scan = false;
   release_scan_lease();
 
   base_table = NULL;
@@ -5560,6 +5603,8 @@ int ha_warp::check_unique_keys(uchar *record) {
   return 0;
 }
 
+#include "storage/warp/warp_fk.h"
+
 /* ---------------------------------------------------------------------
    AUTO_INCREMENT
 
@@ -6034,6 +6079,9 @@ int ha_warp::index_read_map(uchar *buf, const uchar *key,
     DBUG_RETURN(HA_ERR_WRONG_COMMAND);
   }
   lookup_cache.hit = nullptr;
+  if(fk_check_handler() && find_flag == HA_READ_KEY_EXACT) {
+    DBUG_RETURN(fk_lookup(buf, key, keypart_map));
+  }
   if(lookup_cache_usable(key, keypart_map, find_flag)) {
     warp_lookup_cache &cache = lookup_cache;
     if(!cache.built) {
@@ -6098,6 +6146,9 @@ int ha_warp::index_next(uchar *buf) {
   }
   if(!index_scan_open) {
     DBUG_RETURN(HA_ERR_END_OF_FILE);
+  }
+  if(fk_scan) {
+    DBUG_RETURN(fk_scan_next(buf));
   }
   DBUG_RETURN(rnd_next(buf));
 }
@@ -9139,6 +9190,7 @@ void warp_trx::write_savepoint(uint64_t query_id) {
 void warp_trx::write_delete_log_rowid(uint64_t rowid) {
   open_log();
   has_deletes = true;
+  ++deletes_written;
   int sz = 0;
   //sql_print_warning("Writing delete rowid %d", rowid);
   sz = fwrite(&delete_marker, sizeof(delete_marker), 1, log);
@@ -9215,6 +9267,7 @@ void warp_global_data::cleanup_history_locks() {
 /* Applies the deletes in the log of the transaction to the delete bitmap.
    The caller holds commit_mtx. */
 void warp_trx::apply_log_deletes() {
+  warp_state->delete_commits.fetch_add(1);
   /* Only the deletes are applied.  A transaction that deleted nothing does
      not read its log: the log has a record for every row it inserted, and
      the commits of the group are applied one after the other under

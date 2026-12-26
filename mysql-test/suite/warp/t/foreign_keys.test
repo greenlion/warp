@@ -1,0 +1,256 @@
+--echo #
+--echo # FOREIGN KEY of WARP tables: the server checks them, WARP answers
+--echo # from the latest state of the tables (warp_fk.h)
+--echo #
+
+SET default_storage_engine = WARP;
+CREATE DATABASE fk COLLATE utf8mb4_bin;
+USE fk;
+
+--echo # The definition is kept
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, g INT);
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT, v INT,
+  CONSTRAINT c_p FOREIGN KEY (pid) REFERENCES p (id));
+SHOW CREATE TABLE c;
+SELECT constraint_name, constraint_type FROM information_schema.table_constraints
+  WHERE table_schema = 'fk' AND table_name = 'c' ORDER BY 1;
+
+--echo # INSERT and UPDATE of the child
+INSERT INTO p VALUES (1, 10), (2, 20), (3, 30);
+INSERT INTO c VALUES (1, 1, 0), (2, 1, 0), (3, 2, 0), (4, NULL, 0);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (5, 99, 0);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (5, 1, 0), (6, 99, 0);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c SELECT 10 + id, id, 0 FROM (SELECT 1 AS id UNION ALL SELECT 77) d;
+INSERT IGNORE INTO c VALUES (5, 3, 0), (6, 99, 0);
+--error ER_NO_REFERENCED_ROW_2
+UPDATE c SET pid = 98 WHERE id = 1;
+UPDATE c SET pid = 3 WHERE id = 1;
+UPDATE c SET v = v + 1;
+SELECT * FROM c ORDER BY id;
+
+--echo # DELETE and UPDATE of the parent
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p WHERE id = 1;
+--error ER_ROW_IS_REFERENCED_2
+UPDATE p SET id = 7 WHERE id = 1;
+UPDATE p SET g = g + 1;
+DELETE FROM c WHERE id = 2;
+DELETE FROM p WHERE id = 1;
+UPDATE p SET id = 4 WHERE id = 2 AND NOT EXISTS (SELECT 1 FROM c WHERE pid = 2);
+SELECT * FROM p ORDER BY id;
+--echo # the key stays, the row is replaced
+REPLACE INTO p VALUES (3, 0);
+--error ER_FK_CANNOT_DROP_PARENT
+DROP TABLE p;
+--error ER_TRUNCATE_ILLEGAL_FK
+TRUNCATE TABLE p;
+
+--echo # In a transaction: the changes of the transaction itself count
+BEGIN;
+INSERT INTO p VALUES (50, 0);
+INSERT INTO c VALUES (50, 50, 0);
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p WHERE id = 50;
+DELETE FROM c WHERE id = 50;
+DELETE FROM p WHERE id = 50;
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (51, 50, 0);
+SAVEPOINT s;
+INSERT INTO p VALUES (51, 0);
+INSERT INTO c VALUES (51, 51, 0);
+ROLLBACK TO SAVEPOINT s;
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (51, 51, 0);
+COMMIT;
+SELECT COUNT(*) FROM c WHERE id >= 50;
+DROP TABLE c, p;
+
+--echo # CASCADE and SET NULL, over two levels
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, g INT);
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT NOT NULL, note VARCHAR(20),
+  FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE TABLE cc (id INT NOT NULL PRIMARY KEY, cid INT, note VARCHAR(20),
+  FOREIGN KEY (cid) REFERENCES c (id) ON DELETE SET NULL);
+INSERT INTO p VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO c VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 3, 'd');
+INSERT INTO cc VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z'), (4, 4, 'w');
+DELETE FROM p WHERE id = 1;
+UPDATE p SET id = 20 WHERE id = 2;
+SELECT * FROM p ORDER BY id;
+SELECT * FROM c ORDER BY id;
+SELECT * FROM cc ORDER BY id;
+DELETE FROM p;
+SELECT COUNT(*) FROM c;
+SELECT * FROM cc ORDER BY id;
+DROP TABLE cc, c, p;
+
+--echo # A table that references itself
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, pid INT,
+  FOREIGN KEY (pid) REFERENCES t (id) ON DELETE CASCADE);
+INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2), (4, 4);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO t VALUES (5, 6), (6, NULL);
+DELETE FROM t WHERE id = 1;
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, pid INT,
+  FOREIGN KEY (pid) REFERENCES t (id));
+INSERT INTO t VALUES (1, NULL), (2, NULL);
+--echo # row 2 becomes a child of row 1 before row 1 gets another key
+--error ER_ROW_IS_REFERENCED_2
+UPDATE t SET pid = IF(id = 2, 1, NULL), id = IF(id = 1, 11, id) ORDER BY id DESC;
+SELECT * FROM t ORDER BY id;
+UPDATE t SET id = id + 100 ORDER BY id DESC;
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;
+
+--echo # The rows of the statement are in the buffer of another handler
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY);
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT NOT NULL,
+  FOREIGN KEY (pid) REFERENCES p (id));
+INSERT INTO p VALUES (1), (2);
+CREATE TRIGGER tr AFTER INSERT ON c FOR EACH ROW DELETE FROM p WHERE id = 1;
+--error ER_ROW_IS_REFERENCED_2
+INSERT INTO c VALUES (1, 1);
+INSERT INTO c VALUES (2, 2);
+SELECT * FROM p;
+SELECT * FROM c;
+DROP TABLE c, p;
+
+--echo # Keys of several columns, strings and other types
+CREATE TABLE p (a INT NOT NULL, b VARCHAR(10) NOT NULL, PRIMARY KEY (a, b));
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, a INT, b VARCHAR(30),
+  FOREIGN KEY (a, b) REFERENCES p (a, b));
+INSERT INTO p VALUES (1, 'one'), (2, 'two');
+INSERT INTO c VALUES (1, 1, 'one'), (2, 2, 'two  '), (3, NULL, 'none'), (4, 9, NULL);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (5, 1, 'two');
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (5, 1, 'ONE');
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (5, 1, 'a string that is too long');
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p WHERE a = 1;
+DELETE FROM c WHERE id = 2;
+DELETE FROM p WHERE a = 2;
+SELECT * FROM p;
+DROP TABLE c, p;
+CREATE TABLE p (d DATE NOT NULL PRIMARY KEY, n DATETIME(3) NOT NULL UNIQUE,
+  s CHAR(5) NOT NULL UNIQUE, u BIGINT UNSIGNED UNIQUE);
+CREATE TABLE c (d DATE, n DATETIME(3), s CHAR(8), u BIGINT UNSIGNED,
+  FOREIGN KEY (d) REFERENCES p (d), FOREIGN KEY (n) REFERENCES p (n),
+  FOREIGN KEY (s) REFERENCES p (s), FOREIGN KEY (u) REFERENCES p (u));
+INSERT INTO p VALUES
+  ('2026-01-01', '2026-01-01 10:00:00.001', 'ab', 18446744073709551615),
+  ('2026-01-02', '2026-01-02 10:00:00', 'cd', NULL);
+INSERT INTO c VALUES ('2026-01-01', '2026-01-01 10:00:00.001', 'ab', 18446744073709551615);
+INSERT INTO c VALUES (NULL, '2026-01-02 10:00:00', 'cd', NULL);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c (d) VALUES ('2026-01-03');
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c (n) VALUES ('2026-01-01 10:00:00.002');
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c (s) VALUES ('abc');
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c (u) VALUES (1);
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p WHERE s = 'ab';
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p WHERE s = 'cd';
+UPDATE c SET s = NULL WHERE s = 'cd';
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p WHERE s = 'cd';
+DELETE FROM c;
+--echo # a key that is NULL is not referenced by the rows that are NULL
+INSERT INTO c VALUES (NULL, NULL, NULL, NULL);
+DELETE FROM p;
+SELECT COUNT(*) FROM p;
+DROP TABLE c, p;
+
+--echo # Definitions that are refused
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, KEY (k));
+--error ER_FK_CANNOT_OPEN_PARENT
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES nothing (id));
+--error ER_FK_NO_UNIQUE_INDEX_PARENT
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p (k));
+--error ER_FK_INCOMPATIBLE_COLUMNS
+CREATE TABLE c (pid BIGINT, FOREIGN KEY (pid) REFERENCES p (id));
+--error ER_FOREIGN_KEY_ON_PARTITIONED
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p (id))
+  PARTITION BY HASH (pid) PARTITIONS 2;
+CREATE TABLE pi (id INT NOT NULL PRIMARY KEY) ENGINE = InnoDB;
+--error ER_FK_CANNOT_OPEN_PARENT
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES pi (id));
+DROP TABLE pi;
+
+--echo # ALTER TABLE: the copy checks the rows, without the checks the table
+--echo # is not copied
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT);
+INSERT INTO p VALUES (1, 1), (2, 2);
+INSERT INTO c VALUES (1, 1), (2, 99);
+--replace_regex /#sql-[0-9a-f_]+/#sql/
+--error ER_NO_REFERENCED_ROW_2
+ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (pid) REFERENCES p (id);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED_REASON
+ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (pid) REFERENCES p (id), ALGORITHM = INPLACE;
+DELETE FROM c WHERE id = 2;
+ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (pid) REFERENCES p (id);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (2, 99);
+ALTER TABLE c DROP FOREIGN KEY f, ALGORITHM = INPLACE;
+INSERT INTO c VALUES (2, 99);
+DELETE FROM c WHERE id = 2;
+SET foreign_key_checks = OFF;
+ALTER TABLE c ADD CONSTRAINT f2 FOREIGN KEY (pid) REFERENCES p (id), ALGORITHM = INPLACE;
+INSERT INTO c VALUES (3, 98);
+SET foreign_key_checks = ON;
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (2, 99);
+SHOW CREATE TABLE c;
+RENAME TABLE p TO p2;
+INSERT INTO c VALUES (4, 2);
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p2 WHERE id = 2;
+DROP TABLE c, p2;
+
+--echo # An index of the parent that is not UNIQUE
+SET restrict_fk_on_non_standard_key = OFF;
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, KEY (k));
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p (k));
+SET restrict_fk_on_non_standard_key = ON;
+INSERT INTO p VALUES (1, 1), (2, 1), (3, 3);
+INSERT INTO c VALUES (1);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (2);
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p WHERE k = 1;
+DELETE FROM p WHERE k = 3;
+DROP TABLE c, p;
+
+--echo # LOAD DATA, and many rows
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY);
+CREATE TABLE c (id INT NOT NULL, pid INT NOT NULL, FOREIGN KEY (pid) REFERENCES p (id));
+SET cte_max_recursion_depth = 100000;
+INSERT INTO p WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 1000) SELECT k FROM s;
+INSERT INTO c WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 50000)
+  SELECT k, 1 + k % 1000 FROM s;
+SELECT COUNT(*), COUNT(DISTINCT pid) FROM c;
+--let $f = $MYSQLTEST_VARDIR/tmp/fk_load.txt
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--eval SELECT id, pid FROM c INTO OUTFILE '$f'
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--eval LOAD DATA INFILE '$f' INTO TABLE c
+SELECT COUNT(*) FROM c;
+DELETE FROM c WHERE pid = 500;
+DELETE FROM p WHERE id = 500;
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--error ER_NO_REFERENCED_ROW_2
+--eval LOAD DATA INFILE '$f' INTO TABLE c
+SELECT COUNT(*) FROM c;
+--remove_file $f
+DROP TABLE c, p;
+USE test;
+DROP DATABASE fk;

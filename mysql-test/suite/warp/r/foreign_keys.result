@@ -1,0 +1,316 @@
+#
+# FOREIGN KEY of WARP tables: the server checks them, WARP answers
+# from the latest state of the tables (warp_fk.h)
+#
+SET default_storage_engine = WARP;
+CREATE DATABASE fk COLLATE utf8mb4_bin;
+USE fk;
+# The definition is kept
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, g INT);
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT, v INT,
+CONSTRAINT c_p FOREIGN KEY (pid) REFERENCES p (id));
+SHOW CREATE TABLE c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  `v` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `c_p` (`pid`),
+  CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)
+) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+SELECT constraint_name, constraint_type FROM information_schema.table_constraints
+WHERE table_schema = 'fk' AND table_name = 'c' ORDER BY 1;
+CONSTRAINT_NAME	CONSTRAINT_TYPE
+c_p	FOREIGN KEY
+PRIMARY	PRIMARY KEY
+# INSERT and UPDATE of the child
+INSERT INTO p VALUES (1, 10), (2, 20), (3, 30);
+INSERT INTO c VALUES (1, 1, 0), (2, 1, 0), (3, 2, 0), (4, NULL, 0);
+INSERT INTO c VALUES (5, 99, 0);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+INSERT INTO c VALUES (5, 1, 0), (6, 99, 0);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+INSERT INTO c SELECT 10 + id, id, 0 FROM (SELECT 1 AS id UNION ALL SELECT 77) d;
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+INSERT IGNORE INTO c VALUES (5, 3, 0), (6, 99, 0);
+Warnings:
+Warning	1452	Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+UPDATE c SET pid = 98 WHERE id = 1;
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+UPDATE c SET pid = 3 WHERE id = 1;
+UPDATE c SET v = v + 1;
+SELECT * FROM c ORDER BY id;
+id	pid	v
+1	3	1
+2	1	1
+3	2	1
+4	NULL	1
+5	3	1
+# DELETE and UPDATE of the parent
+DELETE FROM p WHERE id = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+UPDATE p SET id = 7 WHERE id = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+UPDATE p SET g = g + 1;
+DELETE FROM c WHERE id = 2;
+DELETE FROM p WHERE id = 1;
+UPDATE p SET id = 4 WHERE id = 2 AND NOT EXISTS (SELECT 1 FROM c WHERE pid = 2);
+SELECT * FROM p ORDER BY id;
+id	g
+2	21
+3	31
+# the key stays, the row is replaced
+REPLACE INTO p VALUES (3, 0);
+DROP TABLE p;
+ERROR HY000: Cannot drop table 'p' referenced by a foreign key constraint 'c_p' on table 'c'.
+TRUNCATE TABLE p;
+ERROR 42000: Cannot truncate a table referenced in a foreign key constraint (`fk`.`c`, CONSTRAINT `c_p`)
+# In a transaction: the changes of the transaction itself count
+BEGIN;
+INSERT INTO p VALUES (50, 0);
+INSERT INTO c VALUES (50, 50, 0);
+DELETE FROM p WHERE id = 50;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+DELETE FROM c WHERE id = 50;
+DELETE FROM p WHERE id = 50;
+INSERT INTO c VALUES (51, 50, 0);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+SAVEPOINT s;
+INSERT INTO p VALUES (51, 0);
+INSERT INTO c VALUES (51, 51, 0);
+ROLLBACK TO SAVEPOINT s;
+INSERT INTO c VALUES (51, 51, 0);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+COMMIT;
+SELECT COUNT(*) FROM c WHERE id >= 50;
+COUNT(*)
+0
+DROP TABLE c, p;
+# CASCADE and SET NULL, over two levels
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, g INT);
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT NOT NULL, note VARCHAR(20),
+FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE TABLE cc (id INT NOT NULL PRIMARY KEY, cid INT, note VARCHAR(20),
+FOREIGN KEY (cid) REFERENCES c (id) ON DELETE SET NULL);
+INSERT INTO p VALUES (1, 1), (2, 2), (3, 3);
+INSERT INTO c VALUES (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, 3, 'd');
+INSERT INTO cc VALUES (1, 1, 'x'), (2, 2, 'y'), (3, 3, 'z'), (4, 4, 'w');
+DELETE FROM p WHERE id = 1;
+UPDATE p SET id = 20 WHERE id = 2;
+SELECT * FROM p ORDER BY id;
+id	g
+3	3
+20	2
+SELECT * FROM c ORDER BY id;
+id	pid	note
+3	20	c
+4	3	d
+SELECT * FROM cc ORDER BY id;
+id	cid	note
+1	NULL	x
+2	NULL	y
+3	3	z
+4	4	w
+DELETE FROM p;
+SELECT COUNT(*) FROM c;
+COUNT(*)
+0
+SELECT * FROM cc ORDER BY id;
+id	cid	note
+1	NULL	x
+2	NULL	y
+3	NULL	z
+4	NULL	w
+DROP TABLE cc, c, p;
+# A table that references itself
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, pid INT,
+FOREIGN KEY (pid) REFERENCES t (id) ON DELETE CASCADE);
+INSERT INTO t VALUES (1, NULL), (2, 1), (3, 2), (4, 4);
+INSERT INTO t VALUES (5, 6), (6, NULL);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`t`, CONSTRAINT `t_fk_1` FOREIGN KEY (`pid`) REFERENCES `t` (`id`) ON DELETE CASCADE)
+DELETE FROM t WHERE id = 1;
+SELECT * FROM t ORDER BY id;
+id	pid
+4	4
+DROP TABLE t;
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, pid INT,
+FOREIGN KEY (pid) REFERENCES t (id));
+INSERT INTO t VALUES (1, NULL), (2, NULL);
+# row 2 becomes a child of row 1 before row 1 gets another key
+UPDATE t SET pid = IF(id = 2, 1, NULL), id = IF(id = 1, 11, id) ORDER BY id DESC;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`t`, CONSTRAINT `t_fk_1` FOREIGN KEY (`pid`) REFERENCES `t` (`id`))
+SELECT * FROM t ORDER BY id;
+id	pid
+1	NULL
+2	NULL
+UPDATE t SET id = id + 100 ORDER BY id DESC;
+SELECT * FROM t ORDER BY id;
+id	pid
+101	NULL
+102	NULL
+DROP TABLE t;
+# The rows of the statement are in the buffer of another handler
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY);
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT NOT NULL,
+FOREIGN KEY (pid) REFERENCES p (id));
+INSERT INTO p VALUES (1), (2);
+CREATE TRIGGER tr AFTER INSERT ON c FOR EACH ROW DELETE FROM p WHERE id = 1;
+INSERT INTO c VALUES (1, 1);
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+INSERT INTO c VALUES (2, 2);
+SELECT * FROM p;
+id
+2
+SELECT * FROM c;
+id	pid
+2	2
+DROP TABLE c, p;
+# Keys of several columns, strings and other types
+CREATE TABLE p (a INT NOT NULL, b VARCHAR(10) NOT NULL, PRIMARY KEY (a, b));
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, a INT, b VARCHAR(30),
+FOREIGN KEY (a, b) REFERENCES p (a, b));
+INSERT INTO p VALUES (1, 'one'), (2, 'two');
+INSERT INTO c VALUES (1, 1, 'one'), (2, 2, 'two  '), (3, NULL, 'none'), (4, 9, NULL);
+INSERT INTO c VALUES (5, 1, 'two');
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`a`, `b`) REFERENCES `p` (`a`, `b`))
+INSERT INTO c VALUES (5, 1, 'ONE');
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`a`, `b`) REFERENCES `p` (`a`, `b`))
+INSERT INTO c VALUES (5, 1, 'a string that is too long');
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`a`, `b`) REFERENCES `p` (`a`, `b`))
+DELETE FROM p WHERE a = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`a`, `b`) REFERENCES `p` (`a`, `b`))
+DELETE FROM c WHERE id = 2;
+DELETE FROM p WHERE a = 2;
+SELECT * FROM p;
+a	b
+1	one
+DROP TABLE c, p;
+CREATE TABLE p (d DATE NOT NULL PRIMARY KEY, n DATETIME(3) NOT NULL UNIQUE,
+s CHAR(5) NOT NULL UNIQUE, u BIGINT UNSIGNED UNIQUE);
+CREATE TABLE c (d DATE, n DATETIME(3), s CHAR(8), u BIGINT UNSIGNED,
+FOREIGN KEY (d) REFERENCES p (d), FOREIGN KEY (n) REFERENCES p (n),
+FOREIGN KEY (s) REFERENCES p (s), FOREIGN KEY (u) REFERENCES p (u));
+INSERT INTO p VALUES
+('2026-01-01', '2026-01-01 10:00:00.001', 'ab', 18446744073709551615),
+('2026-01-02', '2026-01-02 10:00:00', 'cd', NULL);
+INSERT INTO c VALUES ('2026-01-01', '2026-01-01 10:00:00.001', 'ab', 18446744073709551615);
+INSERT INTO c VALUES (NULL, '2026-01-02 10:00:00', 'cd', NULL);
+INSERT INTO c (d) VALUES ('2026-01-03');
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`d`) REFERENCES `p` (`d`))
+INSERT INTO c (n) VALUES ('2026-01-01 10:00:00.002');
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_2` FOREIGN KEY (`n`) REFERENCES `p` (`n`))
+INSERT INTO c (s) VALUES ('abc');
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_3` FOREIGN KEY (`s`) REFERENCES `p` (`s`))
+INSERT INTO c (u) VALUES (1);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_4` FOREIGN KEY (`u`) REFERENCES `p` (`u`))
+DELETE FROM p WHERE s = 'ab';
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`d`) REFERENCES `p` (`d`))
+DELETE FROM p WHERE s = 'cd';
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_2` FOREIGN KEY (`n`) REFERENCES `p` (`n`))
+UPDATE c SET s = NULL WHERE s = 'cd';
+DELETE FROM p WHERE s = 'cd';
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_2` FOREIGN KEY (`n`) REFERENCES `p` (`n`))
+DELETE FROM c;
+# a key that is NULL is not referenced by the rows that are NULL
+INSERT INTO c VALUES (NULL, NULL, NULL, NULL);
+DELETE FROM p;
+SELECT COUNT(*) FROM p;
+COUNT(*)
+0
+DROP TABLE c, p;
+# Definitions that are refused
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, KEY (k));
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES nothing (id));
+ERROR HY000: Failed to open the referenced table 'nothing'
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p (k));
+ERROR HY000: Failed to add the foreign key constraint. Missing unique key for constraint 'c_fk_1' in the referenced table 'p'
+CREATE TABLE c (pid BIGINT, FOREIGN KEY (pid) REFERENCES p (id));
+ERROR HY000: Referencing column 'pid' and referenced column 'id' in foreign key constraint 'c_fk_1' are incompatible.
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p (id))
+PARTITION BY HASH (pid) PARTITIONS 2;
+ERROR HY000: Foreign keys are not yet supported in conjunction with partitioning
+CREATE TABLE pi (id INT NOT NULL PRIMARY KEY) ENGINE = InnoDB;
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES pi (id));
+ERROR HY000: Failed to open the referenced table 'pi'
+DROP TABLE pi;
+# ALTER TABLE: the copy checks the rows, without the checks the table
+# is not copied
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT);
+INSERT INTO p VALUES (1, 1), (2, 2);
+INSERT INTO c VALUES (1, 1), (2, 99);
+ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (pid) REFERENCES p (id);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`#sql`, CONSTRAINT `f` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (pid) REFERENCES p (id), ALGORITHM = INPLACE;
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: Adding foreign keys needs foreign_key_checks=OFF. Try ALGORITHM=COPY.
+DELETE FROM c WHERE id = 2;
+ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (pid) REFERENCES p (id);
+INSERT INTO c VALUES (2, 99);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `f` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+ALTER TABLE c DROP FOREIGN KEY f, ALGORITHM = INPLACE;
+INSERT INTO c VALUES (2, 99);
+DELETE FROM c WHERE id = 2;
+SET foreign_key_checks = OFF;
+ALTER TABLE c ADD CONSTRAINT f2 FOREIGN KEY (pid) REFERENCES p (id), ALGORITHM = INPLACE;
+INSERT INTO c VALUES (3, 98);
+SET foreign_key_checks = ON;
+INSERT INTO c VALUES (2, 99);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `f2` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+SHOW CREATE TABLE c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `id` int NOT NULL,
+  `pid` int DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `f2` (`pid`),
+  CONSTRAINT `f2` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)
+) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+RENAME TABLE p TO p2;
+INSERT INTO c VALUES (4, 2);
+DELETE FROM p2 WHERE id = 2;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `f2` FOREIGN KEY (`pid`) REFERENCES `p2` (`id`))
+DROP TABLE c, p2;
+# An index of the parent that is not UNIQUE
+SET restrict_fk_on_non_standard_key = OFF;
+Warnings:
+Warning	4166	'restrict_fk_on_non_standard_key' is deprecated and will be removed in a future release. Foreign key referring to non-unique or partial keys is unsafe and may break replication.
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, k INT, KEY (k));
+CREATE TABLE c (pid INT, FOREIGN KEY (pid) REFERENCES p (k));
+Warnings:
+Warning	6124	Foreign key 'c_fk_1' refers to non-unique key or partial key. This is deprecated and will be removed in a future release.
+SET restrict_fk_on_non_standard_key = ON;
+Warnings:
+Warning	1681	'restrict_fk_on_non_standard_key' is deprecated and will be removed in a future release.
+INSERT INTO p VALUES (1, 1), (2, 1), (3, 3);
+INSERT INTO c VALUES (1);
+INSERT INTO c VALUES (2);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`k`))
+DELETE FROM p WHERE k = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`k`))
+DELETE FROM p WHERE k = 3;
+DROP TABLE c, p;
+# LOAD DATA, and many rows
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY);
+CREATE TABLE c (id INT NOT NULL, pid INT NOT NULL, FOREIGN KEY (pid) REFERENCES p (id));
+SET cte_max_recursion_depth = 100000;
+INSERT INTO p WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 1000) SELECT k FROM s;
+INSERT INTO c WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 50000)
+SELECT k, 1 + k % 1000 FROM s;
+SELECT COUNT(*), COUNT(DISTINCT pid) FROM c;
+COUNT(*)	COUNT(DISTINCT pid)
+50000	1000
+SELECT id, pid FROM c INTO OUTFILE 'VARDIR/tmp/fk_load.txt';
+LOAD DATA INFILE 'VARDIR/tmp/fk_load.txt' INTO TABLE c;
+SELECT COUNT(*) FROM c;
+COUNT(*)
+100000
+DELETE FROM c WHERE pid = 500;
+DELETE FROM p WHERE id = 500;
+LOAD DATA INFILE 'VARDIR/tmp/fk_load.txt' INTO TABLE c;
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`fk`.`c`, CONSTRAINT `c_fk_1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+SELECT COUNT(*) FROM c;
+COUNT(*)
+99900
+DROP TABLE c, p;
+USE test;
+DROP DATABASE fk;
