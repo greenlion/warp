@@ -1741,7 +1741,10 @@ bool Daemon::exec_rows_on(THD *session, const std::string &sql,
   not (InnoDB reads it with shared locks at REPEATABLE READ).  Every value
   travels as the hexadecimal form of its text (numbers and dates) or of its
   bytes (strings), so nothing has to be escaped and no result column is a
-  number (see the note at exec()).
+  number (see the note at exec()).  The first character says what the bytes
+  are: 'u' for text in utf8mb4 (also strings of the character
+  sets whose characters have two or four bytes: the column of a WARP view
+  has another one), 'b' for bytes of the character set of the column.
 
   @param select       the query; it must have `columns` columns
   @param insert_head  "INSERT INTO t (c, ...) VALUES "
@@ -1751,7 +1754,10 @@ std::string Daemon::hex_select(const std::string &select, size_t columns) {
   std::string names;
   for (size_t i = 0; i < columns; i++) {
     const std::string name = "`mvc" + std::to_string(i) + "`";
-    sql += std::string(i ? ", " : "") + "HEX(CAST(" + name + " AS BINARY))";
+    sql += std::string(i ? ", " : "") + "IF(CHARSET(" + name +
+           ") IN ('utf8mb4', 'utf16', 'utf16le', 'utf32', 'ucs2'), "
+           "CONCAT('u', HEX(CONVERT(" + name + " USING utf8mb4))), "
+           "CONCAT('b', HEX(CAST(" + name + " AS BINARY))))";
     names += std::string(i ? ", " : "") + name;
   }
   sql += " FROM (" + select + ") AS `mvx` (" + names + ")";
@@ -1778,7 +1784,9 @@ bool Daemon::insert_rows(const std::vector<Result_row> &rows,
       if (row[i].first)
         insert += "NULL";
       else
-        insert += "_binary X'" + row[i].second + "'";
+        insert.append(row[i].second[0] == 'u' ? "_utf8mb4 X'" : "_binary X'")
+            .append(row[i].second, 1, std::string::npos)
+            .append("'");
     }
     insert.push_back(')');
     if (++pending == chunk) {

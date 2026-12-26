@@ -953,25 +953,6 @@ bool check_resolved_query(Query_block *qb, Mview_analysis *analysis) {
 /* Column definitions                                                  */
 /* ------------------------------------------------------------------ */
 
-/**
-  The collation of a string column of a WARP table: WARP stores only binary
-  strings, strings of utf8mb3 and utf8mb4, and strings of binary and case
-  sensitive collations of the other character sets without NUL bytes (see
-  warp_collation_supported in ha_warp.cc).
-*/
-const CHARSET_INFO *warp_collation(const CHARSET_INFO *cs) {
-  if (cs == &my_charset_bin) return cs;
-  if (strcmp(cs->csname, "utf8mb4") == 0 || strcmp(cs->csname, "utf8mb3") == 0)
-    return cs;
-  if (cs->mbminlen == 1) {
-    if ((cs->state & (MY_CS_BINSORT | MY_CS_CSSORT)) != 0) return cs;
-    const CHARSET_INFO *bin =
-        get_charset_by_csname(cs->csname, MY_CS_BINSORT, MYF(0));
-    if (bin != nullptr) return bin;
-  }
-  return &my_charset_utf8mb4_bin;
-}
-
 bool is_string_type(const Field *field) {
   switch (field->real_type()) {
     case MYSQL_TYPE_VARCHAR:
@@ -987,6 +968,51 @@ bool is_string_type(const Field *field) {
     default:
       return false;
   }
+}
+
+/**
+  The collation of a string column of a WARP table: WARP stores only binary
+  strings, strings of utf8mb3 and utf8mb4, and strings of binary and case
+  sensitive collations of the other character sets without NUL bytes (see
+  warp_collation_supported in ha_warp.cc).
+*/
+const CHARSET_INFO *warp_collation(const CHARSET_INFO *cs) {
+  if (cs == &my_charset_bin) return cs;
+  if (strcmp(cs->csname, "utf8mb4") == 0 || strcmp(cs->csname, "utf8mb3") == 0)
+    return cs;
+  if (cs->mbminlen == 1) {
+    if ((cs->state & (MY_CS_BINSORT | MY_CS_CSSORT)) != 0) return cs;
+    const CHARSET_INFO *bin =
+        get_charset_by_csname(cs->csname, MY_CS_BINSORT, MYF(0));
+    if (bin != nullptr) return bin;
+  } else {
+    /* utf16_general_ci: utf8mb4_general_ci */
+    const std::string name = std::string("utf8mb4") +
+                             (cs->m_coll_name + strlen(cs->csname));
+    const CHARSET_INFO *same = get_charset_by_name(name.c_str(), MYF(0));
+    if (same != nullptr) return same;
+  }
+  return &my_charset_utf8mb4_bin;
+}
+
+/** Do two values that are equal in the column of the base table differ in
+    the column of a WARP view? */
+bool warp_collation_differs(const Field *field) {
+  if (!is_string_type(field) || !field->has_charset()) return false;
+  const CHARSET_INFO *cs = field->charset();
+  const CHARSET_INFO *stored = warp_collation(cs);
+  return stored != cs && (cs->state & MY_CS_BINSORT) == 0 &&
+         (stored->state & MY_CS_BINSORT) != 0;
+}
+
+/** The maintenance finds rows by the values of the column in the view: see
+    Mview_def::manual_only. */
+void manual_only_collation(const Field *field, const char *what,
+                           Mview_def *def) {
+  def->manual_only = std::string(what) + " of the collation " +
+                     field->charset()->m_coll_name +
+                     " in a SYNCHRONOUS view of the WARP engine (use CONVERT("
+                     "... USING utf8mb4), ENGINE=InnoDB or REFRESH MANUAL)";
 }
 
 /** "type [CHARACTER SET cs COLLATE cl]" of a column that holds the values
@@ -1091,6 +1117,13 @@ std::string print_item(THD *thd, const Item *item,
   StringBuffer<512> buffer(sql_text_charset);
   item->print(thd, &buffer, type);
   return std::string(buffer.ptr(), buffer.length());
+}
+
+/** The text of a FLOAT has 6 digits, fewer than the value: the maintenance,
+    which moves values as text, reads them as DOUBLE. */
+std::string exact_sql(const Field *field, const std::string &sql) {
+  if (field->type() != MYSQL_TYPE_FLOAT) return sql;
+  return "cast(" + sql + " as double)";
 }
 
 /** The names of the user columns: the column list of the statement, or the
@@ -1378,6 +1411,10 @@ bool build_join_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
     std::vector<std::string> index_columns;
     for (size_t part = 0; part < key_fields.size(); part++) {
       const Field *field = key_fields[part];
+      if (warp && kind == Mview_key_kind::COLUMNS &&
+          warp_collation_differs(field))
+        manual_only_collation(
+            field, "a table without a PRIMARY KEY that has a column", def);
       const std::string type = column_type(field, warp);
       std::string key_column;
       for (const Plain_column &plain : plain_columns) {
@@ -1609,9 +1646,14 @@ class Aggregate_builder {
         Field *field = result_field(m_thd, sum, m_tmp_table);
         if (field == nullptr) return nullptr;
         const bool is_min = sum->sum_func() == Item_sum::MIN_FUNC;
+        /* the column would compare the values in another way */
+        if (m_warp && warp_collation_differs(field)) break;
+        /* the text of a JSON value compares in another way */
+        if (field->type() == MYSQL_TYPE_JSON) break;
+        const std::string value_sql = exact_sql(field, arg_sql);
         return sql_item(quote(column(state(
-            is_min ? Mview_agg_state::MIN : Mview_agg_state::MAX, arg_sql,
-            std::string(is_min ? "min(" : "max(") + arg_sql + ")",
+            is_min ? Mview_agg_state::MIN : Mview_agg_state::MAX, value_sql,
+            std::string(is_min ? "min(" : "max(") + value_sql + ")",
             column_type(field, m_warp), -1))));
       }
       case Item_sum::STD_FUNC:
@@ -1659,7 +1701,10 @@ class Aggregate_builder {
     Field *field = result_field(m_thd, sum, m_tmp_table);
     if (field == nullptr) return nullptr;
     return sql_item(quote(column(state(Mview_agg_state::RECOMPUTE, arg_sql,
-                                       full_sql, column_type(field, m_warp),
+                                       field->type() == MYSQL_TYPE_JSON
+                                           ? "cast(" + full_sql + " as char)"
+                                           : exact_sql(field, full_sql),
+                                       column_type(field, m_warp),
                                        -1))));
   }
 
@@ -1700,7 +1745,10 @@ bool build_aggregate_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
         std::string(MVIEW_INTERNAL_PREFIX) + "g" + std::to_string(i);
     Field *field = result_field(thd, group_items[i], &tmp_table);
     if (field == nullptr) return true;
-    def->group_exprs.push_back(print_item(thd, group_items[i]));
+    if (warp && warp_collation_differs(field))
+      manual_only_collation(field, "GROUP BY or DISTINCT of a string", def);
+    def->group_exprs.push_back(
+        exact_sql(field, print_item(thd, group_items[i])));
     def->view_group_columns.push_back(name);
     build->column_definitions.push_back(
         column_definition(name, column_type(field, warp), true));
@@ -3004,6 +3052,9 @@ bool create_mview(THD *thd, Table_ref *view,
   }
 
   if (analyse_definition(thd, view, warp, &def, &build, context)) return true;
+  if (def.refresh_mode == Mview_refresh_mode::SYNCHRONOUS &&
+      !def.manual_only.empty())
+    return unsupported(def.manual_only.c_str());
 
   /* The definition as the user wrote it, more or less: the definitions of
      the hidden views in the place of their tables. */
@@ -3375,6 +3426,19 @@ bool Sql_cmd_alter_mview::execute(THD *thd) {
     return true;
   if (!is_mview) return not_a_mview(db, name);
   if (is_internal(def, context)) return true;
+
+  if (m_mode == Mview_refresh_mode::SYNCHRONOUS) {
+    if (!def.manual_only.empty()) return unsupported(def.manual_only.c_str());
+    for (const std::string &hidden : def.hidden_views) {
+      Mview_def source;
+      std::vector<std::string> columns;
+      if (load_definition(thd, db, hidden.c_str(), &exists, &is_mview, &source,
+                          &columns))
+        return true;
+      if (is_mview && !source.manual_only.empty())
+        return unsupported(source.manual_only.c_str());
+    }
+  }
 
   def.refresh_mode = m_mode;
   def.epoch = next_epoch(def.epoch);

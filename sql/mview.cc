@@ -258,6 +258,7 @@ std::string mview_def_to_json(const Mview_def &def,
   w.Bool(def.time_zone_dependent);
   if (!def.owner.empty()) put(&w, "owner", def.owner);
   if (!def.hidden_views.empty()) put(&w, "hidden_views", def.hidden_views);
+  if (!def.manual_only.empty()) put(&w, "manual_only", def.manual_only);
   if (def.unfilled) {
     w.Key("unfilled");
     w.Bool(true);
@@ -364,6 +365,7 @@ bool mview_def_from_dd(const char *db, const dd::Abstract_table &table,
   /* a view with common table expressions or derived tables */
   (void)get(doc, "owner", &def->owner);
   (void)get(doc, "hidden_views", &def->hidden_views);
+  (void)get(doc, "manual_only", &def->manual_only);
   (void)get(doc, "unfilled", &def->unfilled);
   (void)get(doc, "writers_file", &def->writers_file);
   {
