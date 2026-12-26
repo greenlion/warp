@@ -62,7 +62,7 @@ class ha_warp_part : public handler,
   const char *table_type() const override { return "WARP"; }
   Table_flags table_flags() const override;
   ulong index_flags(uint, uint, bool) const override {
-    return HA_READ_NEXT | HA_READ_RANGE;
+    return HA_READ_NEXT | HA_READ_RANGE | HA_KEY_SCAN_NOT_ROR;
   }
   uint max_supported_record_length() const override {
     return HA_MAX_REC_LENGTH;

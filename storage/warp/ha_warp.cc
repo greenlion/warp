@@ -6554,7 +6554,11 @@ ha_rows ha_warp::records_in_range(uint idxno, key_range *min_key,
   }
   try {
     warp_table_read_lock data_lock(share->data_dir_name);
-    const uint64_t rows = warp_table_estimate(share->data_dir_name, where);
+    uint64_t rows = warp_table_estimate(share->data_dir_name, where);
+    /* not more than the table has: the optimizer takes an OR of two such
+       ranges for one that has no rows */
+    rows = std::min(rows, warp_table_estimate(share->data_dir_name, ""));
+    if(stats.records > 0) rows = std::min(rows, (uint64_t)stats.records);
     return rows > 0 ? rows : 1;
   } catch(...) {
     return HA_POS_ERROR;
@@ -6589,7 +6593,16 @@ static handler *warp_create_handler(handlerton *hton, TABLE_SHARE *table,
   return new (mem_root) ha_warp(hton, table);
 }
 
-static void warp_push_table_conditions(THD *thd, TABLE *table,
+/* Does the access path find row ids with several scans, and read the rows by
+   them?  The scans have other handlers than the table, and nothing evaluates a
+   pushed condition for a row that is read by its id: MySQL evaluates the
+   conditions. */
+static bool warp_reads_by_rowid(const AccessPath *path) {
+  return path->type == AccessPath::INDEX_MERGE || path->type == AccessPath::ROWID_INTERSECTION ||
+         path->type == AccessPath::ROWID_UNION;
+}
+
+static void warp_push_table_conditions(THD *thd, TABLE *table, bool by_rowid,
                                        AccessPath *filter, const JOIN *join) {
   // we can't do pushdown to non-WARP tables.
   ha_warp *ha = dynamic_cast<ha_warp *>(table->file);
@@ -6609,6 +6622,7 @@ static void warp_push_table_conditions(THD *thd, TABLE *table,
   ha->par_agg.reset();
   ha->pj_follower.reset();
   if (part_ha != nullptr) part_ha->set_pushed_condition("");
+  if (by_rowid) return;
 
   const Item *cond = (filter != nullptr) ? filter->filter().condition : nullptr;
   if (cond == nullptr && join->where_cond == nullptr) return;
@@ -7276,14 +7290,14 @@ int warp_push_to_engine(THD *thd, AccessPath *root_path, JOIN *join) {
       AccessPath *child = subpath->filter().child;
       TABLE *table = GetBasicTable(child);
       if (table != nullptr) {
-        warp_push_table_conditions(thd, table, subpath, join_arg);
+        warp_push_table_conditions(thd, table, warp_reads_by_rowid(child), subpath, join_arg);
         return true;  // child is a plain table access, nothing more to walk
       }
       return false;
     }
     TABLE *table = GetBasicTable(subpath);
     if (table != nullptr) {
-      warp_push_table_conditions(thd, table, nullptr, join_arg);
+      warp_push_table_conditions(thd, table, warp_reads_by_rowid(subpath), nullptr, join_arg);
       return true;
     }
     return false;

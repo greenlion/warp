@@ -166,6 +166,13 @@
   `IN` and `BETWEEN` with a zero date or a very early date together with a later
   one; and `IN` with an invalid date string and an expression lost rows with a
   zero date.
+- **Index merge** (`i1 = 1 OR i2 = 3` with an index on each column, chosen with
+  `FORCE INDEX`, a hint or a low `warp_index_min_rows`): the other conditions of
+  the `WHERE` clause were not evaluated, and a multi-table `DELETE` removed rows
+  that did not match them; after an `UPDATE` or a purge rows were returned
+  twice, or were missing when both conditions had to be true; and with small
+  tables no rows were found at all. Foreign keys with the same name in two
+  databases do not wait for each other any more.
 - **Memory that was never released**: the inner table of a nested loop join, and
   a table of a derived table or subquery that is computed for every outer row,
   lost the partition list of every scan but the last. A join of tables of 2000
