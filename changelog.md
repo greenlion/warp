@@ -21,7 +21,8 @@
   memory outside of the FastBit cache has grown by more than a quarter of
   `warp_cache_size` (and more than 1 GB). A view of 364 million rows built with
   a cache of 20 GB leaves the server with 17 GB of private memory instead of
-  30 GB. The 13 rewritten SSB queries take about 7% longer with a warm cache.
+  30 GB. The 13 rewritten SSB queries with a warm cache took 64.5 s instead of
+  63.4 s, which is within the variation between runs.
   Status variables: `Warp_memory_releases`, `Warp_memory_released_bytes` and
   `Warp_memory_release_microseconds`.
 - **Skip indexes**: the metadata of a partition has the smallest and the
