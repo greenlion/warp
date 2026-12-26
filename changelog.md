@@ -170,6 +170,8 @@
   that are the text of a view with another `sql_mode` or a temporary table. In
   a `REPEATABLE READ` transaction a view is used only if it has what the
   snapshot has. Privileges are those of the statement that is rewritten.
+- Materialized views: `TIMESTAMP'...'` in the query crashed the server, and
+  `DROP` or `ALTER TABLE` during `CREATE MATERIALIZED VIEW` could wait for ever.
 - A join whose condition is pushed down lost rows if a key of the smaller table was not unique, and compared signed with unsigned keys wrongly.
 - A row that a rolled back transaction had changed could be seen twice, or be reported as a duplicate key, when it was changed again while another transaction was open.
 - Parallel aggregation: MIN and MAX of a DECIMAL without values returned 0 instead of NULL, COUNT(NULL) counted the rows, and COUNT and AVG were wrong with a subquery in the select list. HAVING with DOUBLE(M,D) and with large unsigned constants, div_precision_increment above 27 and PAD_CHAR_TO_FULL_LENGTH are handled.

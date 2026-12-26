@@ -1,0 +1,40 @@
+--echo #
+--echo # DROP MATERIALIZED VIEW, and ALTER TABLE of the base table, while
+--echo # CREATE MATERIALIZED VIEW fills the view with several sessions: they
+--echo # wait for each other in turn, not in a circle.
+--echo #
+--source include/count_sessions.inc
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT) ENGINE=InnoDB;
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO t WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 40000) SELECT k, k % 7, k FROM s;
+--connect (con1, localhost, root)
+SET SESSION lock_wait_timeout = 15;
+--connection default
+SET SESSION lock_wait_timeout = 15;
+--echo # 40 rounds: the second statement starts at another moment every time
+--disable_query_log
+--disable_warnings
+--let $i = 40
+while ($i)
+{
+  --let $statement = `SELECT IF($i % 2, 'DROP MATERIALIZED VIEW IF EXISTS v', 'ALTER TABLE t COMMENT = "$i"')`
+  --let $delay = `SELECT 0.006 * ($i % 20)`
+  --connection con1
+  --send CREATE MATERIALIZED VIEW v REFRESH MANUAL AS SELECT id, a, b FROM t WHERE b > 0
+  --connection default
+  --sleep $delay
+  eval $statement;
+  --connection con1
+  --reap
+  --connection default
+  DROP MATERIALIZED VIEW IF EXISTS v;
+  --dec $i
+}
+--enable_warnings
+--enable_query_log
+SHOW TABLES;
+--connection con1
+--disconnect con1
+--connection default
+DROP TABLE t;
+--source include/wait_until_count_sessions.inc

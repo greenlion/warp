@@ -1970,6 +1970,15 @@ struct Populate_work {
   /// anything; the caller lets writers in when no session is pending.
   bool snapshot{false};
   size_t snapshots_pending{0};
+  /**
+    The metadata locks of the statement on the view and its tables.  Each
+    session gets its own from them (MDL_context::clone_ticket) before it
+    fills anything: a lock that it had to ask for would wait behind a DROP or
+    an ALTER of another session, which waits for the statement, which waits
+    for the sessions.
+  */
+  std::vector<std::pair<MDL_ticket *, enum_mdl_type>> locks;
+  size_t locks_pending{0};
   std::atomic<size_t> next{0};
   std::atomic<bool> stop{false};
 
@@ -2033,6 +2042,20 @@ void destroy_populate_session(THD *thd) {
   delete thd;
 }
 
+/** The locks of the statement for a session that fills the view. */
+bool clone_locks(THD *thd, const Populate_work &work,
+                 std::vector<MDL_ticket *> *tickets) {
+  for (const auto &lock : work.locks) {
+    MDL_request request;
+    MDL_REQUEST_INIT_BY_KEY(&request, lock.first->get_key(), lock.second,
+                            MDL_EXPLICIT);
+    request.ticket = lock.first;
+    if (thd->mdl_context.clone_ticket(&request)) return true;
+    tickets->push_back(request.ticket);
+  }
+  return false;
+}
+
 /** A thread that fills ranges until there are none left, then waits for
     the decision to commit or roll back. */
 void populate_worker(Populate_work *work) {
@@ -2047,6 +2070,16 @@ void populate_worker(Populate_work *work) {
     work->sessions.push_back(thd);
   }
   bool failed = thd == nullptr;
+  std::vector<MDL_ticket *> tickets;
+  if (thd != nullptr && clone_locks(thd, *work, &tickets)) {
+    failed = true;
+    work->fail(thd);
+  }
+  {
+    std::lock_guard<std::mutex> guard(work->mutex);
+    work->locks_pending--;
+    work->changed.notify_all();
+  }
   if (thd != nullptr) {
     Internal_session session(thd);
     thd->variables.sortbuff_size = work->sort_buffer_size;
@@ -2080,6 +2113,7 @@ void populate_worker(Populate_work *work) {
     }
     const bool commit = work->decision > 0 && !failed;
     if (commit_or_rollback(thd, !commit) && commit) work->fail(thd);
+    for (MDL_ticket *ticket : tickets) thd->mdl_context.release_lock(ticket);
   } else {
     std::lock_guard<std::mutex> guard(work->mutex);
     work->running--;
@@ -2132,7 +2166,11 @@ bool populate_parallel(Internal_session *session, const Mview_def &def,
   work.snapshot = snapshot;
   work.snapshots_pending = snapshot ? workers : 0;
 
-  ticket->downgrade_lock(MDL_SHARED_UPGRADABLE);
+  work.locks.emplace_back(ticket, MDL_SHARED_WRITE);
+  for (const Mview_table &t : def.tables)
+    if (MDL_ticket *base = locks->find(t.db, t.table))
+      work.locks.emplace_back(base, MDL_SHARED_READ);
+  work.locks_pending = workers;
   static PSI_stage_info stage_filling = {0, "filling materialized view", 0,
                                          PSI_DOCUMENT_ME};
   THD_STAGE_INFO(thd, stage_filling);
@@ -2147,7 +2185,13 @@ bool populate_parallel(Internal_session *session, const Mview_def &def,
     std::lock_guard<std::mutex> guard(work.mutex);
     work.running -= workers - pool.size();
     if (snapshot) work.snapshots_pending -= workers - pool.size();
+    work.locks_pending -= workers - pool.size();
   }
+  {
+    std::unique_lock<std::mutex> guard(work.mutex);
+    work.changed.wait(guard, [&work] { return work.locks_pending == 0; });
+  }
+  ticket->downgrade_lock(MDL_SHARED_UPGRADABLE);
   if (snapshot) {
     /* every session has its snapshot, as of the same moment: the base
        tables are still locked.  Writers may go on now. */

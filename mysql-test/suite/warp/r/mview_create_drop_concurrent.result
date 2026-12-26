@@ -1,0 +1,15 @@
+#
+# DROP MATERIALIZED VIEW, and ALTER TABLE of the base table, while
+# CREATE MATERIALIZED VIEW fills the view with several sessions: they
+# wait for each other in turn, not in a circle.
+#
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT) ENGINE=InnoDB;
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO t WITH RECURSIVE s (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM s WHERE k < 40000) SELECT k, k % 7, k FROM s;
+SET SESSION lock_wait_timeout = 15;
+SET SESSION lock_wait_timeout = 15;
+# 40 rounds: the second statement starts at another moment every time
+SHOW TABLES;
+Tables_in_test
+t
+DROP TABLE t;
