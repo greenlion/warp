@@ -1,0 +1,55 @@
+#
+# A SYNCHRONOUS view answers a query only if it has what the query
+# would see: in a REPEATABLE READ transaction, the snapshot of the
+# transaction; never the changes that the transaction has made itself.
+#
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3);
+CREATE MATERIALIZED VIEW g ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT a, COUNT(*) AS n, SUM(b) AS s FROM t GROUP BY a;
+LOCK TABLES g READ;
+# the view does not have the row yet
+INSERT INTO t VALUES (10, 5, 5);
+START TRANSACTION;
+SELECT a, COUNT(*), SUM(b) FROM t GROUP BY a;
+a	COUNT(*)	SUM(b)
+1	2	3
+2	1	3
+5	1	5
+UNLOCK TABLES;
+INSERT INTO t VALUES (11, 6, 6);
+# the view has more than the snapshot
+SELECT a, COUNT(*), SUM(b) FROM t GROUP BY a;
+a	COUNT(*)	SUM(b)
+1	2	3
+2	1	3
+5	1	5
+COMMIT;
+SELECT a, COUNT(*), SUM(b) FROM t GROUP BY a;
+a	COUNT(*)	SUM(b)
+1	2	3
+2	1	3
+5	1	5
+6	1	6
+Note	1105	Query 'SELECT a, COUNT(*), SUM(b) FROM t GROUP BY a' rewritten to 'SELECT `g`.`mv$g0` AS `a`, `g`.`mv$count` AS `COUNT(*)`, `g`.`mv$s1` AS `SUM(b)` FROM `test`.`g` `g`' by a query rewrite plugin
+Warnings:
+# the changes of the transaction itself
+BEGIN;
+INSERT INTO t VALUES (100, 9, 9);
+SELECT a, COUNT(*), SUM(b) FROM t GROUP BY a;
+a	COUNT(*)	SUM(b)
+1	2	3
+2	1	3
+5	1	5
+6	1	6
+9	1	9
+ROLLBACK;
+SELECT a, COUNT(*), SUM(b) FROM t GROUP BY a;
+a	COUNT(*)	SUM(b)
+1	2	3
+2	1	3
+5	1	5
+6	1	6
+Note	1105	Query 'SELECT a, COUNT(*), SUM(b) FROM t GROUP BY a' rewritten to 'SELECT `g`.`mv$g0` AS `a`, `g`.`mv$count` AS `COUNT(*)`, `g`.`mv$s1` AS `SUM(b)` FROM `test`.`g` `g`' by a query rewrite plugin
+Warnings:
+DROP MATERIALIZED VIEW g;
+DROP TABLE t;

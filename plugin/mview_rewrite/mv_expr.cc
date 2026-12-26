@@ -166,6 +166,13 @@ bool equivalence_compatible(const Column_info &a, const Column_info &b) {
   return true;
 }
 
+bool equal_is_identical(const Column_info &column) {
+  if (column.tclass != Type_class::STRING) return true;
+  if (column.charset == &my_charset_bin) return true;
+  return (column.charset->state & MY_CS_BINSORT) != 0 &&
+         column.charset->pad_attribute == NO_PAD;
+}
+
 /* ------------------------------------------------------------------ */
 /* Building expressions                                                */
 /* ------------------------------------------------------------------ */
@@ -181,7 +188,9 @@ bool banned_function(const char *name) {
       "benchmark",      "last_insert_id",    "found_rows",
       "row_count",      "master_pos_wait",   "source_pos_wait",
       "wait_for_executed_gtid_set", "wait_until_sql_thread_after_gtids",
-      "nextval",        "setval",            "lastval"};
+      "nextval",        "setval",            "lastval",
+      /* CHAR(n USING charset) is printed without the character set */
+      "char"};
   for (const char *b : banned)
     if (my_strcasecmp(system_charset_info, name, b) == 0) return true;
   return false;
@@ -830,6 +839,9 @@ bool make_block(THD *thd, Query_block *qb, Catalog *catalog, bool view,
     return true;
   for (const Expr_ptr &h : block->having)
     block->has_agg = block->has_agg || h->has_agg;
+  /* it filters the rows, by the select list */
+  if (!block->having.empty() && block->group.empty() && !block->has_agg)
+    return builder.fail("HAVING without GROUP BY and aggregate functions");
 
   /* ORDER BY */
   for (ORDER *ord = qb->order_list.first; ord != nullptr; ord = ord->next) {
