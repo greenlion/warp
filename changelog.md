@@ -125,6 +125,12 @@
 
 ### Bug fixes
 
+- **`ENUM` columns read as empty strings**: when the FastBit cache was full
+  while the dictionary and the bitmaps of an `ENUM` column were made, the values
+  that could not be read were taken to be empty strings, and the files gave
+  wrong results from then on. A small buffer is always available now, nothing is
+  written when a column can not be read, and files that were written like that
+  are found and made again.
 - **A statement that changes data does not fail because `warp_cache_size` is
   small**: `INSERT`, `LOAD DATA`, `UPDATE`, `DELETE`, `ALTER TABLE` and the
   creation and maintenance of materialized views ended with "Out of memory"
