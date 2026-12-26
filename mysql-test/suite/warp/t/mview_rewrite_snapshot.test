@@ -1,0 +1,48 @@
+--echo #
+--echo # A SYNCHRONOUS view answers a query only if it has what the query
+--echo # would see: in a REPEATABLE READ transaction, the snapshot of the
+--echo # transaction; never the changes that the transaction has made itself.
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT);
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3);
+CREATE MATERIALIZED VIEW g ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT a, COUNT(*) AS n, SUM(b) AS s FROM t GROUP BY a;
+--let $mvr_query = SELECT a, COUNT(*), SUM(b) FROM t GROUP BY a
+--source suite/warp/include/mview_rewrite_wait.inc
+--connect (con1, localhost, root)
+LOCK TABLES g READ;
+--connection default
+--echo # the view does not have the row yet
+INSERT INTO t VALUES (10, 5, 5);
+START TRANSACTION;
+--sorted_result
+eval $mvr_query;
+--connection con1
+UNLOCK TABLES;
+--connection default
+--source suite/warp/include/mview_sync_wait.inc
+--connection con1
+INSERT INTO t VALUES (11, 6, 6);
+--source suite/warp/include/mview_sync_wait.inc
+--connection default
+--echo # the view has more than the snapshot
+--sorted_result
+eval $mvr_query;
+COMMIT;
+--source suite/warp/include/mview_rewrite_wait.inc
+--sorted_result
+eval $mvr_query;
+--echo # the changes of the transaction itself
+BEGIN;
+INSERT INTO t VALUES (100, 9, 9);
+--sorted_result
+eval $mvr_query;
+ROLLBACK;
+--sorted_result
+eval $mvr_query;
+--connection con1
+--disconnect con1
+--connection default
+DROP MATERIALIZED VIEW g;
+DROP TABLE t;

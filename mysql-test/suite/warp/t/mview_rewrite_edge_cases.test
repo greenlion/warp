@@ -1,0 +1,208 @@
+--echo #
+--echo # MVIEW_REWRITE: edge cases.  Every statement is run with and without the
+--echo # plugin and must give the same rows.
+--echo #
+--source include/have_case_sensitive_file_system.inc
+SET SESSION mview_rewrite_use_manual_views = ON;
+--let $q_check = suite/warp/include/mview_rewrite_check.inc
+
+
+--echo # equal strings and numbers that are not identical
+CREATE DATABASE bf;
+USE bf;
+create table a(s varchar(9));
+create table b(s varchar(9));
+insert into a values('abc');
+insert into b values('ABC');
+create materialized view v refresh manual as select b.s from a, b where a.s = b.s;
+--let $mvr_query = select a.s from a, b where a.s = b.s
+--source $q_check
+--let $mvr_query = select count(*) from a, b where a.s = b.s and binary a.s = 'abc'
+--source $q_check
+create table c(d decimal(6,2));
+create table e(d decimal(8,4));
+insert into c values(1.5);
+insert into e values(1.5);
+create materialized view v2 refresh manual as select e.d from c, e where c.d=e.d;
+--let $mvr_query = select c.d from c, e where c.d=e.d
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # x = x
+CREATE DATABASE bf;
+USE bf;
+create table w(id int, k int);
+insert into w values(1,1),(2,NULL);
+create materialized view v refresh manual as select id, k from w where k = k;
+--let $mvr_query = select id from w
+--source $q_check
+drop materialized view v;
+create materialized view v refresh manual as select k, count(*) from w group by k;
+--let $mvr_query = select count(*) from w where k = k
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # groups of equal strings
+CREATE DATABASE bf;
+USE bf;
+create table t(s varchar(9));
+insert into t values('abc'),('ABC'),('Abc');
+create materialized view v refresh manual as select s, count(*) from t group by s;
+--let $mvr_query = select count(*) from t where binary s = 'abc'
+--source $q_check
+--let $mvr_query = select count(distinct binary s) from t
+--source $q_check
+--let $mvr_query = select hex(s), count(*) from t group by hex(s)
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # views without GROUP BY
+CREATE DATABASE bf;
+USE bf;
+create table w(v int);
+insert into w values(1),(2);
+create table e(v int);
+create materialized view v refresh manual as select count(*), sum(v) from w;
+create materialized view ve refresh manual as select count(*) from e;
+--let $mvr_query = select count(*), sum(v) from w where 1=0
+--source $q_check
+--let $mvr_query = select max(5), count(*) from e
+--source $q_check
+--let $mvr_query = select 'x', count(*) from e group by 'x'
+--source $q_check
+--let $mvr_query = select distinct 5 from e
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # constants in ORDER BY and GROUP BY
+CREATE DATABASE bf;
+USE bf;
+create table t(id int, b int);
+insert into t values(1,5),(2,7),(3,6);
+create materialized view v refresh manual as select id, b from t where b > 0;
+--let $mvr_query = select 2 as x, id from t where b > 0 order by x, id desc limit 1
+--source $q_check
+--let $mvr_query = select 2 as x, count(*) from t where b > 0 group by x
+--source $q_check
+--let $mvr_query = select 7 as x, id from t where b > 0 order by x
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # HAVING
+CREATE DATABASE bf;
+USE bf;
+create table t(a int, b int);
+insert into t values(1,5),(1,7),(2,6);
+create materialized view v refresh manual as select a, count(*) from t group by a;
+create materialized view j refresh manual as select a, b from t where b > 0;
+--let $mvr_query = select 1 as x from t having x = 1
+--source $q_check
+--disable_warnings
+set sql_mode='';
+--enable_warnings
+--let $mvr_query = select a, b from t where b > 0 having a > 0
+--source $q_check
+--let $mvr_query = select a, b, count(*) from t where b > 0 group by a having b > 0
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # variance of DOUBLE
+CREATE DATABASE bf;
+USE bf;
+create table t(g int, f double);
+insert into t values(1,1.3),(1,1.3),(1,1.3),(2,1e9),(2,1000000001),(2,1000000002);
+create materialized view v refresh manual as select g, count(f), sum(f), sum(f*f) from t group by g;
+--let $mvr_query = select g, std(f), variance(f) from t group by g
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # variables of the session
+CREATE DATABASE bf;
+USE bf;
+create table t(a int, b int, d date);
+insert into t values(1,3,'2024-01-01');
+create materialized view v refresh manual as select a, b, a/b q, dayname(d) n, date_format(d,'%M') m from t where a > 0;
+set div_precision_increment=8;
+--let $mvr_query = select a/b from t where a > 0
+--source $q_check
+set lc_time_names='de_DE';
+--let $mvr_query = select dayname(d), date_format(d,'%M') from t where a > 0
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # statements that are the text of the view
+CREATE DATABASE bf;
+USE bf;
+create table t(k int, v int);
+insert into t values(1,10);
+create materialized view m refresh manual as with x as (select k, sum(v) s from t group by k) select x.k || 1 as p from x;
+set sql_mode='PIPES_AS_CONCAT';
+--let $mvr_query = with x as (select k, sum(v) s from t group by k) select x.k || 1 as p from x
+--source $q_check
+set sql_mode=default;
+create table t1(k int);
+create table T1(k int);
+insert into t1 values(1);
+insert into T1 values(2);
+create materialized view m2 refresh manual as with x as (select k from t1 group by k) select x.k from x;
+--let $mvr_query = with x as (select k from T1 group by k) select x.k from x
+--source $q_check
+create temporary table t1(k int);
+insert into t1 values(77);
+--let $mvr_query = with x as (select k from t1 group by k) select x.k from x
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # CHAR() ... USING
+CREATE DATABASE bf;
+USE bf;
+create table t(id int, a int);
+insert into t values(1,1);
+create materialized view v refresh manual as select id, a from t where a > 0;
+--let $mvr_query = select char(a+200 using latin1) c from t where a > 0
+--source $q_check
+SET sql_mode = DEFAULT, div_precision_increment = DEFAULT, lc_time_names = DEFAULT;
+DROP DATABASE bf;
+USE test;
+
+--echo # the user has a privilege for one column of the view, or none for the
+--echo # table: the same as without the rewrite
+CREATE DATABASE bp;
+CREATE TABLE bp.t (k INT, v INT);
+INSERT INTO bp.t VALUES (1, 10);
+CREATE MATERIALIZED VIEW bp.j REFRESH MANUAL AS SELECT k, v FROM bp.t WHERE v > 0;
+CREATE MATERIALIZED VIEW bp.m REFRESH MANUAL AS WITH x AS (SELECT k, SUM(v) AS s FROM bp.t GROUP BY k) SELECT x.k, x.s FROM x;
+CREATE USER p1, p2;
+GRANT SELECT ON bp.t TO p1;
+GRANT SELECT (k) ON bp.j TO p1;
+GRANT SELECT ON bp.m TO p2;
+--connect (con1, localhost, p1,, bp)
+SET SESSION mview_rewrite_use_manual_views = ON;
+SELECT k, v FROM t WHERE v > 0;
+--connect (con2, localhost, p2,, bp)
+SET SESSION mview_rewrite_use_manual_views = ON;
+--error ER_TABLEACCESS_DENIED_ERROR
+WITH x AS (SELECT k, SUM(v) AS s FROM t GROUP BY k) SELECT x.k, x.s FROM x;
+--disconnect con2
+--disconnect con1
+--connection default
+DROP USER p1, p2;
+DROP DATABASE bp;

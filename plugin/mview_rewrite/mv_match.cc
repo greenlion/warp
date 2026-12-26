@@ -44,7 +44,9 @@
 #include "sql/item_func.h"
 #include "sql/item_sum.h"
 #include "sql/opt_explain_format.h"
+#include "sql/sql_base.h"  // find_temporary_table
 #include "sql/sql_class.h"
+#include "sql/mysqld.h"  // lower_case_table_names
 #include "sql/sql_lex.h"
 #include "sql/system_variables.h"
 #include "sql/table.h"
@@ -210,7 +212,13 @@ class Matcher {
   bool output_usable(size_t output);
   /** The view column for a view space column (through the query or the
       view classes); empty if none. */
-  std::string simple_output(int id, bool view_classes);
+  std::string simple_output(int id, bool view_classes,
+                            bool same_value = false);
+  /** Can a column stand for another one of its class?  Not if they may be
+      equal and differ ('abc' and 'ABC', 1.50 and 1.5000). */
+  bool interchangeable(int a, int b) const;
+  /** Is the expression the same for all the rows of a group of the view? */
+  bool one_value_in_group(const Expr &e);
   std::string view_column(const std::string &column) const {
     return quote(m_alias) + "." + quote(column);
   }
@@ -229,6 +237,7 @@ class Matcher {
   bool group_value(const Expr &e, std::string *out);
   bool print_outer(const Expr &e, std::string *out);
   bool uses_view(const Expr &e) const;
+  bool exact_number(const Expr &e);
   bool decide_mode();
   bool build_sql(const std::vector<std::string> &where, Candidate *c);
 
@@ -266,6 +275,11 @@ class Matcher {
   Agg_mode m_mode{Agg_mode::NONE};
   bool m_grouped_query{false};
   int m_compensations{0};
+  /// group_value() may take the value of any row of the group.
+  bool m_any_row{false};
+  /// The view is one row, also if its tables are empty (no GROUP BY).
+  bool m_one_row_view{false};
+  bool m_in_having{false};
 };
 
 /** The statement being rewritten and what all candidates share. */
@@ -360,7 +374,8 @@ bool Matcher::classify(const Expr &e, bool query, Pred *pred) {
       const Column_info *i0 = column_info(c0);
       const Column_info *i1 = column_info(c1);
       if (i0 == nullptr || i1 == nullptr) return false;
-      if (equivalence_compatible(*i0, *i1)) {
+      /* x = x is x IS NOT NULL: a condition like any other */
+      if (c0 != c1 && equivalence_compatible(*i0, *i1)) {
         pred->kind = Pred::EQ;
         pred->a = c0;
         pred->b = c1;
@@ -434,7 +449,8 @@ bool Matcher::match(const Expr &q, const Expr &v) {
     case Expr::COLUMN: {
       const int a = query_col(q);
       if (a < 0) return false;
-      return m_qc.same(a, col_id(v.inst, v.column));
+      const int b = col_id(v.inst, v.column);
+      return m_qc.same(a, b) && interchangeable(a, b);
     }
     case Expr::LITERAL:
       return q.lit.text == v.lit.text;
@@ -459,7 +475,8 @@ bool Matcher::match_qq(const Expr &a, const Expr &b) {
     case Expr::COLUMN: {
       const int ia = query_col(a);
       const int ib = query_col(b);
-      if (ia >= 0 && ib >= 0) return m_qc.same(ia, ib);
+      if (ia >= 0 && ib >= 0)
+        return m_qc.same(ia, ib) && interchangeable(ia, ib);
       if (ia >= 0 || ib >= 0) return false;
       return a.inst == b.inst && same_ci(a.column, b.column);
     }
@@ -510,11 +527,65 @@ bool Matcher::output_usable(size_t output) {
   return ok;
 }
 
-std::string Matcher::simple_output(int id, bool view_classes) {
+bool Matcher::interchangeable(int a, int b) const {
+  if (a == b) return true;
+  const Column_info *ca = column_info(a);
+  const Column_info *cb = column_info(b);
+  return ca != nullptr && cb != nullptr && ca->sql_type == cb->sql_type &&
+         ca->tclass != Type_class::REAL && /* 0 and -0 */
+         equal_is_identical(*ca) && equal_is_identical(*cb);
+}
+
+/**
+  A group of the view has the rows whose column is equal: 'abc', 'ABC' and
+  'Abc' are one group.  What compares the column as the group does has one
+  value for all of them, HEX(column) has not.
+*/
+bool Matcher::one_value_in_group(const Expr &e) {
+  auto loose = [&](const Expr &x) -> const Column_info * {
+    if (x.kind != Expr::COLUMN) return nullptr;
+    const int id = query_col(x);
+    const Column_info *info = id < 0 ? nullptr : column_info(id);
+    return info != nullptr && !equal_is_identical(*info) ? info : nullptr;
+  };
+  const Column_info *column = nullptr;
+  size_t columns = 0;
+  for (const Expr_ptr &kid : e.kids)
+    if (const Column_info *info = loose(*kid)) {
+      column = info;
+      columns++;
+    }
+  if (columns == 0) return true;
+  if (e.functype == Item_func::ISNULL_FUNC ||
+      e.functype == Item_func::ISNOTNULL_FUNC)
+    return true;
+  if (columns != 1 || loose(*e.kids[0]) == nullptr) return false;
+  switch (e.functype) {
+    case Item_func::EQ_FUNC:
+    case Item_func::NE_FUNC:
+    case Item_func::LT_FUNC:
+    case Item_func::LE_FUNC:
+    case Item_func::GT_FUNC:
+    case Item_func::GE_FUNC:
+    case Item_func::BETWEEN:
+    case Item_func::IN_FUNC:
+      for (size_t i = 1; i < e.kids.size(); i++) {
+        const Literal *lit = literal_of(*e.kids[i]);
+        if (lit == nullptr || !literal_fits(*lit, *column)) return false;
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::string Matcher::simple_output(int id, bool view_classes,
+                                   bool same_value) {
   Classes &classes = view_classes ? m_vc : m_qc;
   const int root = classes.find(id);
   for (const auto &entry : m_simple_outputs) {
     if (classes.find(entry.first) != root) continue;
+    if (same_value && !interchangeable(id, entry.first)) continue;
     for (size_t output : entry.second)
       if (output_usable(output)) return view_column(m_v.outputs[output].column);
   }
@@ -851,7 +922,7 @@ bool Matcher::translate_plain(const Expr &e, std::string *out) {
   }
   switch (e.kind) {
     case Expr::COLUMN:
-      *out = simple_output(query_col(e), false);
+      *out = simple_output(query_col(e), false, true);
       return !out->empty();
     case Expr::LITERAL:
       *out = e.lit.text;
@@ -888,12 +959,13 @@ bool Matcher::group_value(const Expr &e, std::string *out) {
   }
   switch (e.kind) {
     case Expr::COLUMN:
-      *out = simple_output(query_col(e), false);
+      *out = simple_output(query_col(e), false, true);
       return !out->empty();
     case Expr::LITERAL:
       *out = e.lit.text;
       return true;
     case Expr::OP: {
+      if (!m_any_row && !one_value_in_group(e)) return false;
       std::string s = e.pieces[0];
       for (size_t i = 0; i < e.slots.size(); i++) {
         std::string kid;
@@ -916,7 +988,33 @@ bool Matcher::translate_group(const Expr &e, std::string *out) {
     if (e.kind != Expr::OP) return false;
     return translate_kids(e, false, out);
   }
-  return group_value(e, out);
+  /* the groups of the query are the ones of the view: the value is the one of
+     any row of the group, for the query too */
+  m_any_row = m_mode == Agg_mode::EXACT;
+  const bool ok = group_value(e, out);
+  m_any_row = false;
+  return ok;
+}
+
+/** An INT or DECIMAL: n * sum of squares - square of the sum of DOUBLE values
+    is mostly rounding errors when the values are close to each other. */
+bool Matcher::exact_number(const Expr &e) {
+  if (e.kind == Expr::LITERAL)
+    return e.lit.kind == Literal::NUMBER && e.lit.exact;
+  if (e.kind == Expr::COLUMN) {
+    const int id = query_col(e);
+    const Column_info *info = id < 0 ? nullptr : column_info(id);
+    return info != nullptr && (info->tclass == Type_class::INT ||
+                               info->tclass == Type_class::DECIMAL);
+  }
+  if (e.kind != Expr::OP ||
+      (e.functype != Item_func::PLUS_FUNC &&
+       e.functype != Item_func::MINUS_FUNC &&
+       e.functype != Item_func::MUL_FUNC && e.functype != Item_func::NEG_FUNC))
+    return false;
+  for (const Expr_ptr &kid : e.kids)
+    if (!exact_number(*kid)) return false;
+  return true;
 }
 
 /** An aggregate function from the states or the groups of the view. */
@@ -984,6 +1082,7 @@ bool Matcher::translate_agg(const Expr &e, std::string *out) {
         /* from the number of the values, their sum and the sum of their
            squares, as the view computes them (Aggregate_builder in
            sql_mview.cc) */
+        if (arg == nullptr || !exact_number(*arg)) break;
         const int s = state_of(Mview_agg_state::SUM);
         if (s < 0) break;
         const int c = m_v.state_count[m_v.outputs[s].state];
@@ -1045,6 +1144,8 @@ bool Matcher::translate_agg(const Expr &e, std::string *out) {
                           e.sumfunc == Item_sum::MAX_FUNC || e.distinct ||
                           bit_and_or;
   if (!idempotent) return false;
+  /* MAX(5) of no rows is NULL */
+  if (m_one_row_view) return false;
   if (exact) {
     /* the value of the group: MIN and MAX of a group expression */
     if ((e.sumfunc == Item_sum::MIN_FUNC || e.sumfunc == Item_sum::MAX_FUNC) &&
@@ -1078,7 +1179,8 @@ bool Matcher::translate(const Expr &e, bool in_agg, std::string *out) {
       }
     }
     if (e.kind == Expr::COLUMN) {
-      if (m_st->only_full_group_by) return false;
+      /* in HAVING it would be another row than the one that is selected */
+      if (m_st->only_full_group_by || m_in_having) return false;
       std::string inner;
       const bool ok = m_mode == Agg_mode::NONE ? translate_plain(e, &inner)
                                               : group_value(e, &inner);
@@ -1113,6 +1215,15 @@ bool Matcher::decide_mode() {
   m_grouped_query = m_q.aggregated();
   if (!m_v.is_aggregate) {
     m_mode = Agg_mode::NONE;
+    return true;
+  }
+  m_one_row_view = true;
+  for (const View_output &o : m_v.outputs)
+    if (o.kind == View_output::GROUP) m_one_row_view = false;
+  if (m_one_row_view) {
+    if (!m_q.group.empty() || !m_q.aggregated())
+      return fail("the view is one row, the query has groups or rows");
+    m_mode = Agg_mode::EXACT;
     return true;
   }
   if (!m_q.aggregated()) {
@@ -1181,9 +1292,15 @@ bool Matcher::build_sql(const std::vector<std::string> &where_in,
       return fail("a join condition cannot be computed from the view");
     where.push_back("(" + s + ")");
   }
+  /* an aggregation without groups has a row when no row matches */
+  if (m_one_row_view && !where.empty())
+    return fail("a condition on the rows of a view that is one row");
   for (const Expr_ptr &h : m_q.having) {
     std::string s;
-    if (!translate(*h, false, &s))
+    m_in_having = true;
+    const bool ok = translate(*h, false, &s);
+    m_in_having = false;
+    if (!ok)
       return fail("a HAVING condition cannot be computed from the view");
     (exact ? where : having).push_back("(" + s + ")");
   }
@@ -1196,6 +1313,11 @@ bool Matcher::build_sql(const std::vector<std::string> &where_in,
     sql += " GROUP BY ";
     for (size_t i = 0; i < m_q.group.size(); i++) {
       std::string s;
+      /* a number would be a position of the select list */
+      if (m_q.group[i]->kind == Expr::LITERAL) {
+        sql += i ? ", '1'" : "'1'";
+        continue;
+      }
       const bool ok = m_mode == Agg_mode::NONE
                           ? translate_plain(*m_q.group[i], &s)
                           : group_value(*m_q.group[i], &s);
@@ -1209,16 +1331,19 @@ bool Matcher::build_sql(const std::vector<std::string> &where_in,
       sql += (i ? " AND " : "") + having[i];
   }
   if (!m_q.order.empty()) {
-    sql += " ORDER BY ";
+    bool first = true;
     for (size_t i = 0; i < m_q.order.size(); i++) {
       const Order_item &o = m_q.order[i];
       std::string s;
+      /* a constant orders nothing, and would be a position */
+      if (o.expr != nullptr && o.expr->kind == Expr::LITERAL) continue;
       if (o.position > 0) {
         s = std::to_string(o.position);
       } else if (!translate(*o.expr, false, &s)) {
         return fail("an ORDER BY expression cannot be computed");
       }
-      sql += (i ? ", " : "") + s + (o.desc ? " DESC" : "");
+      sql += (first ? " ORDER BY " : ", ") + s + (o.desc ? " DESC" : "");
+      first = false;
     }
   }
   sql += m_q.limit;
@@ -1265,8 +1390,27 @@ bool Matcher::analyse(std::vector<bool> *in_hub, bool *filters,
   return true;
 }
 
+/** Does the text have a division or the name of a day or a month? */
+bool depends_on_formats(const std::string &text) {
+  for (const char *part : {"/", "avg(", "dayname(", "monthname(",
+                           "date_format(", "time_format(", "format(",
+                           "str_to_date(", "group_concat("})
+    if (text.find(part) != std::string::npos) return true;
+  return false;
+}
+
 bool Matcher::run(Candidate *candidate) {
   if (m_alias.empty()) return fail("no alias for the view");
+  if (!m_st->options.default_formats) {
+    for (const Select_item &item : m_v.block.select)
+      if (depends_on_formats(lower(item.expr->sig)))
+        return fail("a variable of the session that changes results "
+                    "is not the one of the view");
+    for (const Expr_ptr &c : m_v.block.conjuncts)
+      if (depends_on_formats(lower(c->sig)))
+        return fail("a variable of the session that changes results "
+                    "is not the one of the view");
+  }
   /* the definitions of the tables, as they are now */
   m_view_table = m_st->catalog->get(m_v.db, m_v.name);
   if (m_view_table == nullptr || !m_view_table->mview_table)
@@ -1313,7 +1457,7 @@ bool Matcher::run(Candidate *candidate) {
   /* the same statement for both: EXACT may fail on an aggregate that
      only a regrouping computes */
   if (!build_sql(where, candidate)) {
-    if (m_mode != Agg_mode::EXACT) return false;
+    if (m_mode != Agg_mode::EXACT || m_one_row_view) return false;
     why.clear();
     m_mode = Agg_mode::ROLLUP;
     if (!build_sql(where, candidate)) return false;
@@ -1333,7 +1477,10 @@ bool Matcher::run(Candidate *candidate) {
 bool can_select(THD *thd, const std::string &db, const std::string &table) {
   Table_ref tr(db.c_str(), db.size(), table.c_str(), table.size(),
                table.c_str(), TL_READ);
-  return !check_table_access(thd, SELECT_ACL, &tr, false, 1, true);
+  /* a user who may only read some columns passes the check, the columns are
+     checked when the statement is resolved */
+  return !check_table_access(thd, SELECT_ACL, &tr, false, 1, true) &&
+         (tr.grant.privilege & SELECT_ACL) != 0;
 }
 
 bool same_table(const Instance &a, const Instance &b) {
@@ -1772,7 +1919,8 @@ bool rewrite_parts(THD *thd, const Registry &registry, const Options &options,
 
 }  // namespace
 
-std::string normalize_query_text(const char *text, size_t length) {
+std::string normalize_query_text(const char *text, size_t length,
+                                 bool keep_case) {
   std::string out;
   out.reserve(length);
   char quote_char = 0;
@@ -1795,13 +1943,74 @@ std::string normalize_query_text(const char *text, size_t length) {
     if (space && !out.empty()) out.push_back(' ');
     space = false;
     if (c == '\'' || c == '"' || c == '`') quote_char = c;
-    out.push_back(c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
+    out.push_back(!keep_case && c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c);
   }
   while (!out.empty() && (out.back() == ';' || out.back() == ' ')) out.pop_back();
   return out;
 }
 
 namespace {
+
+/** The names of the common table expressions of the statement. */
+std::set<std::string> cte_names(LEX *lex) {
+  std::set<std::string> names;
+  for (Query_block *qb = lex->all_query_blocks_list; qb != nullptr;
+       qb = qb->next_select_in_list()) {
+    const Query_expression *unit = qb->master_query_expression();
+    if (unit == nullptr || unit->m_with_clause == nullptr) continue;
+    for (const PT_common_table_expr *cte : unit->m_with_clause->elements())
+      names.insert(lower(std::string(cte->name().str, cte->name().length)));
+  }
+  return names;
+}
+
+/**
+  Has the statement, which is the text of the view but for the case of its
+  letters, the same tables?  t1 and T1 are two tables if
+  lower_case_table_names is 0, and a temporary table hides the table.  The
+  user must have the privileges for the tables, as without the view.
+*/
+bool same_tables(THD *thd, const Text_view &view, std::string *why) {
+  LEX *lex = thd->lex;
+  const std::string cased =
+      normalize_query_text(thd->query().str, thd->query().length, true);
+  const size_t skipped = cased.size() - view.text.size();
+  std::set<std::string> different;
+  if (lower_case_table_names == 0) {
+    auto in_name = [](char c) {
+      return isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$' ||
+             static_cast<unsigned char>(c) >= 0x80;
+    };
+    for (size_t i = 0; i < view.text.size(); i++) {
+      if (cased[skipped + i] == view.cased_text[i]) continue;
+      size_t from = i, to = i;
+      while (from > 0 && in_name(view.text[from - 1])) from--;
+      while (to < view.text.size() && in_name(view.text[to])) to++;
+      different.insert(view.text.substr(from, to - from));
+    }
+  }
+  const std::set<std::string> ctes = cte_names(lex);
+  for (const Table_ref *tr = lex->query_tables; tr != nullptr;
+       tr = tr->next_global) {
+    if (tr->is_derived() || tr->table_name == nullptr) continue;
+    for (const char *name : {tr->db, tr->table_name, tr->alias})
+      if (name != nullptr && different.count(lower(name)) != 0) {
+        *why = "the statement is its query, with the name of a table in "
+               "another case";
+        return false;
+      }
+    if (ctes.count(lower(tr->table_name)) != 0) continue;
+    if (find_temporary_table(thd, tr->db, tr->table_name) != nullptr) {
+      *why = "the statement is its query, with a temporary table";
+      return false;
+    }
+    if (!can_select(thd, tr->db, tr->table_name)) {
+      *why = "no SELECT privilege on a table of the statement";
+      return false;
+    }
+  }
+  return true;
+}
 
 /**
   A statement that is the query of a view with common table expressions or
@@ -1882,6 +2091,24 @@ bool rewrite_whole(THD *thd, const Registry &registry, const Options &options,
     }
     if (!can_select(thd, view.db, view.name)) {
       note("no SELECT privilege on the view");
+      continue;
+    }
+    /* the text means something else: || and NOT */
+    if ((thd->variables.sql_mode &
+         (MODE_PIPES_AS_CONCAT | MODE_HIGH_NOT_PRECEDENCE)) != 0 ||
+        view.text.find("||") != std::string::npos) {
+      note("the statement may mean something else in the sql_mode of the "
+           "session");
+      continue;
+    }
+    if (!options.default_formats && depends_on_formats(view.text)) {
+      note("a variable of the session that changes results is not "
+           "the one of the view");
+      continue;
+    }
+    std::string why;
+    if (!same_tables(thd, view, &why)) {
+      note(why);
       continue;
     }
     *sql = (explained ? explain_prefix(lex) : std::string()) + "SELECT " +

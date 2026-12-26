@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <memory>
@@ -65,6 +66,7 @@
 #include "sql/sql_base.h"
 #include "sql/sql_class.h"
 #include "sql/tztime.h"  // Time_zone
+#include "sql/sql_locale.h"  // my_locale_en_US
 #include "sql/sql_error.h"
 #include "sql/sql_lex.h"
 #include "sql/system_variables.h"
@@ -145,6 +147,9 @@ std::mutex registry_mutex;
 std::condition_variable registry_cond;
 std::shared_ptr<const Registry> current_registry;
 bool loading = false;
+/// When the last load began, and whether it failed.
+std::chrono::steady_clock::time_point load_started;
+bool load_failed = false;
 bool loader_joinable = false;
 bool stopping = false;
 my_thread_handle loader_thread;
@@ -330,6 +335,8 @@ std::shared_ptr<Registry> load_registry(THD *thd) {
         text_view.query_db = def.query_db;
         text_view.text = mv_rewrite::normalize_query_text(
             def.query_text.data(), def.query_text.size());
+        text_view.cased_text = mv_rewrite::normalize_query_text(
+            def.query_text.data(), def.query_text.size(), true);
         for (const mv_rewrite::Column_info &column : table->columns)
           if (!column.invisible) text_view.columns.push_back(column.name);
         registry->text_views.push_back(std::move(text_view));
@@ -380,6 +387,7 @@ extern "C" void *loader_main(void *) {
       st_views.store(registry->views.size());
       current_registry = registry;
     }
+    load_failed = registry == nullptr;
     loading = false;
   }
   registry_cond.notify_all();
@@ -415,14 +423,26 @@ bool start_loader(std::unique_lock<std::mutex> &lock) {
 }
 
 /** The current registry; loads it if it is out of date. */
-std::shared_ptr<const Registry> get_registry(bool can_wait) {
+std::shared_ptr<const Registry> get_registry(THD *thd, bool can_wait) {
   const uint64_t version = mview_registry_version.load();
   std::unique_lock<std::mutex> lock(registry_mutex);
   if (current_registry != nullptr && current_registry->version == version)
     return current_registry;
-  if (!start_loader(lock)) return nullptr;
+  const auto now = std::chrono::steady_clock::now();
+  if (!loading) {
+    /* A load that failed (it could not lock a table: an ALTER TABLE waits for
+       a long query, for example) is not tried again by every statement. */
+    if (load_failed && now < load_started + std::chrono::seconds(5))
+      return nullptr;
+    if (!start_loader(lock)) return nullptr;
+    load_started = now;
+  }
   if (!can_wait) return nullptr;
-  registry_cond.wait(lock, [] { return !loading; });
+  /* the statements wait for a load that takes long only at its beginning */
+  const auto until = load_started + std::chrono::seconds(3);
+  while (loading && !thd_killed(thd) &&
+         std::chrono::steady_clock::now() < until)
+    registry_cond.wait_for(lock, std::chrono::milliseconds(50));
   if (current_registry != nullptr && current_registry->version == version)
     return current_registry;
   return nullptr;
@@ -444,7 +464,13 @@ unsigned long long file_number(const char *name) {
 /** The end of the last transaction each session wrote to the binary log
     (sessions that wrote none are not in it). */
 std::mutex sessions_mutex;
-std::unordered_map<my_thread_id, Binlog_position> last_commit;
+struct Session_state {
+  Binlog_position last{0, 0};
+  /// The daemon had applied it when the transaction that is open now had not
+  /// read anything: the snapshot of the transaction has it.
+  bool in_snapshot{false};
+};
+std::unordered_map<my_thread_id, Session_state> last_commit;
 
 /** A transaction was committed: remember where it ends in the binary
     log (the transaction observer of the server calls this). */
@@ -455,7 +481,7 @@ int after_commit(Trans_param *param) {
   const Binlog_position position(file_number(param->log_file),
                                  param->log_pos);
   std::lock_guard<std::mutex> guard(sessions_mutex);
-  Binlog_position &last = last_commit[param->thread_id];
+  Binlog_position &last = last_commit[param->thread_id].last;
   if (position > last) last = position;
   return 0;
 }
@@ -481,7 +507,7 @@ bool session_is_applied(THD *thd, std::string *why) {
     std::lock_guard<std::mutex> guard(sessions_mutex);
     auto it = last_commit.find(thd->thread_id());
     if (it == last_commit.end()) return true;
-    mine = it->second;
+    mine = it->second.last;
   }
   std::string file;
   uint64_t pos = 0;
@@ -493,6 +519,29 @@ bool session_is_applied(THD *thd, std::string *why) {
                 : "none");
   if (!known) return false;
   return Binlog_position(file_number(file.c_str()), pos) >= mine;
+}
+
+/**
+  The views that a REPEATABLE READ transaction reads are the ones of its
+  snapshot, whatever the daemon has applied since.  Called for every
+  statement: the first one of a transaction makes the snapshot.
+*/
+bool snapshot_is_applied(THD *thd) {
+  {
+    std::lock_guard<std::mutex> guard(sessions_mutex);
+    if (last_commit.find(thd->thread_id()) == last_commit.end()) return true;
+  }
+  bool started = false;
+  for (auto &ha_info :
+       thd->get_transaction()->ha_trx_info(Transaction_ctx::SESSION))
+    if (ha_info.is_started()) started = true;
+  std::string position;
+  const bool applied = started || session_is_applied(thd, &position);
+  std::lock_guard<std::mutex> guard(sessions_mutex);
+  auto it = last_commit.find(thd->thread_id());
+  if (it == last_commit.end()) return true;
+  if (!started) it->second.in_snapshot = applied;
+  return it->second.in_snapshot || thd->tx_isolation < ISO_REPEATABLE_READ;
 }
 
 /* ------------------------------------------------------------------ */
@@ -590,6 +639,7 @@ int notify(MYSQL_THD thd, mysql_event_class_t event_class,
   if (*parse->flags & MYSQL_AUDIT_PARSE_REWRITE_PLUGIN_IS_PREPARED_STATEMENT)
     return 0;
   if (!THDVAR(thd, enabled)) return 0;
+  const bool in_snapshot = snapshot_is_applied(thd);
   if (thd->lex->sql_command != SQLCOM_SELECT) return 0;
   const bool trace = THDVAR(thd, trace);
   if (const char *why = may_rewrite(thd)) {
@@ -601,14 +651,14 @@ int notify(MYSQL_THD thd, mysql_event_class_t event_class,
   /* wait for a load only if no lock of ours can hold anyone up */
   const bool can_wait = !thd->mdl_context.has_locks() &&
                         !thd->in_active_multi_stmt_transaction();
-  std::shared_ptr<const Registry> registry = get_registry(can_wait);
+  std::shared_ptr<const Registry> registry = get_registry(thd, can_wait);
   if (registry == nullptr) {
     if (trace)
       push_note(thd, "not rewritten: the materialized views are being "
                      "loaded");
     return 0;
   }
-  if (registry->views.empty()) return 0;
+  if (registry->views.empty() && registry->text_views.empty()) return 0;
   /* string literals compare to those of the views in one collation */
   if (thd->variables.collation_connection != registry->collation) {
     if (trace)
@@ -620,9 +670,13 @@ int notify(MYSQL_THD thd, mysql_event_class_t event_class,
 
   mv_rewrite::Options options;
   std::string position;
-  options.sync_current = session_is_applied(thd, &position);
+  options.sync_current = session_is_applied(thd, &position) && in_snapshot;
   if (trace && !position.empty()) push_note(thd, "positions: " + position);
   options.use_manual = THDVAR(thd, use_manual_views);
+  options.default_formats = thd->variables.div_precincrement == 4 &&
+                            thd->variables.group_concat_max_len ==
+                                global_system_variables.group_concat_max_len &&
+                            thd->variables.lc_time_names == &my_locale_en_US;
   {
     /* UTC, or an offset of zero.  A named time zone of the time zone
        tables is not taken for UTC, whatever its name is. */

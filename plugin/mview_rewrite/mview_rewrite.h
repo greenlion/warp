@@ -104,6 +104,9 @@ struct Column_info {
   /// The collation of a string column, nullptr for other columns.
   const CHARSET_INFO *charset{nullptr};
   bool nullable{true};
+  /// The type as SQL ("decimal(6,2)"): equal numbers of two types print
+  /// differently.
+  std::string sql_type;
   /// INVISIBLE: can be named, is not in SELECT *.
   bool invisible{false};
 };
@@ -285,6 +288,10 @@ bool literal_fits(const Literal &lit, const Column_info &column);
 /** Can an equality of the columns be used as an equivalence? */
 bool equivalence_compatible(const Column_info &a, const Column_info &b);
 
+/** Are two values of the column that compare equal the same value?  Not for
+    'abc' and 'ABC', or 'a' and 'a ', in most collations. */
+bool equal_is_identical(const Column_info &column);
+
 /* ------------------------------------------------------------------ */
 /* Views                                                               */
 /* ------------------------------------------------------------------ */
@@ -411,6 +418,8 @@ struct Text_view {
   /// (normalize_query_text()).
   std::string query_db;
   std::string text;
+  /// The same with the letters as they were written.
+  std::string cased_text;
   /// The columns of the view, in the order of the select list.
   std::vector<std::string> columns;
 };
@@ -418,7 +427,8 @@ struct Text_view {
 /** The text of a query without what does not matter when it is compared:
     white space is one space, letters outside of quotes are lower case, no
     semicolon at the end. */
-std::string normalize_query_text(const char *text, size_t length);
+std::string normalize_query_text(const char *text, size_t length,
+                                 bool keep_case = false);
 
 struct Registry {
   uint64_t version{0};
@@ -461,6 +471,9 @@ struct Options {
   bool use_manual{false};
   /// The time zone of the session is UTC.
   bool session_utc{true};
+  /// div_precision_increment and lc_time_names are the ones that the
+  /// WARP_MVIEW daemon computes the views with.
+  bool default_formats{true};
   bool use_foreign_keys{true};
   bool use_filter_tree{true};
   bool partial{true};

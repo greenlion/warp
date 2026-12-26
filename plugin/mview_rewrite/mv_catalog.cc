@@ -113,6 +113,7 @@ void read_table(const dd::Abstract_table &abstract, Table_info *info) {
     c.name = column->name().c_str();
     c.tclass = type_class(column->type());
     c.nullable = column->is_nullable();
+    c.sql_type = column->column_type_utf8().c_str();
     c.invisible = hidden == dd::Column::enum_hidden_type::HT_HIDDEN_USER;
     if (c.tclass == Type_class::STRING) {
       c.charset = get_charset(static_cast<uint>(column->collation_id()),
