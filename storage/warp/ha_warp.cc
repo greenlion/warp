@@ -82,6 +82,9 @@
 #include "sql/derror.h"
 #include "sql/mysqld.h"
 #include "sql/sql_partition.h"
+#include "sql-common/json_binary.h"
+#include "sql-common/json_dom.h"
+#include "sql-common/json_error_handler.h"
 #ifdef WARP_USE_SIMD_INTERSECTION
 #include "include/lemire-sorted-simd/codecfactory.h"
 #include "include/lemire-sorted-simd/intersection.h"
@@ -93,6 +96,8 @@ static void forget_partitions(const char *table_name);
 /* warp_ddl.h */
 static handlerton *warp_ddl_hton = nullptr;
 static int warp_prepare(handlerton *, THD *thd, bool all);
+static int warp_flush_table_rows(TABLE *t);
+static int warp_flush_statement(THD *thd);
 static int warp_start_consistent_snapshot(handlerton *hton, THD *thd);
 static warp_trx *warp_create_trx(handlerton *hton, THD *thd);
 static int warp_recover(handlerton *, XA_recover_txn *list, uint len, MEM_ROOT *);
@@ -767,6 +772,9 @@ static void warp_append_double(double value, std::string &out) {
   out.append(text, length);
 }
 
+/* a column whose value had a NUL character when the row was encoded */
+static thread_local const char *warp_nul_column = nullptr;
+
 /* The value of a field in the form that the rows are given to FastBit (a
    field of a line of CSV), with the NULL marker of a column that can be
    NULL, and the comma that ends it. */
@@ -863,6 +871,13 @@ static void warp_encode_field(Field *field, String &buffer) {
     ptr = attribute.ptr();
     end_ptr = attribute.length() + ptr;
 
+    /* PAD_CHAR_TO_FULL_LENGTH pads the value that is read, not the one that is
+       stored */
+    if(field->real_type() == MYSQL_TYPE_STRING && field->charset() != &my_charset_bin &&
+       (current_thd->variables.sql_mode & MODE_PAD_CHAR_TO_FULL_LENGTH)) {
+      while(end_ptr > ptr && end_ptr[-1] == ' ') --end_ptr;
+    }
+
     /* the bytes of a binary string, NUL included, are written encoded */
     std::string encoded;
     if(warp_is_binary_string(field)) {
@@ -882,7 +897,8 @@ static void warp_encode_field(Field *field, String &buffer) {
         buffer.append(*ptr);
       } else if(*ptr == 0) {
         /* FastBit stores strings null terminated, so an embedded null
-           can not be stored */
+           can not be stored (write_row_impl reports it) */
+        warp_nul_column = field->field_name;
         buffer.append('\\');
         buffer.append('0');
       } else {
@@ -1227,6 +1243,14 @@ void ha_warp::read_row_ids(ibis::table::cursor *cursor, uint64_t &rowid, uint64_
   }
 }
 
+/* the binary form of a JSON document, which is stored as text */
+static bool warp_json_to_binary(THD *thd, const char *text, size_t length, String *binary) {
+  std::unique_ptr<Json_dom> dom(Json_dom::parse(
+      text, length, [](const char *, size_t) {}, [] {}));
+  return dom != nullptr &&
+         !json_binary::serialize(dom.get(), JsonSerializationDefaultErrorHandler(thd), binary);
+}
+
 int ha_warp::find_current_row(uchar *buf, ibis::table::cursor *cursor) {
   if(buf == table->record[0]) {
     return find_current_row_impl(buf, cursor);
@@ -1248,6 +1272,13 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
 
   /* Avoid asserts in ::store() for columns that are not going to be updated */
   my_bitmap_map *org_bitmap(dbug_tmp_use_all_columns(table, table->write_set));
+
+  /* The values that are read were accepted when they were written: what store()
+     says about a value (the empty value of an ENUM, a number that was stored
+     without strict mode) is not an error of the read, and no warning. */
+  THD *const thd = table->in_use != nullptr ? table->in_use : current_thd;
+  const enum_check_fields saved_check = thd->check_for_truncated_fields;
+  thd->check_for_truncated_fields = CHECK_FIELD_IGNORE;
   
   /* Read all columns when a table is opened for update */
   
@@ -1290,6 +1321,8 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
 
         /* This column value is NULL */
         if(is_null != 0) {
+          /* the server compares the bytes of the old and the new row */
+          (*field)->reset();
           (*field)->set_null();
           rc = 0;
           continue;
@@ -1302,11 +1335,11 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
           if(is_unsigned) {
             unsigned int tmp = 0;
             rc = WARP_GET(getColumnAsUInt, tmp);
-            rc = (*field)->store(tmp, true);
+            (*field)->store(tmp, true);
           } else {
             int tmp = 0;
             rc = WARP_GET(getColumnAsInt, tmp);
-            rc = (*field)->store(tmp, false);
+            (*field)->store(tmp, false);
           }
           break;
         }
@@ -1314,11 +1347,11 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
           if(is_unsigned) {
             uint16_t tmp = 0;
             rc = WARP_GET(getColumnAsUShort, tmp);
-            rc = (*field)->store(tmp, true);
+            (*field)->store(tmp, true);
           } else {
             int16_t tmp = 0;
             rc = WARP_GET(getColumnAsShort, tmp);
-            rc = (*field)->store(tmp, false);
+            (*field)->store(tmp, false);
           }
         } break;
 
@@ -1326,11 +1359,11 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
           if(is_unsigned) {
             uint32_t tmp = 0;
             rc = WARP_GET(getColumnAsUInt, tmp);
-            rc = (*field)->store(tmp, true);
+            (*field)->store(tmp, true);
           } else {
             int32_t tmp = 0;
             rc = WARP_GET(getColumnAsInt, tmp);
-            rc = (*field)->store(tmp, false);
+            (*field)->store(tmp, false);
           }
         } break;
 
@@ -1338,11 +1371,11 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
           uint64_t tmp = 0;
           if(is_unsigned) {
             rc = WARP_GET(getColumnAsULong, tmp);
-            rc = (*field)->store(tmp, true);
+            (*field)->store(tmp, true);
           } else {
             int64_t tmp = 0;
             rc = WARP_GET(getColumnAsLong, tmp);
-            rc = (*field)->store(tmp, false);
+            (*field)->store(tmp, false);
           }
         } break;
 
@@ -1368,29 +1401,35 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
             tmp.swap(decoded);
             value = &tmp;
           }
-          if((*field)->store(value->c_str(), value->length(), (*field)->charset(),
-                              CHECK_FIELD_WARN)) {
-            rc = HA_ERR_CRASHED_ON_USAGE;
-            goto err;
-          }
           if((*field)->all_flags() & BLOB_FLAG) {
+            /* The value goes to memory of the handler, the record points to it.
+               Field_blob::store would write it to the buffer of the field, which
+               has the value of the new row when the row that it replaces is
+               read (REPLACE, INSERT ... ON DUPLICATE KEY UPDATE). */
             Field_blob *blob_field = down_cast<Field_blob *>(*field);
-            
-            size_t length = blob_field->get_length();
-            // BLOB data is not stored inside buffer. It only contains a
-            // pointer to it. Copy the BLOB data into a separate memory
-            // area so that it is not overwritten by subsequent calls to
-            // Field::store() after moving the offset.
-            if(length > 0) {
-              const unsigned char *old_blob;
-              old_blob = blob_field->data_ptr();
-              unsigned char *new_blob = new (&blobroot) unsigned char[length];
-              
-              if(new_blob == nullptr) DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-              memcpy(new_blob, old_blob, length);
-              blob_field->set_ptr(length, new_blob);
-
+            String json;
+            const char *data = value->data();
+            size_t length = value->length();
+            if((*field)->real_type() == MYSQL_TYPE_JSON) {
+              if(!warp_json_to_binary(thd, data, length, &json)) {
+                rc = HA_ERR_CRASHED_ON_USAGE;
+                goto err;
+              }
+              data = json.ptr();
+              length = json.length();
             }
+            unsigned char *copy = nullptr;
+            if(length > 0) {
+              copy = new (&blobroot) unsigned char[length];
+              if(copy == nullptr) {
+                rc = HA_ERR_OUT_OF_MEM;
+                goto err;
+              }
+              memcpy(copy, data, length);
+            }
+            blob_field->set_ptr(static_cast<uint32>(length), copy);
+          } else {
+            (*field)->store(value->c_str(), value->length(), (*field)->charset());
           }
         }
 
@@ -1399,24 +1438,24 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
         case MYSQL_TYPE_FLOAT: {
           float_t tmp;
           rc = WARP_GET(getColumnAsFloat, tmp);
-          rc = (*field)->store(tmp);
+          (*field)->store(tmp);
         } break;
 
         case MYSQL_TYPE_DOUBLE: {
           double_t tmp;
           rc = WARP_GET(getColumnAsDouble, tmp);
-          rc = (*field)->store(tmp);
+          (*field)->store(tmp);
         } break;
 
         case MYSQL_TYPE_INT24: {
           uint32_t tmp;
           if(is_unsigned) {
             rc = WARP_GET(getColumnAsUInt, tmp);
-            rc = (*field)->store(tmp, true);
+            (*field)->store(tmp, true);
           } else {
             int32_t tmp;
             rc = WARP_GET(getColumnAsInt, tmp);
-            rc = (*field)->store(tmp, false);
+            (*field)->store(tmp, false);
           }
         } break;
 
@@ -1435,24 +1474,31 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
              every temporal Field implements store_packed() in 9.x, so
              unpack and store via store_time() instead. */
           if (warp_is_time_type((*field)->real_type())) {
-            rc = (*field)->store_time(warp_decode_time(tmp),
-                                      (*field)->decimals());
+            (*field)->store_time(warp_decode_time(tmp), (*field)->decimals());
           } else if (warp_is_timestamp_type((*field)->real_type())) {
             my_timeval tv;
             warp_unpack_utc(tmp, &tv);
             (*field)->store_timestamp(&tv);
-            rc = 0;
+          } else if((*field)->real_type() == MYSQL_TYPE_DATETIME2) {
+            /* without the checks of store_time: '0000-00-00' and '2020-02-00'
+               are refused by the default sql_mode, but the row has them */
+            my_datetime_packed_to_binary(tmp, (*field)->field_ptr(), (*field)->decimals());
           } else {
             MYSQL_TIME ltime;
             TIME_from_longlong_datetime_packed(&ltime, tmp);
-            rc = (*field)->store_time(&ltime, (*field)->decimals());
+            if((*field)->real_type() == MYSQL_TYPE_NEWDATE) {
+              int3store((*field)->field_ptr(),
+                        static_cast<uint>(ltime.day + ltime.month * 32 + ltime.year * 16 * 32));
+            } else {
+              (*field)->store_time(&ltime, (*field)->decimals());
+            }
           }
         } break;
         /* a BIT is stored as the unsigned integer that it holds */
         case MYSQL_TYPE_BIT: {
           uint64_t tmp = 0;
           rc = WARP_GET(getColumnAsULong, tmp);
-          rc = (*field)->store(static_cast<longlong>(tmp), true);
+          (*field)->store(static_cast<longlong>(tmp), true);
         } break;
 
         /* the following are stored as strings in Fastbit */
@@ -1470,11 +1516,7 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
           } else {
             rc = WARP_GET(getColumnAsString, tmp);
           }
-          if((*field)->store(value->c_str(), value->length(), (*field)->charset(),
-                              CHECK_FIELD_WARN)) {
-            rc = HA_ERR_CRASHED_ON_USAGE;
-            goto err;
-          }
+          (*field)->store(value->c_str(), value->length(), (*field)->charset());
         } break;
 
         default: {
@@ -1494,6 +1536,8 @@ int ha_warp::find_current_row_impl(uchar *buf, ibis::table::cursor *cursor) {
   }
 
 err:
+  if(rc < 0) rc = HA_ERR_CRASHED_ON_USAGE;   // FastBit could not read the value
+  thd->check_for_truncated_fields = saved_check;
   dbug_tmp_restore_column_map(table->write_set, org_bitmap);
   
   DBUG_RETURN(rc);
@@ -2021,7 +2065,10 @@ int ha_warp::write_row_impl(uchar *buf) {
     considered and ALPHA level feature.
   */
   /* the value of a partition is made by the partitioned table */
-  if(table->next_number_field && buf == table->record[0] && !is_partition_child) {
+  /* and not for the new version of a row that REPLACE or INSERT ... ON
+     DUPLICATE KEY UPDATE updates */
+  if(table->next_number_field && buf == table->record[0] && !is_partition_child &&
+     unique_exclude_rowid == 0) {
     int error;
     if((error = update_auto_increment())) DBUG_RETURN(error);
   }
@@ -2037,7 +2084,18 @@ int ha_warp::write_row_impl(uchar *buf) {
     is processed by Fastbit...  It is probably faster to construct a
     Fastbit row object but this is fast enough for now/ALPHA release.
   */
+  warp_nul_column = nullptr;
   ha_warp::encode_quote(buf);
+  if(warp_nul_column != nullptr) {
+    const std::string message = std::string("a NUL character in the column ") + warp_nul_column +
+                                ", which is not a binary string";
+    if(table->in_use->is_strict_mode()) {
+      my_error(ER_CHECK_NOT_IMPLEMENTED, MYF(0), message.c_str());
+      DBUG_RETURN(HA_ERR_GENERIC);
+    }
+    push_warning_printf(table->in_use, Sql_condition::SL_WARNING, ER_CHECK_NOT_IMPLEMENTED,
+                        ER_THD(table->in_use, ER_CHECK_NOT_IMPLEMENTED), message.c_str());
+  }
 
   /* The writer object caches rows in memory.  Memory is reserved
     for a given number of rows, which defaults to 1 million.  The
@@ -2112,6 +2170,16 @@ bool ha_warp::row_replaced_while_locking(uint64_t rowid, warp_trx *trx) {
   return replaced;
 }
 
+/* Does the statement use the table more than once (a self join, or the child
+   of a foreign key that it changes too)? */
+bool ha_warp::table_is_open_twice() const {
+  int uses = 0;
+  for(const TABLE *t = table->in_use->open_tables; t != nullptr; t = t->next) {
+    if(t->s == table->s) ++uses;
+  }
+  return uses > 1;
+}
+
 int ha_warp::update_row(const uchar *old_data, uchar *new_data) {
   DBUG_ENTER("ha_warp::update_row");
   auto current_trx = trx_for_write();
@@ -2166,6 +2234,12 @@ int ha_warp::update_row(const uchar *old_data, uchar *new_data) {
     current_trx->write_delete_log_rowid(deleted_rowid);
     
     warp_state->create_lock(deleted_rowid, current_trx, LOCK_HISTORY);
+
+    /* UPDATE t a JOIN t b SET a.x = ..., b.y = ... : the row is read again, by
+       the row id that it had, to change it for b */
+    if(thd_sql_command(table->in_use) == SQLCOM_UPDATE_MULTI && table_is_open_twice()) {
+      current_trx->replaced_rows[deleted_rowid] = current_rowid;
+    }
   }
   
   ha_statistic_increment(&System_status_var::ha_update_count);
@@ -4714,8 +4788,7 @@ fetch_again:
     if(!exists) {
       goto fetch_again;
     }
-    find_current_row(buf, cursor);
-    DBUG_RETURN(0);
+    DBUG_RETURN(find_current_row(buf, cursor));
   }
 
   is_trx_visible_to_read(row_trx_id);
@@ -4762,9 +4835,7 @@ fetch_again:
       }
     }  
   }
-  find_current_row(buf, cursor);
-
-  DBUG_RETURN(0);
+  DBUG_RETURN(find_current_row(buf, cursor));
 }
 
 /* Counts the rows that a scan of the table would return, without building a
@@ -4990,6 +5061,32 @@ int ha_warp::rnd_pos(uchar *buf, uchar *pos) {
   
   ha_statistic_increment(&System_status_var::ha_read_rnd_count);
   current_rowid = my_get_ptr(pos, ref_length);
+  if(warp_trx *trx = warp_get_trx(warp_hton, table->in_use); trx != NULL) {
+    /* the row was changed by this statement: the new version of it */
+    bool replaced = false;
+    for(auto it = trx->replaced_rows.find(current_rowid); it != trx->replaced_rows.end();
+        it = trx->replaced_rows.find(current_rowid)) {
+      current_rowid = it->second;
+      replaced = true;
+    }
+    if(replaced) {
+      /* it may be in the buffer of any handler of the table */
+      for(TABLE *t = table->in_use->open_tables; t != nullptr; t = t->next) {
+        if(t->s != table->s) continue;
+        const int flush_rc = warp_flush_table_rows(t);
+        if(flush_rc != 0) DBUG_RETURN(flush_rc);
+      }
+    }
+    if(thd_sql_command(table->in_use) == SQLCOM_DELETE_MULTI && warp_state->has_history_locks() &&
+       warp_state->get_history_lock(current_rowid) == trx->trx_id) {
+      DBUG_RETURN(HA_ERR_RECORD_DELETED);
+    }
+  }
+  /* a duplicate key of a row that this statement has written */
+  if(buffered_rowids.count(current_rowid) != 0) {
+    const int flush_rc = write_buffered_rows_to_disk();
+    if(flush_rc != 0) DBUG_RETURN(flush_rc);
+  }
   /* The columns of the statement: rnd_pos can be used without a scan of
      this handler, or after a scan that read other columns (INSERT ... ON
      DUPLICATE KEY UPDATE reads every column of the duplicate) */
@@ -8547,6 +8644,7 @@ int ha_warp::append_column_filter(const Item *cond,
     /* a TIMESTAMP column is stored in UTC, the temporal constants are times
        of the time zone of the session */
     bool timestamp_col = false;
+    bool string_col = false;
     int temporal_kind = 0;
     for (uint i = 0; i < tmp->arg_count; ++i) {
       if(arg[i]->type() == Item::Type::FIELD_ITEM) {
@@ -8556,6 +8654,8 @@ int ha_warp::append_column_filter(const Item *cond,
           timestamp_col = true;
         }
         temporal_kind = warp_temporal_kind(frt);
+        string_col = down_cast<Item_field *>(arg[i])->field->result_type() == STRING_RESULT &&
+                     temporal_kind == 0;
       }
     }
 
@@ -8703,6 +8803,12 @@ int ha_warp::append_column_filter(const Item *cond,
         build_where_clause += std::to_string(t);
         if(t > (1ULL << 53)) build_where_clause += "U";
         continue;
+      }
+
+      /* MySQL converts the string, or the number to a date */
+      if((string_col || temporal_kind != 0) &&
+         ((*arg)->type() == Item::Type::INT_ITEM || (*arg)->type() == Item::Type::REAL_ITEM)) {
+        return 0;
       }
 
       if((*arg)->type() == Item::Type::INT_ITEM) {
@@ -9053,15 +9159,15 @@ static bool warp_is_write_command(enum_sql_command sql_command) {
    A statement of a transaction that is not autocommit can be rolled back
    alone (see warp_trx::rollback): it writes one savepoint, for all its
    tables, before it changes anything. */
-static void warp_mark_trx_dirty(THD *thd, warp_trx *trx) {
+static void warp_mark_trx_dirty(warp_trx *trx) {
   if(!trx->dirty) {
     warp_state->register_open_trx(trx->trx_id);
     trx->open_registered = true;
     trx->dirty = true;
   }
   if(!trx->autocommit &&
-     trx->savepoint_query_id != (uint64_t)thd->query_id) {
-    trx->write_savepoint(thd->query_id);
+     trx->savepoint_query_id != trx->statement_id) {
+    trx->write_savepoint(trx->statement_id);
   }
 }
 
@@ -9081,6 +9187,14 @@ warp_trx* ha_warp::begin_statement(THD *thd, bool write_lock) {
 
   register_trx_with_mysql(thd, current_trx);
 
+  /* The statements of a trigger or a stored function have query ids of their
+     own, but they are rolled back with the statement that called them, which
+     has locked their tables too. */
+  if(thd->in_sub_stmt == 0 && current_trx->statement_id != (uint64_t)thd->query_id) {
+    current_trx->statement_id = thd->query_id;
+    current_trx->replaced_rows.clear();
+  }
+
   current_trx->for_update = write_lock;
 
   /* serializable isolation level takes shared locks on all visible rows traveresed
@@ -9097,7 +9211,7 @@ warp_trx* ha_warp::begin_statement(THD *thd, bool write_lock) {
     write_lock &&
     (thd->slave_thread || sql_command == SQLCOM_BINLOG_BASE64_EVENT);
   if(applying_row_events || warp_is_write_command(sql_command)) {
-    warp_mark_trx_dirty(thd, current_trx);
+    warp_mark_trx_dirty(current_trx);
   }
   return current_trx;
 }
@@ -9119,8 +9233,8 @@ warp_trx* ha_warp::trx_for_write() {
   }
   if(!current_trx->dirty ||
      (!current_trx->autocommit &&
-      current_trx->savepoint_query_id != (uint64_t)thd->query_id)) {
-    warp_mark_trx_dirty(thd, current_trx);
+      current_trx->savepoint_query_id != current_trx->statement_id)) {
+    warp_mark_trx_dirty(current_trx);
   }
   return current_trx;
 }
@@ -9550,6 +9664,11 @@ void warp_trx::commit() {
 
 // used when a transaction or statement rolls back
 void warp_trx::rollback(bool all) {
+  /* The last savepoint is the one of an earlier statement: this one has
+     changed nothing (a SELECT that failed). */
+  if(all == ROLLBACK_STATEMENT && !autocommit && savepoint_query_id != statement_id) {
+    return;
+  }
   commit_mtx.lock();
   /* a transaction without a log has changed nothing yet */
   if(dirty && log != NULL) {
@@ -9996,6 +10115,27 @@ warp_trx* warp_get_trx(handlerton* hton, THD* thd) {
    to do this work.
 */
 static int warp_commit_rows(handlerton* hton, THD *thd, bool commit_trx);
+static int warp_rollback_rows(handlerton* hton, THD *thd, bool rollback_trx);
+
+/* writes the rows that the handlers of a table have buffered */
+static int warp_flush_table_rows(TABLE *t) {
+  if(t->file == nullptr || t->s->db_type() != warp_ddl_hton) return 0;
+  if(t->part_info != nullptr) return down_cast<ha_warp_part *>(t->file)->flush_statement_rows();
+  return down_cast<ha_warp *>(t->file)->flush_statement_rows();
+}
+
+static int warp_flush_statement(THD *thd) {
+  int rc = 0;
+  for(TABLE *t = thd->open_tables; t != nullptr; t = t->next) {
+    const int table_rc = warp_flush_table_rows(t);
+    if(rc == 0) rc = table_rc;
+  }
+  for(TABLE *t = thd->temporary_tables; t != nullptr; t = t->next) {
+    const int table_rc = warp_flush_table_rows(t);
+    if(rc == 0) rc = table_rc;
+  }
+  return rc;
+}
 
 /* The rows first, then the DDL statement of the transaction (warp_ddl.h):
    the directories that it dropped are removed. */
@@ -10019,6 +10159,14 @@ static int warp_commit_rows(handlerton* hton, THD *thd, bool commit_trx) {
   auto current_trx = warp_get_trx(hton, thd);
   /* nothing to commit: the transaction has ended already */
   if(current_trx == NULL) return 0;
+
+  /* The rows of a statement with triggers or stored functions are still in the
+     buffers of the handlers, the server does not call end_bulk_insert for it */
+  const int flush_rc = warp_flush_statement(thd);
+  if(flush_rc != 0) {
+    warp_rollback_rows(hton, thd, commit_trx);
+    return flush_rc;
+  }
   
   if(commit_trx || current_trx->autocommit) {
     if(current_trx->dirty) {

@@ -240,6 +240,9 @@ static int warp_prepare(handlerton *hton, THD *thd, bool all) {
   warp_trx *trx = warp_get_trx(hton, thd);
   if(trx == NULL || !trx->dirty || trx->xa_prepared) return 0;
   if(!all && !trx->autocommit) return 0;
+  /* the rows of the statement that are still buffered (see warp_commit_rows) */
+  const int flush_rc = warp_flush_statement(thd);
+  if(flush_rc != 0) return flush_rc;
   const warp_ddl_session *ddl = warp_ddl_find(thd);
   const int prepared = warp_xa_prepare(trx, thd, ddl != nullptr && !ddl->log.ops.empty());
   if(prepared == 0) warp_ddl_pause(thd, 5);
@@ -275,8 +278,16 @@ static void warp_replace_native_transaction_in_thd(THD *thd, void *new_trx, void
   } else if(old->xa_prepared && old->xa_external) {
     warp_xa_detach(old);
     ha_data->ha_ptr = new_trx;
+  } else if(!old->dirty) {
+    /* A transaction that only read is not prepared, it ends here.  It is
+       registered as one of several statements: the statements after XA PREPARE
+       would become a part of it and never be committed. */
+    ha_data->ha_ptr = new_trx;
+    warp_state->free_locks(old);
+    delete old;
+    warp_state->cleanup_history_locks();
   }
-  /* a transaction that is not prepared stays the one of the session */
+  /* another transaction that is not prepared stays the one of the session */
 }
 
 /* a session that ends with a prepared XA transaction (xa_detach_on_prepare

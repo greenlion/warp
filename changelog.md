@@ -146,6 +146,10 @@
 
 ### Bug fixes
 
+- Rows of WARP tables: an UPDATE or DELETE that read the rows through an index
+  could change the wrong row, a condition that was pushed down could lose rows,
+  a failed statement in a transaction could leave some of its changes, and
+  strings with NUL characters were cut.
 - Several sessions that read an `ENUM` or `SET` column of a partition for the
   first time at the same moment could miss rows or fail. A session could wait
   for ever when another one had unloaded an index from the cache.

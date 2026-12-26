@@ -1,0 +1,113 @@
+# Statements that WARP and InnoDB must answer in the same way ($engine)
+eval CREATE TABLE r (id INT PRIMARY KEY, k INT UNIQUE, b TEXT, j JSON) ENGINE=$engine;
+INSERT INTO r VALUES (1, 1, 'old value', '{"a": "old"}');
+REPLACE INTO r VALUES (1, 1, 'NEW', '{"b": 1}');
+SELECT * FROM r;
+INSERT INTO r VALUES (1, 5, 'ZZ', '[1]') ON DUPLICATE KEY UPDATE k = VALUES(k), b = VALUES(b), j = VALUES(j);
+SELECT * FROM r;
+
+eval CREATE TABLE s (id INT, v VARCHAR(20), c CHAR(20), d DATE, dt DATETIME, t TIME) ENGINE=$engine;
+INSERT INTO s VALUES (1, '5', '5', '2020-01-01', '2020-01-01 10:00:00', '10:00:00'),
+                     (2, '0123', '0123', '2021-01-01', '2021-01-01', '00:01:39'),
+                     (3, 'abc', 'abc', '2022-01-01', '2022-01-01', '00:00:01');
+SELECT id FROM s WHERE v = 5 ORDER BY id;
+SELECT id FROM s WHERE c = 123 ORDER BY id;
+SELECT id FROM s WHERE v < 6 ORDER BY id;
+SELECT id FROM s WHERE v IN (5, 7) ORDER BY id;
+SELECT id FROM s WHERE v BETWEEN 5 AND 200 ORDER BY id;
+SELECT id FROM s WHERE v = 5e0 ORDER BY id;
+SELECT id FROM s WHERE d IN (20200101, 20210101) ORDER BY id;
+SELECT id FROM s WHERE dt IN (20200101100000, 20210101) ORDER BY id;
+SELECT id FROM s WHERE t IN (100000, 1) ORDER BY id;
+PREPARE p FROM 'SELECT id FROM s WHERE v = ? ORDER BY id';
+SET @v = 5;
+EXECUTE p USING @v;
+DROP PREPARE p;
+SET SESSION sql_mode = '';
+UPDATE s JOIN (SELECT 1 x) q SET s.v = 'hit' WHERE s.v = 6;
+DELETE s FROM s JOIN (SELECT 1 x) q WHERE s.v = 123;
+SELECT id, v FROM s ORDER BY id;
+
+eval CREATE TABLE e (id INT, e ENUM('a','b'), d DATE, dt DATETIME, s VARCHAR(10), n INT) ENGINE=$engine;
+INSERT INTO e VALUES (1, 'a', '2020-01-01', '2020-01-01', 'one', 11), (2, 'zz', '0000-00-00', '0000-00-00', 'two', 22);
+SET SESSION sql_mode = 'ALLOW_INVALID_DATES';
+INSERT INTO e VALUES (3, 'b', '2020-02-00', '2020-02-00 01:02:03', 'three', 33);
+SET SESSION sql_mode = DEFAULT;
+SELECT * FROM e ORDER BY id;
+SELECT SUM(n) FROM e;
+UPDATE e SET id = id + 10;
+SELECT * FROM e ORDER BY id;
+
+eval CREATE TABLE l (a INT) ENGINE=$engine;
+eval CREATE TABLE tr (id INT PRIMARY KEY) ENGINE=$engine;
+CREATE TRIGGER tr_ai AFTER INSERT ON tr FOR EACH ROW INSERT INTO l VALUES (NEW.id);
+BEGIN;
+INSERT INTO tr VALUES (7);
+--error ER_DUP_ENTRY
+INSERT INTO tr VALUES (1), (2), (1);
+COMMIT;
+SELECT * FROM tr;
+SELECT * FROM l;
+DELIMITER |;
+CREATE FUNCTION f(x INT) RETURNS INT
+BEGIN
+  INSERT INTO l VALUES (x);
+  IF x = 3 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'three'; END IF;
+  RETURN x;
+END|
+DELIMITER ;|
+BEGIN;
+INSERT INTO l VALUES (100);
+--error ER_SIGNAL_EXCEPTION
+SELECT f(1), f(2), f(3);
+COMMIT;
+SELECT * FROM l ORDER BY a;
+DROP FUNCTION f;
+
+eval CREATE TABLE u (id INT, x INT, y INT) ENGINE=$engine;
+INSERT INTO u VALUES (1, 1, 1), (2, 2, 2);
+UPDATE u a JOIN u b ON a.id = b.id SET a.x = a.x + 10, b.y = b.y + 10;
+SELECT * FROM u ORDER BY id;
+UPDATE u a JOIN u b ON a.id = b.id JOIN u c ON a.id = c.id SET a.x = 0, b.y = b.y + 1, c.id = c.id + 5;
+SELECT * FROM u ORDER BY id;
+DELETE a, b FROM u a JOIN u b ON a.id = b.id WHERE a.id = 6;
+SELECT * FROM u ORDER BY id;
+eval CREATE TABLE uk (id INT PRIMARY KEY, x INT, y INT) ENGINE=$engine;
+INSERT INTO uk VALUES (1, 1, 1), (2, 2, 2);
+UPDATE uk a JOIN uk b ON a.id = b.id SET a.x = a.x + 10, b.y = b.y + 10;
+SELECT * FROM uk ORDER BY id;
+
+eval CREATE TABLE p (id INT PRIMARY KEY) ENGINE=$engine;
+eval CREATE TABLE c (pid INT, v INT, FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE) ENGINE=$engine;
+INSERT INTO p VALUES (1);
+INSERT INTO c VALUES (1, 1);
+UPDATE p JOIN c ON c.pid = p.id SET p.id = p.id + 10, c.v = c.v + 100;
+SELECT * FROM p;
+SELECT * FROM c;
+
+eval CREATE TABLE rt (id INT PRIMARY KEY, v INT) ENGINE=$engine;
+CREATE TRIGGER rt_ad AFTER DELETE ON rt FOR EACH ROW SET @x = 1;
+REPLACE INTO rt VALUES (1, 1), (1, 2);
+SELECT * FROM rt;
+
+eval CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE) ENGINE=$engine;
+INSERT INTO ai (k) VALUES (1);
+INSERT INTO ai (k) VALUES (2);
+REPLACE INTO ai (k) VALUES (1);
+SELECT * FROM ai ORDER BY id;
+SELECT LAST_INSERT_ID();
+INSERT INTO ai (k) VALUES (2) ON DUPLICATE KEY UPDATE id = 0;
+SELECT * FROM ai ORDER BY id;
+
+eval CREATE TABLE nu (id INT, k INT, b TEXT, ts TIMESTAMP DEFAULT '2020-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP) ENGINE=$engine;
+INSERT INTO nu (id, k, b) VALUES (1, 5, 'x'), (2, NULL, NULL), (3, 6, 'y'), (4, NULL, NULL);
+UPDATE nu SET k = k + 0;
+SELECT ROW_COUNT();
+SELECT * FROM nu ORDER BY id;
+
+eval CREATE TABLE pc (c CHAR(5) COLLATE utf8mb4_0900_ai_ci) ENGINE=$engine;
+SET SESSION sql_mode = 'PAD_CHAR_TO_FULL_LENGTH';
+INSERT INTO pc VALUES ('ab');
+SET SESSION sql_mode = DEFAULT;
+SELECT * FROM pc WHERE c = 'ab';
+DROP TABLE r, s, e, tr, l, u, uk, c, p, rt, ai, nu, pc;

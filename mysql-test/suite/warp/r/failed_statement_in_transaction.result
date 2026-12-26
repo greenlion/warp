@@ -1,0 +1,63 @@
+# A SELECT that fails does not undo the statement before it
+CREATE TABLE t (id INT, v INT) ENGINE=WARP;
+INSERT INTO t VALUES (1, 1), (2, 2);
+BEGIN;
+INSERT INTO t VALUES (10, 10);
+SELECT (SELECT id FROM t) x;
+ERROR 21000: Subquery returns more than 1 row
+SELECT (SELECT id FROM t) x;
+ERROR 21000: Subquery returns more than 1 row
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v
+1	1
+2	2
+10	10
+BEGIN;
+DELETE FROM t WHERE id = 1;
+SELECT id FROM t WHERE id = (SELECT id FROM t);
+ERROR 21000: Subquery returns more than 1 row
+# a statement that changes rows and fails is undone alone
+UPDATE t SET v = v + 9223372036854775807 ORDER BY id;
+ERROR 22003: BIGINT value is out of range in '(`test`.`t`.`v` + 9223372036854775807)'
+SELECT * FROM t ORDER BY id;
+id	v
+2	2
+10	10
+COMMIT;
+SELECT * FROM t ORDER BY id;
+id	v
+2	2
+10	10
+# XA PREPARE of a transaction that only read
+XA START 'a';
+SELECT COUNT(*) FROM t;
+COUNT(*)
+2
+XA END 'a';
+XA PREPARE 'a';
+XA COMMIT 'a';
+INSERT INTO t VALUES (20, 20);
+INSERT INTO t VALUES (21, 21);
+SELECT * FROM t ORDER BY id;
+id	v
+2	2
+10	10
+20	20
+21	21
+# REPLACE of rows whose deletion was rolled back, with an older transaction
+CREATE TABLE h (id INT PRIMARY KEY, u INT, UNIQUE KEY (u)) ENGINE=WARP;
+INSERT INTO h VALUES (1, 1), (2, 2);
+XA START 'old';
+INSERT INTO t VALUES (30, 30);
+XA END 'old';
+XA PREPARE 'old';
+BEGIN;
+DELETE FROM h;
+ROLLBACK;
+REPLACE INTO h VALUES (1, 2);
+SELECT * FROM h;
+id	u
+1	2
+XA ROLLBACK 'old';
+DROP TABLE t, h;

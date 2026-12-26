@@ -1,0 +1,380 @@
+# The same statements for WARP and InnoDB, the results must be the same
+# WARP
+CREATE TABLE r (id INT PRIMARY KEY, k INT UNIQUE, b TEXT, j JSON) ENGINE=WARP;
+INSERT INTO r VALUES (1, 1, 'old value', '{"a": "old"}');
+REPLACE INTO r VALUES (1, 1, 'NEW', '{"b": 1}');
+SELECT * FROM r;
+id	k	b	j
+1	1	NEW	{"b": 1}
+INSERT INTO r VALUES (1, 5, 'ZZ', '[1]') ON DUPLICATE KEY UPDATE k = VALUES(k), b = VALUES(b), j = VALUES(j);
+SELECT * FROM r;
+id	k	b	j
+1	5	ZZ	[1]
+CREATE TABLE s (id INT, v VARCHAR(20), c CHAR(20), d DATE, dt DATETIME, t TIME) ENGINE=WARP;
+INSERT INTO s VALUES (1, '5', '5', '2020-01-01', '2020-01-01 10:00:00', '10:00:00'),
+(2, '0123', '0123', '2021-01-01', '2021-01-01', '00:01:39'),
+(3, 'abc', 'abc', '2022-01-01', '2022-01-01', '00:00:01');
+SELECT id FROM s WHERE v = 5 ORDER BY id;
+id
+1
+SELECT id FROM s WHERE c = 123 ORDER BY id;
+id
+2
+SELECT id FROM s WHERE v < 6 ORDER BY id;
+id
+1
+3
+SELECT id FROM s WHERE v IN (5, 7) ORDER BY id;
+id
+1
+SELECT id FROM s WHERE v BETWEEN 5 AND 200 ORDER BY id;
+id
+1
+2
+SELECT id FROM s WHERE v = 5e0 ORDER BY id;
+id
+1
+SELECT id FROM s WHERE d IN (20200101, 20210101) ORDER BY id;
+id
+1
+2
+SELECT id FROM s WHERE dt IN (20200101100000, 20210101) ORDER BY id;
+id
+1
+2
+SELECT id FROM s WHERE t IN (100000, 1) ORDER BY id;
+id
+1
+3
+PREPARE p FROM 'SELECT id FROM s WHERE v = ? ORDER BY id';
+SET @v = 5;
+EXECUTE p USING @v;
+id
+1
+DROP PREPARE p;
+SET SESSION sql_mode = '';
+UPDATE s JOIN (SELECT 1 x) q SET s.v = 'hit' WHERE s.v = 6;
+DELETE s FROM s JOIN (SELECT 1 x) q WHERE s.v = 123;
+SELECT id, v FROM s ORDER BY id;
+id	v
+1	5
+3	abc
+CREATE TABLE e (id INT, e ENUM('a','b'), d DATE, dt DATETIME, s VARCHAR(10), n INT) ENGINE=WARP;
+INSERT INTO e VALUES (1, 'a', '2020-01-01', '2020-01-01', 'one', 11), (2, 'zz', '0000-00-00', '0000-00-00', 'two', 22);
+SET SESSION sql_mode = 'ALLOW_INVALID_DATES';
+INSERT INTO e VALUES (3, 'b', '2020-02-00', '2020-02-00 01:02:03', 'three', 33);
+SET SESSION sql_mode = DEFAULT;
+SELECT * FROM e ORDER BY id;
+id	e	d	dt	s	n
+1	a	2020-01-01	2020-01-01 00:00:00	one	11
+2		0000-00-00	0000-00-00 00:00:00	two	22
+3	b	2020-02-00	2020-02-00 01:02:03	three	33
+SELECT SUM(n) FROM e;
+SUM(n)
+66
+UPDATE e SET id = id + 10;
+SELECT * FROM e ORDER BY id;
+id	e	d	dt	s	n
+11	a	2020-01-01	2020-01-01 00:00:00	one	11
+12		0000-00-00	0000-00-00 00:00:00	two	22
+13	b	2020-02-00	2020-02-00 01:02:03	three	33
+CREATE TABLE l (a INT) ENGINE=WARP;
+CREATE TABLE tr (id INT PRIMARY KEY) ENGINE=WARP;
+CREATE TRIGGER tr_ai AFTER INSERT ON tr FOR EACH ROW INSERT INTO l VALUES (NEW.id);
+BEGIN;
+INSERT INTO tr VALUES (7);
+INSERT INTO tr VALUES (1), (2), (1);
+ERROR 23000: Duplicate entry '1' for key 'tr.PRIMARY'
+COMMIT;
+SELECT * FROM tr;
+id
+7
+SELECT * FROM l;
+a
+7
+CREATE FUNCTION f(x INT) RETURNS INT
+BEGIN
+INSERT INTO l VALUES (x);
+IF x = 3 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'three'; END IF;
+RETURN x;
+END|
+BEGIN;
+INSERT INTO l VALUES (100);
+SELECT f(1), f(2), f(3);
+ERROR 45000: three
+COMMIT;
+SELECT * FROM l ORDER BY a;
+a
+7
+100
+DROP FUNCTION f;
+CREATE TABLE u (id INT, x INT, y INT) ENGINE=WARP;
+INSERT INTO u VALUES (1, 1, 1), (2, 2, 2);
+UPDATE u a JOIN u b ON a.id = b.id SET a.x = a.x + 10, b.y = b.y + 10;
+SELECT * FROM u ORDER BY id;
+id	x	y
+1	11	11
+2	12	12
+UPDATE u a JOIN u b ON a.id = b.id JOIN u c ON a.id = c.id SET a.x = 0, b.y = b.y + 1, c.id = c.id + 5;
+SELECT * FROM u ORDER BY id;
+id	x	y
+6	0	12
+7	0	13
+DELETE a, b FROM u a JOIN u b ON a.id = b.id WHERE a.id = 6;
+SELECT * FROM u ORDER BY id;
+id	x	y
+7	0	13
+CREATE TABLE uk (id INT PRIMARY KEY, x INT, y INT) ENGINE=WARP;
+INSERT INTO uk VALUES (1, 1, 1), (2, 2, 2);
+UPDATE uk a JOIN uk b ON a.id = b.id SET a.x = a.x + 10, b.y = b.y + 10;
+SELECT * FROM uk ORDER BY id;
+id	x	y
+1	11	11
+2	12	12
+CREATE TABLE p (id INT PRIMARY KEY) ENGINE=WARP;
+CREATE TABLE c (pid INT, v INT, FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE) ENGINE=WARP;
+INSERT INTO p VALUES (1);
+INSERT INTO c VALUES (1, 1);
+UPDATE p JOIN c ON c.pid = p.id SET p.id = p.id + 10, c.v = c.v + 100;
+SELECT * FROM p;
+id
+11
+SELECT * FROM c;
+pid	v
+11	101
+CREATE TABLE rt (id INT PRIMARY KEY, v INT) ENGINE=WARP;
+CREATE TRIGGER rt_ad AFTER DELETE ON rt FOR EACH ROW SET @x = 1;
+REPLACE INTO rt VALUES (1, 1), (1, 2);
+SELECT * FROM rt;
+id	v
+1	2
+CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE) ENGINE=WARP;
+INSERT INTO ai (k) VALUES (1);
+INSERT INTO ai (k) VALUES (2);
+REPLACE INTO ai (k) VALUES (1);
+SELECT * FROM ai ORDER BY id;
+id	k
+2	2
+3	1
+SELECT LAST_INSERT_ID();
+LAST_INSERT_ID()
+3
+INSERT INTO ai (k) VALUES (2) ON DUPLICATE KEY UPDATE id = 0;
+SELECT * FROM ai ORDER BY id;
+id	k
+0	2
+3	1
+CREATE TABLE nu (id INT, k INT, b TEXT, ts TIMESTAMP DEFAULT '2020-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP) ENGINE=WARP;
+INSERT INTO nu (id, k, b) VALUES (1, 5, 'x'), (2, NULL, NULL), (3, 6, 'y'), (4, NULL, NULL);
+UPDATE nu SET k = k + 0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+SELECT * FROM nu ORDER BY id;
+id	k	b	ts
+1	5	x	2020-01-01 00:00:00
+2	NULL	NULL	2020-01-01 00:00:00
+3	6	y	2020-01-01 00:00:00
+4	NULL	NULL	2020-01-01 00:00:00
+CREATE TABLE pc (c CHAR(5) COLLATE utf8mb4_0900_ai_ci) ENGINE=WARP;
+SET SESSION sql_mode = 'PAD_CHAR_TO_FULL_LENGTH';
+INSERT INTO pc VALUES ('ab');
+SET SESSION sql_mode = DEFAULT;
+SELECT * FROM pc WHERE c = 'ab';
+c
+ab
+DROP TABLE r, s, e, tr, l, u, uk, c, p, rt, ai, nu, pc;
+# InnoDB
+CREATE TABLE r (id INT PRIMARY KEY, k INT UNIQUE, b TEXT, j JSON) ENGINE=InnoDB;
+INSERT INTO r VALUES (1, 1, 'old value', '{"a": "old"}');
+REPLACE INTO r VALUES (1, 1, 'NEW', '{"b": 1}');
+SELECT * FROM r;
+id	k	b	j
+1	1	NEW	{"b": 1}
+INSERT INTO r VALUES (1, 5, 'ZZ', '[1]') ON DUPLICATE KEY UPDATE k = VALUES(k), b = VALUES(b), j = VALUES(j);
+SELECT * FROM r;
+id	k	b	j
+1	5	ZZ	[1]
+CREATE TABLE s (id INT, v VARCHAR(20), c CHAR(20), d DATE, dt DATETIME, t TIME) ENGINE=InnoDB;
+INSERT INTO s VALUES (1, '5', '5', '2020-01-01', '2020-01-01 10:00:00', '10:00:00'),
+(2, '0123', '0123', '2021-01-01', '2021-01-01', '00:01:39'),
+(3, 'abc', 'abc', '2022-01-01', '2022-01-01', '00:00:01');
+SELECT id FROM s WHERE v = 5 ORDER BY id;
+id
+1
+SELECT id FROM s WHERE c = 123 ORDER BY id;
+id
+2
+SELECT id FROM s WHERE v < 6 ORDER BY id;
+id
+1
+3
+SELECT id FROM s WHERE v IN (5, 7) ORDER BY id;
+id
+1
+SELECT id FROM s WHERE v BETWEEN 5 AND 200 ORDER BY id;
+id
+1
+2
+SELECT id FROM s WHERE v = 5e0 ORDER BY id;
+id
+1
+SELECT id FROM s WHERE d IN (20200101, 20210101) ORDER BY id;
+id
+1
+2
+SELECT id FROM s WHERE dt IN (20200101100000, 20210101) ORDER BY id;
+id
+1
+2
+SELECT id FROM s WHERE t IN (100000, 1) ORDER BY id;
+id
+1
+3
+PREPARE p FROM 'SELECT id FROM s WHERE v = ? ORDER BY id';
+SET @v = 5;
+EXECUTE p USING @v;
+id
+1
+DROP PREPARE p;
+SET SESSION sql_mode = '';
+UPDATE s JOIN (SELECT 1 x) q SET s.v = 'hit' WHERE s.v = 6;
+DELETE s FROM s JOIN (SELECT 1 x) q WHERE s.v = 123;
+SELECT id, v FROM s ORDER BY id;
+id	v
+1	5
+3	abc
+CREATE TABLE e (id INT, e ENUM('a','b'), d DATE, dt DATETIME, s VARCHAR(10), n INT) ENGINE=InnoDB;
+INSERT INTO e VALUES (1, 'a', '2020-01-01', '2020-01-01', 'one', 11), (2, 'zz', '0000-00-00', '0000-00-00', 'two', 22);
+SET SESSION sql_mode = 'ALLOW_INVALID_DATES';
+INSERT INTO e VALUES (3, 'b', '2020-02-00', '2020-02-00 01:02:03', 'three', 33);
+SET SESSION sql_mode = DEFAULT;
+SELECT * FROM e ORDER BY id;
+id	e	d	dt	s	n
+1	a	2020-01-01	2020-01-01 00:00:00	one	11
+2		0000-00-00	0000-00-00 00:00:00	two	22
+3	b	2020-02-00	2020-02-00 01:02:03	three	33
+SELECT SUM(n) FROM e;
+SUM(n)
+66
+UPDATE e SET id = id + 10;
+SELECT * FROM e ORDER BY id;
+id	e	d	dt	s	n
+11	a	2020-01-01	2020-01-01 00:00:00	one	11
+12		0000-00-00	0000-00-00 00:00:00	two	22
+13	b	2020-02-00	2020-02-00 01:02:03	three	33
+CREATE TABLE l (a INT) ENGINE=InnoDB;
+CREATE TABLE tr (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TRIGGER tr_ai AFTER INSERT ON tr FOR EACH ROW INSERT INTO l VALUES (NEW.id);
+BEGIN;
+INSERT INTO tr VALUES (7);
+INSERT INTO tr VALUES (1), (2), (1);
+ERROR 23000: Duplicate entry '1' for key 'tr.PRIMARY'
+COMMIT;
+SELECT * FROM tr;
+id
+7
+SELECT * FROM l;
+a
+7
+CREATE FUNCTION f(x INT) RETURNS INT
+BEGIN
+INSERT INTO l VALUES (x);
+IF x = 3 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'three'; END IF;
+RETURN x;
+END|
+BEGIN;
+INSERT INTO l VALUES (100);
+SELECT f(1), f(2), f(3);
+ERROR 45000: three
+COMMIT;
+SELECT * FROM l ORDER BY a;
+a
+7
+100
+DROP FUNCTION f;
+CREATE TABLE u (id INT, x INT, y INT) ENGINE=InnoDB;
+INSERT INTO u VALUES (1, 1, 1), (2, 2, 2);
+UPDATE u a JOIN u b ON a.id = b.id SET a.x = a.x + 10, b.y = b.y + 10;
+SELECT * FROM u ORDER BY id;
+id	x	y
+1	11	11
+2	12	12
+UPDATE u a JOIN u b ON a.id = b.id JOIN u c ON a.id = c.id SET a.x = 0, b.y = b.y + 1, c.id = c.id + 5;
+SELECT * FROM u ORDER BY id;
+id	x	y
+6	0	12
+7	0	13
+DELETE a, b FROM u a JOIN u b ON a.id = b.id WHERE a.id = 6;
+SELECT * FROM u ORDER BY id;
+id	x	y
+7	0	13
+CREATE TABLE uk (id INT PRIMARY KEY, x INT, y INT) ENGINE=InnoDB;
+INSERT INTO uk VALUES (1, 1, 1), (2, 2, 2);
+UPDATE uk a JOIN uk b ON a.id = b.id SET a.x = a.x + 10, b.y = b.y + 10;
+SELECT * FROM uk ORDER BY id;
+id	x	y
+1	11	11
+2	12	12
+CREATE TABLE p (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE c (pid INT, v INT, FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE) ENGINE=InnoDB;
+INSERT INTO p VALUES (1);
+INSERT INTO c VALUES (1, 1);
+UPDATE p JOIN c ON c.pid = p.id SET p.id = p.id + 10, c.v = c.v + 100;
+SELECT * FROM p;
+id
+11
+SELECT * FROM c;
+pid	v
+11	101
+CREATE TABLE rt (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TRIGGER rt_ad AFTER DELETE ON rt FOR EACH ROW SET @x = 1;
+REPLACE INTO rt VALUES (1, 1), (1, 2);
+SELECT * FROM rt;
+id	v
+1	2
+CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE) ENGINE=InnoDB;
+INSERT INTO ai (k) VALUES (1);
+INSERT INTO ai (k) VALUES (2);
+REPLACE INTO ai (k) VALUES (1);
+SELECT * FROM ai ORDER BY id;
+id	k
+2	2
+3	1
+SELECT LAST_INSERT_ID();
+LAST_INSERT_ID()
+3
+INSERT INTO ai (k) VALUES (2) ON DUPLICATE KEY UPDATE id = 0;
+SELECT * FROM ai ORDER BY id;
+id	k
+0	2
+3	1
+CREATE TABLE nu (id INT, k INT, b TEXT, ts TIMESTAMP DEFAULT '2020-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP) ENGINE=InnoDB;
+INSERT INTO nu (id, k, b) VALUES (1, 5, 'x'), (2, NULL, NULL), (3, 6, 'y'), (4, NULL, NULL);
+UPDATE nu SET k = k + 0;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+SELECT * FROM nu ORDER BY id;
+id	k	b	ts
+1	5	x	2020-01-01 00:00:00
+2	NULL	NULL	2020-01-01 00:00:00
+3	6	y	2020-01-01 00:00:00
+4	NULL	NULL	2020-01-01 00:00:00
+CREATE TABLE pc (c CHAR(5) COLLATE utf8mb4_0900_ai_ci) ENGINE=InnoDB;
+SET SESSION sql_mode = 'PAD_CHAR_TO_FULL_LENGTH';
+INSERT INTO pc VALUES ('ab');
+SET SESSION sql_mode = DEFAULT;
+SELECT * FROM pc WHERE c = 'ab';
+c
+ab
+DROP TABLE r, s, e, tr, l, u, uk, c, p, rt, ai, nu, pc;
+# a character that WARP can not store
+CREATE TABLE z (id INT, s VARCHAR(10), b VARBINARY(10)) ENGINE=WARP;
+INSERT INTO z VALUES (1, 'a\0b', 'a\0b');
+ERROR 42000: The storage engine for the table doesn't support a NUL character in the column s, which is not a binary string
+INSERT INTO z VALUES (2, 'ab', 'a\0b');
+SELECT id, HEX(s), HEX(b) FROM z;
+id	HEX(s)	HEX(b)
+2	6162	610062
+DROP TABLE z;

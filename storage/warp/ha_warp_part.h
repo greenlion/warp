@@ -95,6 +95,7 @@ class ha_warp_part : public handler,
   int start_stmt(THD *thd, thr_lock_type lock_type) override;
   void start_bulk_insert(ha_rows rows) override;
   int end_bulk_insert() override;
+  int flush_statement_rows();
   int extra(enum ha_extra_function operation) override;
   int reset() override;
 

@@ -979,6 +979,12 @@ class warp_trx {
      undoing what the log has after it (see rollback).  query_id is the
      statement that has written the last savepoint. */
   uint64_t savepoint_query_id = 0;
+  /* the query id of the statement, not of the ones of its triggers and stored
+     functions */
+  uint64_t statement_id = 0;
+  /* the row ids of the new versions of the rows that the statement changed, if
+     it may read them again (see ha_warp::rnd_pos) */
+  std::unordered_map<uint64_t, uint64_t> replaced_rows;
   void write_savepoint(uint64_t query_id);
   void open_log();
 
@@ -1943,6 +1949,7 @@ class ha_warp : public handler {
   int info(uint);
   int extra(enum ha_extra_function operation);
   int flush_statement_rows();
+  bool table_is_open_twice() const;
   int reset() override {
     /* end of the statement: the rows it wrote that are still buffered */
     const int flush_rc = flush_statement_rows();
