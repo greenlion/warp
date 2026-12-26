@@ -3808,7 +3808,12 @@ int ha_warp::rnd_init_impl(bool) {
   if(par_join && !warp_pj_suspended) {
     /* the tables of the query are joined by the engine, the rows are the
        joined rows */
-    DBUG_RETURN(pj_run());
+    /* The rows are read by their numbers after the join: a purge, which gives
+       them other numbers and files, waits until the scan ends */
+    acquire_scan_lease();
+    const int rc = pj_run();
+    if(rc != 0) release_scan_lease();
+    DBUG_RETURN(rc);
   }
   if(pj_following() && !warp_pj_suspended) {
     /* a table of the join of the engine: one row for every probe row */
