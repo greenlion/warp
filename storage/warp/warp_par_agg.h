@@ -2144,8 +2144,7 @@ static bool warp_pa_partition(warp_pa_plan &plan, ibis::part *part, const warp_s
     hits = &everything;
   } else {
     query.reset(new ibis::query((const char *)0, part, (const char *)0));
-    query->addConditions(plan.where.c_str());
-    if(query->evaluate() < 0) {
+    if(query->addConditions(plan.where.c_str()) < 0 || query->evaluate() < 0) {
       *error = std::string("could not evaluate the condition on ") + dir;
       return false;
     }

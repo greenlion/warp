@@ -4409,7 +4409,11 @@ fetch_again:
         push_where_clause = "1=1";
       }
       
-      column_query->addConditions(push_where_clause.c_str());
+      if(column_query->addConditions(push_where_clause.c_str()) < 0) {
+        sql_print_error("WARP: FastBit does not take the condition %s", push_where_clause.c_str());
+        join_error = 1;
+        break;
+      }
       /* the worker evaluates the condition (exec_pushdown_join), the
          partitions are evaluated at the same time */
       {
@@ -8043,8 +8047,7 @@ bool ha_warp::semi_values_of(const std::shared_ptr<warp_semi_in> &candidate, std
         continue;
       }
       ibis::query query((const char *)0, part, (const char *)0);
-      query.addConditions(where.c_str());
-      if(query.evaluate() < 0) {
+      if(query.addConditions(where.c_str()) < 0 || query.evaluate() < 0) {
         failed = true;
         continue;
       }
@@ -8729,6 +8732,19 @@ int ha_warp::append_column_filter(const Item *cond,
 
     /* BETWEEN AND IN() need some special syntax handling */
     size_t last_in_value = 0;
+    /* where the packed temporal constants without a suffix end, and whether
+       there is one with a suffix */
+    std::vector<size_t> plain_temporals;
+    bool exact_temporal = false;
+    if(temporal_kind != 0) {
+      /* A constant is evaluated below, and an invalid one has another value
+         for MySQL after that: not if MySQL evaluates the condition because
+         something else in it is not a constant. */
+      for(uint a = 0; a < tmp->arg_count; ++a) {
+        Item *item = tmp->arguments()[a];
+        if(item->type() != Item::Type::FIELD_ITEM && !item->const_for_execution()) return 0;
+      }
+    }
     for (uint i = 0; i < tmp->arg_count; ++i, ++arg) {
       if(i > 0) {
         if(!is_between && !is_in) { /* normal <, >, =, LIKE, etc */
@@ -8826,7 +8842,12 @@ int ha_warp::append_column_filter(const Item *cond,
            holds: an exact 64-bit unsigned constant, or the comparison finds
            nothing when a column is scanned instead of looked up in an index */
         build_where_clause += std::to_string(t);
-        if(t > (1ULL << 53)) build_where_clause += "U";
+        if(t > (1ULL << 53)) {
+          build_where_clause += "U";
+          exact_temporal = true;
+        } else {
+          plain_temporals.push_back(build_where_clause.size());
+        }
         continue;
       }
 
@@ -8898,6 +8919,15 @@ int ha_warp::append_column_filter(const Item *cond,
          condition.  Every supported argument type is handled above and
          continues the loop. */
       return 0;
+    }
+
+    if(exact_temporal) {
+      /* FastBit takes only lists and ranges whose numbers are of one kind: a
+         zero date has the suffix too when another value needs it */
+      for(size_t k = plain_temporals.size(); k-- > 0;) {
+        build_where_clause.insert(plain_temporals[k], "U");
+        if(plain_temporals[k] < last_in_value) ++last_in_value;
+      }
     }
 
     if(is_in) {
