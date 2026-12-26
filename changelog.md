@@ -150,6 +150,11 @@
   could change the wrong row, a condition that was pushed down could lose rows,
   a failed statement in a transaction could leave some of its changes, and
   strings with NUL characters were cut.
+- Transactions: a statement of a READ COMMITTED transaction could see a part of
+  the changes of another transaction. `SELECT ... FOR UPDATE` that waited for a
+  row returned the row as it was before the wait; it now fails with
+  `ER_LOCK_DEADLOCK` and the transaction can be started again. After a crash,
+  the rows of an `UPDATE` that was not in the binary log could be there twice.
 - A statement that cannot get a row lock reports `ER_LOCK_WAIT_TIMEOUT` (1205),
   and `ER_QUERY_INTERRUPTED` (1317) after `KILL`, instead of `ER_GET_ERRNO`
   (1030).
