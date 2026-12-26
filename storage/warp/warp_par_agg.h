@@ -827,7 +827,7 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
     if(agg_path->aggregate().olap != UNSPECIFIED_OLAP_TYPE) {
       return (warp_pa_no(__LINE__), none);
     }
-    group = join->group_list.order;
+    group = warp_star_group_list(join);
     if(group != nullptr && !sorted) {
       return (warp_pa_no(__LINE__), none);
     }
@@ -2416,6 +2416,40 @@ int ha_warp::pa_next(uchar *) {
 static bool warp_pa_install(THD *thd, std::shared_ptr<warp_pa_plan> plan, AccessPath **slot, AccessPath **top_slot,
                             AccessPath *stream);
 
+/* Does the ORDER BY of the query rely on the sort below the aggregation?  The
+   sort for the GROUP BY gives the order of the result too if there is no sort
+   above the aggregation. */
+static bool warp_pa_order_needed(const JOIN *join, const AccessPath *agg) {
+  if(join->query_block->order_list.elements == 0) return false;
+  AccessPath *root = const_cast<JOIN *>(join)->root_access_path();
+  if(root == nullptr) return true;
+  bool sorted_above = false;
+  WalkAccessPaths(root, join, WalkAccessPathPolicy::ENTIRE_QUERY_BLOCK, [&](AccessPath *path, const JOIN *) {
+    if(path->type == AccessPath::SORT) {
+      WalkAccessPaths(path->sort().child, join, WalkAccessPathPolicy::ENTIRE_QUERY_BLOCK,
+                      [&](AccessPath *below, const JOIN *) {
+                        sorted_above = sorted_above || below == agg;
+                        return sorted_above;
+                      });
+    }
+    return sorted_above;
+  });
+  return !sorted_above;
+}
+
+/* Keeps the sort between the scan of the groups and the aggregation of MySQL
+   if the order of the result depends on it.  Returns false if that is not
+   possible: the constants that replace the arguments of the aggregates would
+   have the values of the last row that is sorted. */
+static bool warp_pa_keep_order(warp_pa_plan *plan, const JOIN *join, const AccessPath *agg) {
+  if(!plan->adjacent || !warp_pa_order_needed(join, agg)) return true;
+  for(const auto &a : plan->aggs) {
+    if(a.replaced) return warp_pa_no(__LINE__);
+  }
+  plan->adjacent = false;
+  return true;
+}
+
 static bool warp_pa_replace(THD *thd, AccessPath *agg, const JOIN *join) {
   /* COUNT(DISTINCT) is aggregated over sorted rows that a STREAM path copies
      into a temporary table */
@@ -2439,7 +2473,7 @@ static bool warp_pa_replace(THD *thd, AccessPath *agg, const JOIN *join) {
     return warp_pa_no(__LINE__);
   }
   std::shared_ptr<warp_pa_plan> plan = warp_pa_make_plan(thd, agg, slot, join, stream, sorted);
-  if(!plan) {
+  if(!plan || !warp_pa_keep_order(plan.get(), join, agg)) {
     return false;
   }
   return warp_pa_install(thd, plan, slot, top_slot, stream);
@@ -2584,7 +2618,7 @@ static std::shared_ptr<warp_pa_plan> warp_pja_make_plan(THD *thd, AccessPath *ag
     if(agg_path->aggregate().olap != UNSPECIFIED_OLAP_TYPE) {
       return (warp_pa_no(__LINE__), none);
     }
-    group = join->group_list.order;
+    group = warp_star_group_list(join);
     if(group != nullptr && !sorted) {
       return (warp_pa_no(__LINE__), none);
     }
@@ -2751,7 +2785,7 @@ static bool warp_pja_replace(THD *thd, AccessPath *agg, const JOIN *join) {
     slot = &(*slot)->sort().child;
   }
   std::shared_ptr<warp_pa_plan> plan = warp_pja_make_plan(thd, agg, slot, join, nullptr, sorted);
-  if(!plan) {
+  if(!plan || !warp_pa_keep_order(plan.get(), join, agg)) {
     return false;
   }
   /* the tables are read by the engine, not by the scans below the aggregation */

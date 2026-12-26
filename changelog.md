@@ -120,6 +120,11 @@
 
 ### Bug fixes
 
+- **`COUNT(DISTINCT)` with `GROUP BY` and `ORDER BY`**: with the parallel
+  aggregation, a query that is sorted by something else than its groups (`GROUP
+  BY a ORDER BY COUNT(DISTINCT b)`) returned the groups of the wrong column, and
+  one that is sorted by its groups (`GROUP BY a ORDER BY a`) returned them in
+  another order.
 - **`FLOAT` and `DOUBLE` columns store the value that was inserted.**
   Comparisons near a stored value were wrong before. `IN` lists on `FLOAT`
   columns do not round their constants any more.
