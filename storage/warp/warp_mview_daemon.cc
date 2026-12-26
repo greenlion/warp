@@ -1791,7 +1791,8 @@ std::string Daemon::hex_select(const std::string &select, size_t columns) {
     sql += std::string(i ? ", " : "") + "IF(CHARSET(" + name +
            ") IN ('utf8mb4', 'utf16', 'utf16le', 'utf32', 'ucs2'), "
            "CONCAT('u', HEX(CONVERT(" + name + " USING utf8mb4))), "
-           "CONCAT('b', HEX(CAST(" + name + " AS BINARY))))";
+           "CONCAT(IF(HEX(" + name + ") = HEX(CAST(" + name +
+           " AS BINARY)), 'b', 'n'), HEX(CAST(" + name + " AS BINARY))))";
     names += std::string(i ? ", " : "") + name;
   }
   sql += " FROM (" + select + ") AS `mvx` (" + names + ")";
@@ -1803,6 +1804,22 @@ bool Daemon::copy_rows(const std::string &select, size_t columns,
   std::vector<Result_row> rows;
   if (exec_rows(hex_select(select, columns), error, &rows)) return true;
   return insert_rows(rows, insert_head, error);
+}
+
+/* A number of a result of hex_select() is written as a number: in a column
+   of the type YEAR, 0 is the year 0000 and '0' is 2000.  Its HEX() is not the
+   one of its digits, as it is for all other types. */
+static bool append_number(const std::string &value, std::string *out) {
+  if (value.size() < 3 || value[0] != 'n') return false;
+  std::string text;
+  for (size_t i = 1; i + 1 < value.size(); i += 2) {
+    const char c = static_cast<char>(
+        strtoul(value.substr(i, 2).c_str(), nullptr, 16));
+    if (strchr("0123456789+-.eE", c) == nullptr || c == 0) return false;
+    text.push_back(c);
+  }
+  *out += text;
+  return true;
 }
 
 /* Insert the rows of a result of hex_select() */
@@ -1817,7 +1834,8 @@ bool Daemon::insert_rows(const std::vector<Result_row> &rows,
       if (i) insert.push_back(',');
       if (row[i].first)
         insert += "NULL";
-      else
+      else if (append_number(row[i].second, &insert)) {
+      } else
         insert.append(row[i].second[0] == 'u' ? "_utf8mb4 X'" : "_binary X'")
             .append(row[i].second, 1, std::string::npos)
             .append("'");
