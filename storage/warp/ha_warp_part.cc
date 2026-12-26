@@ -320,6 +320,17 @@ int ha_warp_part::end_bulk_insert() {
   return rc;
 }
 
+/* the rows that the handlers of the partitions have buffered */
+int ha_warp_part::flush_statement_rows() {
+  int rc = 0;
+  if (m_parts_closed) return 0;
+  for (auto &part : m_parts) {
+    const int part_rc = part->flush_statement_rows();
+    if (part_rc != 0 && rc == 0) rc = part_rc;
+  }
+  return rc;
+}
+
 int ha_warp_part::extra(enum ha_extra_function operation) {
   if (m_parts_closed) {
     return 0;

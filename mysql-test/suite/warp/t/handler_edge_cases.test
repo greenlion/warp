@@ -1,0 +1,17 @@
+--echo # The same statements for WARP and InnoDB, the results must be the same
+--disable_warnings
+let $engine = WARP;
+--echo # WARP
+--source suite/warp/include/handler_edge_cases.inc
+let $engine = InnoDB;
+--echo # InnoDB
+--source suite/warp/include/handler_edge_cases.inc
+--enable_warnings
+
+--echo # a character that WARP can not store
+CREATE TABLE z (id INT, s VARCHAR(10), b VARBINARY(10)) ENGINE=WARP;
+--error ER_CHECK_NOT_IMPLEMENTED
+INSERT INTO z VALUES (1, 'a\0b', 'a\0b');
+INSERT INTO z VALUES (2, 'ab', 'a\0b');
+SELECT id, HEX(s), HEX(b) FROM z;
+DROP TABLE z;

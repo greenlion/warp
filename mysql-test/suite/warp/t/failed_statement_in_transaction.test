@@ -1,0 +1,49 @@
+--echo # A SELECT that fails does not undo the statement before it
+CREATE TABLE t (id INT, v INT) ENGINE=WARP;
+INSERT INTO t VALUES (1, 1), (2, 2);
+BEGIN;
+INSERT INTO t VALUES (10, 10);
+--error ER_SUBQUERY_NO_1_ROW
+SELECT (SELECT id FROM t) x;
+--error ER_SUBQUERY_NO_1_ROW
+SELECT (SELECT id FROM t) x;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+BEGIN;
+DELETE FROM t WHERE id = 1;
+--error ER_SUBQUERY_NO_1_ROW
+SELECT id FROM t WHERE id = (SELECT id FROM t);
+--echo # a statement that changes rows and fails is undone alone
+--error ER_DATA_OUT_OF_RANGE
+UPDATE t SET v = v + 9223372036854775807 ORDER BY id;
+SELECT * FROM t ORDER BY id;
+COMMIT;
+SELECT * FROM t ORDER BY id;
+
+--echo # XA PREPARE of a transaction that only read
+XA START 'a';
+SELECT COUNT(*) FROM t;
+XA END 'a';
+XA PREPARE 'a';
+XA COMMIT 'a';
+INSERT INTO t VALUES (20, 20);
+INSERT INTO t VALUES (21, 21);
+connect (c2, localhost, root,,);
+SELECT * FROM t ORDER BY id;
+disconnect c2;
+connection default;
+
+--echo # REPLACE of rows whose deletion was rolled back, with an older transaction
+CREATE TABLE h (id INT PRIMARY KEY, u INT, UNIQUE KEY (u)) ENGINE=WARP;
+INSERT INTO h VALUES (1, 1), (2, 2);
+XA START 'old';
+INSERT INTO t VALUES (30, 30);
+XA END 'old';
+XA PREPARE 'old';
+BEGIN;
+DELETE FROM h;
+ROLLBACK;
+REPLACE INTO h VALUES (1, 2);
+SELECT * FROM h;
+XA ROLLBACK 'old';
+DROP TABLE t, h;
