@@ -85,15 +85,11 @@ EXPLAIN
     -> Aggregate using temporary table
         -> Table scan on w, with parallel aggregation  (x)
 
-Warnings:
-Note	1003	/* select#1 */ select `test`.`w`.`a` AS `a`,sum(0) AS `SUM(v)` from `test`.`w` where (`test`.`w`.`a` between 'AMERICA' and 'EUROPE') group by `test`.`w`.`a`
 EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM w WHERE ci IN ('ZUG', 'Apfel') AND n > 'x';
 EXPLAIN
 -> Aggregate: count(0)  (x)
     -> Table scan on w  (x)
 
-Warnings:
-Note	1003	/* select#1 */ select count(0) AS `COUNT(*)` from `test`.`w` where ((`test`.`w`.`ci` in ('ZUG','Apfel')) and (`test`.`w`.`n` > 'x'))
 # changed data
 INSERT INTO w SELECT id + 200000, 'b', 'z', 'Zug', 'xx', '', 1, 'new' FROM w WHERE id <= 5000;
 INSERT INTO i SELECT id + 200000, 'b', 'z', 'Zug', 'xx', '', 1, 'new' FROM i WHERE id <= 5000;

@@ -38,8 +38,6 @@ EXPLAIN
     -> Hash
         -> Table scan on d
 
-Warnings:
-Note	1003	/* select#1 */ select `test`.`f`.`id` AS `id`,`test`.`f`.`v` AS `v`,`test`.`f`.`w` AS `w`,`test`.`d`.`name` AS `name` from `test`.`f` join `test`.`d` where ((`test`.`f`.`d_id` = `test`.`d`.`id`) and (`test`.`d`.`id` < 3))
 SELECT GET_LOCK('readers_run', 10);
 GET_LOCK('readers_run', 10)
 1
@@ -59,8 +57,6 @@ EXPLAIN
     -> Hash
         -> Table scan on d
 
-Warnings:
-Note	1003	/* select#1 */ select `test`.`f`.`id` AS `id`,`test`.`f`.`v` AS `v`,`test`.`f`.`w` AS `w`,`test`.`d`.`name` AS `name` from `test`.`f` join `test`.`d` where ((`test`.`f`.`d_id` = `test`.`d`.`id`) and (`test`.`d`.`id` < 3))
 SELECT GET_LOCK('readers_run', 10);
 GET_LOCK('readers_run', 10)
 1
