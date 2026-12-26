@@ -1,0 +1,46 @@
+#
+# A locking read that waits for a transaction that changes the row: the
+# row is not returned as it was before.
+#
+call mtr.add_suppression("WARP LOCKWAIT");
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1, 100), (2, 200);
+# REPEATABLE READ
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+BEGIN;
+BEGIN;
+UPDATE t1 SET v = v + 10 WHERE id = 1;
+SELECT v FROM t1 WHERE id = 1 FOR UPDATE;
+COMMIT;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+# the transaction starts again
+BEGIN;
+SELECT v FROM t1 WHERE id = 1 FOR UPDATE;
+v
+110
+UPDATE t1 SET v = v + 1 WHERE id = 1;
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	111
+2	200
+# READ COMMITTED
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+BEGIN;
+UPDATE t1 SET v = v + 10 WHERE id = 1;
+SELECT v FROM t1 WHERE id = 1 FOR UPDATE;
+COMMIT;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+# the transaction starts again
+BEGIN;
+SELECT v FROM t1 WHERE id = 1 FOR UPDATE;
+v
+121
+UPDATE t1 SET v = v + 1 WHERE id = 1;
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	122
+2	200
+DROP TABLE t1;

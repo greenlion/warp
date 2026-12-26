@@ -11,7 +11,7 @@ connect (other, localhost, root,,);
 SET SESSION warp_lock_wait_timeout=2;
 SET @start=NOW(6);
 --disable_result_log
---error ER_GET_ERRNO
+--error ER_LOCK_WAIT_TIMEOUT
 SELECT id FROM t1 FOR UPDATE;
 --enable_result_log
 # Allow 500 ms of tolerance for a two-second timeout.

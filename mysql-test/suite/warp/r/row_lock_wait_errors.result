@@ -1,0 +1,75 @@
+#
+# What a statement reports that could not get a row lock: KILL QUERY is
+# ER_QUERY_INTERRUPTED and a timeout is ER_LOCK_WAIT_TIMEOUT, for every
+# kind of statement.  The statement has no effect and the transaction
+# goes on.
+#
+call mtr.add_suppression("WARP LOCKWAIT");
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1, 1), (2, 2), (3, 3);
+SET SESSION warp_lock_wait_timeout = 60;
+BEGIN;
+INSERT INTO t1 VALUES (9, 9);
+BEGIN;
+UPDATE t1 SET v = 100 WHERE id = 1;
+# INSERT INTO t1 VALUES (7, 7), (1, 5)
+INSERT INTO t1 VALUES (7, 7), (1, 5);
+ERROR 70100: Query execution was interrupted
+SET SESSION warp_lock_wait_timeout = 1;
+INSERT INTO t1 VALUES (7, 7), (1, 5);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET SESSION warp_lock_wait_timeout = 60;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+9	9
+# SELECT * FROM t1 WHERE id = 1 FOR UPDATE
+SELECT * FROM t1 WHERE id = 1 FOR UPDATE;
+ERROR 70100: Query execution was interrupted
+SET SESSION warp_lock_wait_timeout = 1;
+SELECT * FROM t1 WHERE id = 1 FOR UPDATE;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET SESSION warp_lock_wait_timeout = 60;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+9	9
+# DELETE FROM t1 WHERE id < 3
+DELETE FROM t1 WHERE id < 3;
+ERROR 70100: Query execution was interrupted
+SET SESSION warp_lock_wait_timeout = 1;
+DELETE FROM t1 WHERE id < 3;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET SESSION warp_lock_wait_timeout = 60;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+9	9
+# UPDATE t1 SET v = v + 1 WHERE id IN (1, 2)
+UPDATE t1 SET v = v + 1 WHERE id IN (1, 2);
+ERROR 70100: Query execution was interrupted
+SET SESSION warp_lock_wait_timeout = 1;
+UPDATE t1 SET v = v + 1 WHERE id IN (1, 2);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET SESSION warp_lock_wait_timeout = 60;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	1
+2	2
+3	3
+9	9
+COMMIT;
+COMMIT;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	100
+2	2
+3	3
+9	9
+DROP TABLE t1;
