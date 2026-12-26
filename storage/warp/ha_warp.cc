@@ -3087,6 +3087,8 @@ void ha_warp::cleanup_pushdown_info() {
   if(index_scan_open) {
     end_scan(true);
   }
+  sorted_rows.clear();
+  index_sorted = false;
   index_base_where = "";
   // free up memory used for pushdown filters
   /* pd_key is the key that the information was stored under (pd_alias
@@ -6030,6 +6032,7 @@ int ha_warp::start_index_scan(const std::string &key_condition) {
   if(index_scan_open) {
     end_scan(false);
   }
+  sorted_rows.clear();
   std::string where = index_base_where;
   if(key_condition != "") {
     where = where == "" ? key_condition
@@ -6247,7 +6250,71 @@ int ha_warp::lookup_cache_next(uchar *buf, int not_found) {
   return 0;
 }
 
-int ha_warp::index_init(uint idxno, bool) {
+/* The first row of the scan that start_index_scan has started.  If the rows are
+   wanted in the order of the index, all of them are read and sorted here. */
+int ha_warp::first_index_row(uchar *buf) {
+  if(!index_sorted) {
+    return rnd_next(buf);
+  }
+  warp_sorted_rows &sorted = sorted_rows;
+  const size_t record_length = table->s->reclength;
+  sorted.row_size = sizeof(uint64_t) + record_length;
+  uint32_t count = 0;
+  int rc;
+  while((rc = rnd_next(buf)) == 0) {
+    if(count == UINT32_MAX) return HA_ERR_OUT_OF_MEM;
+    try {
+      sorted.rows.resize(sorted.rows.size() + sorted.row_size);
+      sorted.order.push_back(count);
+      uchar *row = &sorted.rows[count * sorted.row_size];
+      ++count;
+      const uint64_t rowid = current_rowid;
+      memcpy(row, &rowid, sizeof(rowid));
+      uchar *record = row + sizeof(rowid);
+      memcpy(record, buf, record_length);
+      for(uint i = 0; i < table->s->blob_fields; ++i) {
+        const uint f = table->s->blob_field[i];
+        Field_blob *field = down_cast<Field_blob *>(table->field[f]);
+        if(!bitmap_is_set(table->read_set, f)) continue;
+        const ptrdiff_t to_buf = buf - table->record[0];
+        if(field->is_null(to_buf)) continue;
+        const uint32_t length = field->get_length(to_buf);
+        const uchar *data = field->get_blob_data(to_buf);
+        sorted.blobs.emplace_back((const char *)data, data == nullptr ? 0 : length);
+        const char *copy = sorted.blobs.back().data();
+        memcpy(record + field->offset(table->record[0]) + field->pack_length_no_ptr(), &copy, sizeof(copy));
+      }
+    } catch(const std::bad_alloc &) {
+      return HA_ERR_OUT_OF_MEM;
+    }
+  }
+  if(rc != HA_ERR_END_OF_FILE && rc != HA_ERR_KEY_NOT_FOUND) {
+    return rc;
+  }
+  KEY *key[2] = {&table->key_info[active_index], nullptr};
+  std::stable_sort(sorted.order.begin(), sorted.order.end(), [&](uint32_t a, uint32_t b) {
+    return key_rec_cmp(key, &sorted.rows[a * sorted.row_size + sizeof(uint64_t)],
+                       &sorted.rows[b * sorted.row_size + sizeof(uint64_t)]) < 0;
+  });
+  sorted.active = true;
+  rc = next_sorted_row(buf);
+  return rc == HA_ERR_END_OF_FILE ? HA_ERR_KEY_NOT_FOUND : rc;
+}
+
+int ha_warp::next_sorted_row(uchar *buf) {
+  warp_sorted_rows &sorted = sorted_rows;
+  if(sorted.pos >= sorted.order.size()) {
+    return HA_ERR_END_OF_FILE;
+  }
+  const uchar *row = &sorted.rows[sorted.order[sorted.pos++] * sorted.row_size];
+  uint64_t rowid;
+  memcpy(&rowid, row, sizeof(rowid));
+  current_rowid = rowid;   // ::position
+  memcpy(buf, row + sizeof(rowid), table->s->reclength);
+  return 0;
+}
+
+int ha_warp::index_init(uint idxno, bool sorted) {
   DBUG_ENTER("ha_warp::index_init");
   /* the condition that ECP pushed for the statement */
   index_base_where = push_where_clause == "1=1" ? "" : push_where_clause;
@@ -6255,6 +6322,8 @@ int ha_warp::index_init(uint idxno, bool) {
     end_scan(false);
   }
   lookup_cache.hit = nullptr;
+  sorted_rows.clear();
+  index_sorted = sorted;
   active_index = idxno;
   DBUG_RETURN(0);
 }
@@ -6266,6 +6335,8 @@ int ha_warp::index_end() {
     rc = end_scan(true);
   }
   lookup_cache.hit = nullptr;
+  sorted_rows.clear();
+  index_sorted = false;
   /* the next index_init of the statement needs it again */
   push_where_clause = index_base_where;
   DBUG_RETURN(rc);
@@ -6286,7 +6357,9 @@ int ha_warp::index_read_map(uchar *buf, const uchar *key,
   if(fk_check_handler() && find_flag == HA_READ_KEY_EXACT) {
     DBUG_RETURN(fk_lookup(buf, key, keypart_map));
   }
+  /* the rows of a whole key are equal, their order does not matter */
   if(lookup_cache_usable(key, keypart_map, find_flag)) {
+    sorted_rows.clear();
     warp_lookup_cache &cache = lookup_cache;
     if(!cache.built) {
       /* a lookup costs about as much as the scan of this many rows (the
@@ -6317,7 +6390,7 @@ int ha_warp::index_read_map(uchar *buf, const uchar *key,
   if(rc != 0) {
     DBUG_RETURN(rc);
   }
-  DBUG_RETURN(rnd_next(buf));
+  DBUG_RETURN(first_index_row(buf));
 }
 
 /* Used for the tables that the optimizer reads once (constants), without
@@ -6330,15 +6403,18 @@ int ha_warp::index_read_idx_map(uchar *buf, uint idxno, const uchar *key,
   const std::string saved = push_where_clause;
   const std::string saved_base = index_base_where;
   const uint saved_idx = active_index;
+  const bool saved_sorted = index_sorted;
   if(index_scan_open) {
     end_scan(false);
   }
   active_index = idxno;
+  index_sorted = false;
   index_base_where = saved == "1=1" ? "" : saved;
   int rc = index_read_map(buf, key, keypart_map, find_flag);
   push_where_clause = saved;
   index_base_where = saved_base;
   active_index = saved_idx;
+  index_sorted = saved_sorted;
   DBUG_RETURN(rc);
 }
 
@@ -6347,6 +6423,9 @@ int ha_warp::index_next(uchar *buf) {
   ha_statistic_increment(&System_status_var::ha_read_next_count);
   if(lookup_cache.hit != nullptr) {
     DBUG_RETURN(lookup_cache_next(buf, HA_ERR_END_OF_FILE));
+  }
+  if(sorted_rows.active) {
+    DBUG_RETURN(next_sorted_row(buf));
   }
   if(!index_scan_open) {
     DBUG_RETURN(HA_ERR_END_OF_FILE);
@@ -6370,7 +6449,8 @@ int ha_warp::index_first(uchar *buf) {
   if(rc != 0) {
     DBUG_RETURN(rc);
   }
-  DBUG_RETURN(rnd_next(buf));
+  rc = first_index_row(buf);
+  DBUG_RETURN(rc == HA_ERR_KEY_NOT_FOUND ? HA_ERR_END_OF_FILE : rc);
 }
 
 /* The rows of a range are found by one scan, which is not in the order of the
@@ -6388,7 +6468,7 @@ int ha_warp::read_range_first(const key_range *start_key,
   if(rc != 0) {
     DBUG_RETURN(rc);
   }
-  rc = rnd_next(table->record[0]);
+  rc = first_index_row(table->record[0]);
   DBUG_RETURN(rc == HA_ERR_KEY_NOT_FOUND ? HA_ERR_END_OF_FILE : rc);
 }
 
