@@ -1,0 +1,77 @@
+#
+# The inner table of a nested loop is scanned again for every outer row.
+# Each scan has to release what the one before used.
+#
+--source include/linux.inc
+--source include/not_valgrind.inc
+--source include/not_asan.inc
+
+CREATE TABLE a (i INT, d DECIMAL(10,2), v VARCHAR(20)) ENGINE=WARP;
+CREATE TABLE b (i INT, d DECIMAL(10,2), v VARCHAR(20)) ENGINE=WARP;
+SET cte_max_recursion_depth = 10000;
+INSERT INTO a WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000) SELECT i, i % 50, CONCAT('v', i) FROM s;
+INSERT INTO b WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) SELECT i, i, CONCAT('v', i) FROM s;
+SET cte_max_recursion_depth = DEFAULT;
+
+--let PID_FILE= `SELECT @@pid_file`
+--let RSS_FILE= $MYSQLTEST_VARDIR/tmp/warp_rescan_rss
+
+--write_file $MYSQLTEST_VARDIR/tmp/warp_rescan.pl
+open(my $p, '<', $ENV{PID_FILE}) or die; my $pid= <$p>; chomp $pid; close $p;
+my $rss;
+open(my $s, '<', "/proc/$pid/status") or die;
+while (<$s>) { $rss= $1 if /^VmRSS:\s+(\d+)/; }
+close $s;
+if (open(my $f, '<', $ENV{RSS_FILE}))
+{
+  my $before= <$f>;
+  close $f;
+  unlink $ENV{RSS_FILE};
+  my $mb= int(($rss - $before) / 1024);
+  print $mb < 80 ? "the memory did not grow\n" : "the memory grew by $mb MB\n";
+}
+else
+{
+  open(my $f, '>', $ENV{RSS_FILE}) or die;
+  print $f $rss;
+  close $f;
+}
+EOF
+
+--echo # a nested loop join: about 23 MB for each execution before the fix
+SET optimizer_switch = 'block_nested_loop=off';
+--let $q= SELECT COUNT(*), SUM(b.i) FROM a STRAIGHT_JOIN b ON a.d = b.d
+eval $q;
+--disable_query_log
+--disable_result_log
+eval $q;
+--exec perl $MYSQLTEST_VARDIR/tmp/warp_rescan.pl
+--let $i= 10
+while ($i)
+{
+  eval $q;
+  --dec $i
+}
+--enable_result_log
+--enable_query_log
+--exec perl $MYSQLTEST_VARDIR/tmp/warp_rescan.pl
+SET optimizer_switch = DEFAULT;
+
+--echo # a derived table that is computed for every outer row
+--let $q= SELECT COUNT(*), SUM(m) FROM a LEFT JOIN LATERAL (SELECT MAX(b.i) AS m FROM b WHERE b.d < a.d) l ON 1 = 1
+eval $q;
+--disable_query_log
+--disable_result_log
+--exec perl $MYSQLTEST_VARDIR/tmp/warp_rescan.pl
+--let $i= 10
+while ($i)
+{
+  eval $q;
+  --dec $i
+}
+--enable_result_log
+--enable_query_log
+--exec perl $MYSQLTEST_VARDIR/tmp/warp_rescan.pl
+
+--remove_file $MYSQLTEST_VARDIR/tmp/warp_rescan.pl
+DROP TABLE a, b;
