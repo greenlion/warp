@@ -3644,6 +3644,15 @@ bool Daemon::apply_view_once(size_t view,
   v.cascade_pending.clear();
   v.cascade_changed = false;
 
+  for (const Mview_table &table : def.tables) {
+    if (table.null_extension_read && keys.count(key_set_id(table)) &&
+        keys.at(key_set_id(table)).size() > 0) {
+      *need_refresh = "an ON condition reads the columns of " + table.alias +
+                      ", a changed table, in rows without a match in it";
+      return false;
+    }
+  }
+
   mview_set_maintenance_mode(thd, true);
   /* a multi-table DELETE resolves its target alias in the current schema */
   if (exec("USE " + qi(def.db), error)) return true;
@@ -3995,7 +4004,7 @@ Apply_result Daemon::apply_view(size_t view,
       if (should_stop()) return Apply_result::STOP;
       log_limited(WARNING_LEVEL, v.name + ": " + need_refresh,
                   "materialized view " + v.name +
-                      " has a WHERE and cannot be updated from the binary "
+                      " cannot be updated from the binary "
                       "log (" + need_refresh +
                       "); it is refreshed completely instead");
       return refresh_view(view, need_refresh.c_str());
