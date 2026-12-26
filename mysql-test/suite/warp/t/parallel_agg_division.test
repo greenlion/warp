@@ -3,7 +3,8 @@
 --echo # aggregates it (alone and above its join) when every quotient is exact
 --echo # in the scale of the division (/ 2, / 4, / 100, / 0.5, / 2.5, / -2), as
 --echo # x * (10^n / c).  Any other division (/ 3, / 7.0, / 1.5, / a column) is
---echo # left to MySQL.  Every query is run against the WARP tables with the
+--echo # left to MySQL above a join; for one table the engine rounds the quotients
+--echo # as MySQL does.  Every query is run against the WARP tables with the
 --echo # aggregation on and off, and against InnoDB copies.  (TPC-DS query 4:
 --echo # SUM(((a - b - c) + d) / 2) over customer x sales x date_dim.)
 --echo #
@@ -37,9 +38,9 @@ INSERT INTO queries VALUES
  (7, 0, 'SELECT d.t, SUM(f.p / 7.0) a1 FROM f_# f JOIN d_# d ON f.k = d.k GROUP BY d.t'),
  (8, 0, 'SELECT d.t, SUM(f.p / 1.5) a1 FROM f_# f JOIN d_# d ON f.k = d.k GROUP BY d.t'),
  (9, 0, 'SELECT d.t, SUM(f.p / d.r) a1 FROM f_# f JOIN d_# d ON f.k = d.k GROUP BY d.t'),
- (10, 0, 'SELECT f.g, SUM(f.p / 3) a1, SUM(f.p / 32) a2 FROM f_# f GROUP BY f.g'),
- (11, 0, 'SELECT f.g, SUM(f.p / (f.id + 1)) a1 FROM f_# f GROUP BY f.g'),
- (12, 0, 'SELECT f.g, SUM(f.p / 2e0) a1 FROM f_# f GROUP BY f.g');
+ (10, 1, 'SELECT f.g, SUM(f.p / 3) a1, SUM(f.p / 32) a2 FROM f_# f GROUP BY f.g'),
+ (11, 1, 'SELECT f.g, SUM(f.p / (f.id + 1)) a1 FROM f_# f GROUP BY f.g'),
+ (12, 1, 'SELECT f.g, ROUND(SUM(f.p / 2e0), 6) a1 FROM f_# f GROUP BY f.g');
 
 --let $i = 1
 while ($i <= 12)

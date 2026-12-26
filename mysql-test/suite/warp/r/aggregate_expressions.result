@@ -1,0 +1,397 @@
+#
+# The engine aggregates any expression of the columns of a table
+# (warp_pa_expr.h): programs of the engine, and expressions that MySQL
+# evaluates for the distinct values of the columns.  Every aggregate is
+# compared with the result of MySQL for the same WARP table
+# (warp_parallel_aggregation = OFF).
+#
+SET SESSION warp_parallel_join_min_rows = 0;
+SET SESSION cte_max_recursion_depth = 30000;
+SET SESSION time_zone = '+00:00';
+CREATE TABLE t (
+id INT NOT NULL, g INT NOT NULL, i INT NULL, u INT UNSIGNED NOT NULL, big BIGINT NULL, ub BIGINT UNSIGNED NOT NULL,
+d DECIMAL(15,2) NULL, d4 DECIMAL(12,4) NOT NULL, wide DECIMAL(30,10) NULL, db DOUBLE NULL, fl FLOAT NULL,
+s VARCHAR(20) NULL, ci VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL, e ENUM('red','green','blue') NULL,
+st SET('a','b','c') NOT NULL, dt DATE NULL, dtm DATETIME(3) NOT NULL, ts TIMESTAMP NOT NULL, tm TIME NOT NULL,
+y YEAR NOT NULL, b BIT(5) NOT NULL, bin VARBINARY(10) NOT NULL, tx TEXT, js JSON)
+ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO t WITH RECURSIVE q(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM q WHERE x < 20000)
+SELECT x, x % 7, IF(x % 11 = 0, NULL, x % 101 - 50), x % 977, IF(x % 13 = 0, NULL, x * 1000003 - 9000000000), x * 3,
+IF(x % 17 = 0, NULL, (x % 9973) / 100 - 20), (x % 1013) / 7, IF(x % 19 = 0, NULL, x / 7000 * 123456.789),
+IF(x % 23 = 0, NULL, (x % 512) * 0.125 - 7), (x % 64) / 4,
+IF(x % 29 = 0, NULL, CONCAT('str', x % 40)), ELT(1 + x % 4, 'Abc', 'aBC', 'xyz', 'XYZ'),
+ELT(1 + x % 4, 'red', 'green', 'blue', NULL), ELT(1 + x % 3, 'a', 'a,c', ''),
+IF(x % 31 = 0, NULL, '1992-01-01' + INTERVAL x % 2500 DAY),
+'2001-01-01 00:00:00.125' + INTERVAL x * 37 SECOND, '2010-01-01' + INTERVAL x HOUR,
+SEC_TO_TIME(x * 7 - 40000), 1990 + x % 30, x % 32, CHAR(x % 5, 65 + x % 3), CONCAT('text ', x % 50),
+JSON_OBJECT('k', x % 12)
+FROM q;
+CREATE PROCEDURE check_expr(IN expr TEXT, IN cond TEXT)
+BEGIN
+DECLARE a, b LONGTEXT;
+DECLARE n0, n1 BIGINT;
+SET @q = CONCAT('SELECT GROUP_CONCAT(CONCAT_WS("|", g, IFNULL(v, "NULL")) ORDER BY g SEPARATOR ";") INTO @r ',
+'FROM (SELECT g, ', expr, ' AS v FROM t WHERE ', cond, ' GROUP BY g) x');
+SET @p = CONCAT('SELECT IFNULL(', expr, ', "NULL") INTO @r1 FROM t WHERE ', cond);
+SET SESSION warp_parallel_aggregation = ON;
+SELECT VARIABLE_VALUE INTO n0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_parallel_aggregations';
+PREPARE q FROM @q; EXECUTE q; SET a = @r; DEALLOCATE PREPARE q;
+PREPARE q FROM @p; EXECUTE q; SET a = CONCAT(a, '/', @r1); DEALLOCATE PREPARE q;
+SELECT VARIABLE_VALUE INTO n1 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_parallel_aggregations';
+SET SESSION warp_parallel_aggregation = OFF;
+PREPARE q FROM @q; EXECUTE q; SET b = @r; DEALLOCATE PREPARE q;
+PREPARE q FROM @p; EXECUTE q; SET b = CONCAT(b, '/', @r1); DEALLOCATE PREPARE q;
+SET SESSION warp_parallel_aggregation = ON;
+SELECT expr, IF(a <=> b, 'equal', CONCAT('MISMATCH ', a, ' <> ', b)) AS result, n1 - n0 AS engine;
+END|
+SET SESSION group_concat_max_len = 1000000;
+expr	result	engine
+SUM(e = 'green')	equal	2
+expr	result	engine
+SUM(s = 'str7')	equal	2
+expr	result	engine
+SUM(s <> 'str7')	equal	2
+expr	result	engine
+SUM('str7' > s)	equal	2
+expr	result	engine
+SUM(ci = 'ABC')	equal	2
+expr	result	engine
+SUM(d * (e = 'green'))	equal	2
+expr	result	engine
+SUM(i > 10)	equal	2
+expr	result	engine
+SUM(i BETWEEN -5 AND 20)	equal	2
+expr	result	engine
+SUM(i NOT BETWEEN -5 AND 20)	equal	2
+expr	result	engine
+SUM(i IN (1, 2, 3))	equal	2
+expr	result	engine
+SUM(s IN ('str1', 'str2'))	equal	2
+expr	result	engine
+SUM(s NOT IN ('str1', 'str2'))	equal	2
+expr	result	engine
+SUM(i > 10 AND e = 'red')	equal	2
+expr	result	engine
+SUM(i > 10 OR s = 'str3')	equal	2
+expr	result	engine
+SUM(NOT (i > 10))	equal	2
+expr	result	engine
+SUM(i > 10 XOR d > 5)	equal	2
+expr	result	engine
+SUM(i IS NULL)	equal	2
+expr	result	engine
+SUM(s IS NULL)	equal	2
+expr	result	engine
+COUNT(i IS NOT NULL)	equal	2
+expr	result	engine
+SUM(i <=> NULL)	equal	2
+expr	result	engine
+SUM(d > 10.55)	equal	2
+expr	result	engine
+SUM(d > i)	equal	2
+expr	result	engine
+SUM(db > 3)	equal	2
+expr	result	engine
+SUM(db > i)	equal	2
+expr	result	engine
+SUM(ub > big)	equal	2
+expr	result	engine
+SUM(IF(i > 10, d, 0))	equal	2
+expr	result	engine
+SUM(IF(i > 10, d, NULL))	equal	2
+expr	result	engine
+SUM(IF(i > 10, i, d4))	equal	2
+expr	result	engine
+SUM(IF(i > 10, db, d))	equal	2
+expr	result	engine
+SUM(CASE WHEN e = 'red' THEN d WHEN e = 'green' THEN d4 ELSE 0 END)	equal	2
+expr	result	engine
+SUM(CASE WHEN i > 0 THEN 1 WHEN i < 0 THEN -1 END)	equal	2
+expr	result	engine
+SUM(CASE e WHEN 'red' THEN 1 WHEN 'blue' THEN 2 ELSE 3 END)	equal	2
+expr	result	engine
+SUM(CASE WHEN i = 0 THEN 0 ELSE d / i END)	equal	2
+expr	result	engine
+AVG(CASE WHEN g = 1 THEN d END)	equal	2
+expr	result	engine
+SUM(COALESCE(i, 0))	equal	2
+expr	result	engine
+SUM(COALESCE(i, d, 1.5))	equal	2
+expr	result	engine
+SUM(IFNULL(d, 0) * u)	equal	2
+expr	result	engine
+SUM(NULLIF(i, 5))	equal	2
+expr	result	engine
+SUM(d / d4)	equal	2
+expr	result	engine
+SUM(d / u)	equal	2
+expr	result	engine
+SUM(i / 7)	equal	2
+expr	result	engine
+SUM(d / i)	equal	2
+expr	result	engine
+AVG(d / d4)	equal	2
+expr	result	engine
+MIN(d / d4)	equal	2
+expr	result	engine
+MAX(d / d4)	equal	2
+expr	result	engine
+SUM(db / i)	equal	2
+expr	result	engine
+SUM(d / 3 + d4)	equal	2
+expr	result	engine
+SUM((d / d4) * d4)	equal	2
+expr	result	engine
+SUM(u % 10)	equal	2
+expr	result	engine
+SUM(i % 7)	equal	2
+expr	result	engine
+SUM(i DIV 7)	equal	2
+expr	result	engine
+SUM(d % 3)	equal	2
+expr	result	engine
+SUM(i / 0)	equal	2
+expr	result	engine
+SUM(-i)	equal	2
+expr	result	engine
+SUM(-d)	equal	2
+expr	result	engine
+SUM(ABS(i))	equal	2
+expr	result	engine
+SUM(ROUND(d, 1))	equal	2
+expr	result	engine
+SUM(FLOOR(d4))	equal	2
+expr	result	engine
+SUM(SQRT(u))	equal	2
+expr	result	engine
+AVG(POW(i, 2))	equal	2
+expr	result	engine
+SUM(d * d4 * (1 - d4))	equal	2
+expr	result	engine
+SUM(wide)	equal	2
+expr	result	engine
+AVG(wide)	equal	2
+expr	result	engine
+SUM(wide * 2)	equal	2
+expr	result	engine
+MIN(wide)	equal	2
+expr	result	engine
+MAX(-wide)	equal	2
+expr	result	engine
+SUM(ub)	equal	2
+expr	result	engine
+SUM(ub * 2)	equal	2
+expr	result	engine
+MIN(ub)	equal	2
+expr	result	engine
+MAX(ub + 1)	equal	2
+expr	result	engine
+SUM(LENGTH(s))	equal	2
+expr	result	engine
+SUM(LENGTH(ci))	equal	2
+expr	result	engine
+SUM(ORD(ci))	equal	2
+expr	result	engine
+MIN(UPPER(s))	equal	2
+expr	result	engine
+MAX(CONCAT(s, '-', e))	equal	2
+expr	result	engine
+MIN(SUBSTR(ci, 2))	equal	2
+expr	result	engine
+MAX(REVERSE(s))	equal	2
+expr	result	engine
+COUNT(NULLIF(s, 'str7'))	equal	2
+expr	result	engine
+COUNT(d / i)	equal	2
+expr	result	engine
+SUM(s LIKE 'str1%')	equal	2
+expr	result	engine
+SUM(s REGEXP '7$')	equal	2
+expr	result	engine
+SUM(YEAR(dt) = 1994)	equal	2
+expr	result	engine
+SUM(dt >= '1994-01-01')	equal	2
+expr	result	engine
+SUM(d * (dt BETWEEN '1994-01-01' AND '1994-12-31'))	equal	2
+expr	result	engine
+SUM(MONTH(dt))	equal	2
+expr	result	engine
+SUM(DATEDIFF('2001-01-01', dt))	equal	2
+expr	result	engine
+MIN(dt)	equal	2
+expr	result	engine
+MAX(dt)	equal	2
+expr	result	engine
+MIN(dtm)	equal	2
+expr	result	engine
+MAX(dtm)	equal	2
+expr	result	engine
+MIN(dt + INTERVAL i DAY)	equal	2
+expr	result	engine
+MAX(DATE(dtm))	equal	2
+expr	result	engine
+MIN(tm)	equal	2
+expr	result	engine
+MAX(tm)	equal	2
+expr	result	engine
+MAX(TIMEDIFF(tm, '01:00:00'))	equal	2
+expr	result	engine
+MIN(DATE_FORMAT(dt, '%Y-%m'))	equal	2
+expr	result	engine
+SUM(HOUR(dtm))	equal	2
+expr	result	engine
+SUM(MICROSECOND(dtm))	equal	2
+expr	result	engine
+SUM(UNIX_TIMESTAMP(ts))	equal	2
+expr	result	engine
+COUNT(dt)	equal	2
+expr	result	engine
+COUNT(ts)	equal	2
+expr	result	engine
+SUM(y)	equal	2
+expr	result	engine
+MAX(y)	equal	2
+expr	result	engine
+SUM(y > 2000)	equal	2
+expr	result	engine
+SUM(b)	equal	2
+expr	result	engine
+SUM(b & 3)	equal	2
+expr	result	engine
+SUM(BIT_COUNT(b))	equal	2
+expr	result	engine
+SUM(st = 'a,c')	equal	2
+expr	result	engine
+SUM(FIND_IN_SET('c', st))	equal	2
+expr	result	engine
+SUM(e + 0)	equal	2
+expr	result	engine
+SUM(e)	equal	2
+expr	result	engine
+SUM(LENGTH(bin))	equal	2
+expr	result	engine
+SUM(bin = 0x0141)	equal	2
+expr	result	engine
+MAX(HEX(bin))	equal	2
+expr	result	engine
+SUM(LENGTH(tx))	equal	2
+expr	result	engine
+SUM(tx = 'text 3')	equal	2
+expr	result	engine
+SUM(CRC32(tx))	equal	2
+expr	result	engine
+SUM(js->'$.k')	equal	2
+expr	result	engine
+MAX(JSON_EXTRACT(js, '$.k') + 0)	equal	2
+expr	result	engine
+SUM(CAST(SUBSTR(s, 4) AS SIGNED))	equal	2
+expr	result	engine
+SUM(CAST(SUBSTR(s, 4) AS UNSIGNED) * d)	equal	2
+expr	result	engine
+SUM(GREATEST(i, u))	equal	2
+expr	result	engine
+SUM(LEAST(d, d4))	equal	2
+expr	result	engine
+SUM(INTERVAL(i, 0, 10, 20))	equal	2
+expr	result	engine
+SUM((i, g) = (3, 4))	equal	2
+expr	result	engine
+SUM(i > 10) + SUM(d * (s = 'str5')) / COUNT(*)	equal	2
+expr	result	engine
+COUNT(DISTINCT i % 5)	equal	2
+expr	result	engine
+COUNT(DISTINCT LENGTH(ci), i)	equal	2
+expr	result	engine
+COUNT(DISTINCT ORD(ci))	equal	2
+expr	result	engine
+COUNT(DISTINCT i > 10)	equal	2
+expr	result	engine
+SUM(DISTINCT ABS(i))	equal	2
+# with a condition
+expr	result	engine
+SUM(e = 'green')	equal	2
+expr	result	engine
+SUM(e = 'green')	equal	0
+expr	result	engine
+SUM(d / d4)	equal	2
+expr	result	engine
+SUM(d / d4)	equal	0
+expr	result	engine
+SUM(LENGTH(s))	equal	2
+expr	result	engine
+SUM(LENGTH(s))	equal	0
+expr	result	engine
+SUM(CASE WHEN i = 0 THEN 0 ELSE d / i END)	equal	2
+expr	result	engine
+SUM(CASE WHEN i = 0 THEN 0 ELSE d / i END)	equal	0
+expr	result	engine
+MIN(dt)	equal	2
+expr	result	engine
+MIN(dt)	equal	0
+expr	result	engine
+SUM(wide)	equal	2
+expr	result	engine
+SUM(wide)	equal	0
+# aggregations that the engine made: 274
+# deleted rows and rows of other transactions are not evaluated
+CREATE TABLE r (id INT, s VARCHAR(10), v INT) ENGINE=WARP;
+INSERT INTO r VALUES (1, '1', 1), (2, '2', 2), (3, 'x', 3), (4, '4', 4);
+DELETE FROM r WHERE id = 3;
+SELECT SUM(CAST(s AS SIGNED) * v), SUM(v = 2), SUM(s = '4') FROM r;
+SUM(CAST(s AS SIGNED) * v)	SUM(v = 2)	SUM(s = '4')
+21	1	1
+SHOW WARNINGS;
+Level	Code	Message
+# errors and warnings
+INSERT INTO r VALUES (5, 'y', 0);
+SELECT SUM(v / v) FROM r;
+SUM(v / v)
+3.0000
+Warnings:
+Warning	1365	Division by 0
+SELECT SUM(CAST(s AS SIGNED)) FROM r;
+SUM(CAST(s AS SIGNED))
+7
+Warnings:
+Warning	1292	Truncated incorrect INTEGER value: 'y'
+SELECT SUM(IF(v = 0, 0, 10 / v)) FROM r;
+SUM(IF(v = 0, 0, 10 / v))
+17.5000
+SELECT SUM(EXP(v * 1000)) FROM r;
+ERROR 22003: DOUBLE value is out of range in 'exp((`test`.`r`.`v` * 1000))'
+SELECT SUM(v * 9223372036854775807 + v) FROM r;
+ERROR 22003: BIGINT value is out of range in '((`test`.`r`.`v` * 9223372036854775807) + `test`.`r`.`v`)'
+SELECT SUM(IF(v < 2, v * 9223372036854775807, 0)) FROM r;
+SUM(IF(v < 2, v * 9223372036854775807, 0))
+9223372036854775807
+SELECT SUM(u - 100000) FROM t;
+ERROR 22003: BIGINT value is out of range in '(`test`.`t`.`u` - 100000)'
+SET SESSION sql_mode = 'STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
+Warnings:
+Warning	3135	'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.
+CREATE TABLE z ENGINE=WARP AS SELECT SUM(v / v) AS x FROM r;
+ERROR 22012: Division by 0
+SET SESSION sql_mode = DEFAULT;
+# functions that depend on more than the values of the columns
+SELECT COUNT(*) FROM (SELECT SUM(RAND() < 2) AS n FROM r) q WHERE n = 4;
+COUNT(*)
+1
+SET @x = 0;
+SELECT SUM(@x := @x + 1) FROM r;
+SUM(@x := @x + 1)
+10
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+# a prepared statement
+PREPARE p FROM 'SELECT SUM(s = ?), SUM(v * (id > ?)), MAX(CONCAT(s, ?)) FROM r';
+SET @a = '4', @b = 1, @c = 'q';
+EXECUTE p USING @a, @b, @c;
+SUM(s = ?)	SUM(v * (id > ?))	MAX(CONCAT(s, ?))
+1	6	yq
+SET @a = '1', @b = 3, @c = 'r';
+EXECUTE p USING @a, @b, @c;
+SUM(s = ?)	SUM(v * (id > ?))	MAX(CONCAT(s, ?))
+1	4	yr
+DEALLOCATE PREPARE p;
+DROP PROCEDURE check_expr;
+DROP TABLE t, r;
