@@ -61,6 +61,11 @@
   at all files in the cache with the lock of the cache held, so the threads of
   a query on thousands of partitions waited for each other. It looks only at the
   files of the partition now.
+- **`ENUM` columns in conditions and groups**: `<`, `<=`, `>`, `>=`, `BETWEEN`
+  and `IN` of an `ENUM` column and strings are evaluated with the dictionary and
+  the bitmaps of the column, as `=` was, and in every utf8 collation. A `GROUP
+  BY` an `ENUM` column is aggregated in parallel. `ENUM` is the type for string
+  columns with few values that queries filter on.
 - **`ORDER BY` in materialized views**: `CREATE MATERIALIZED VIEW` and
   `REFRESH MATERIALIZED VIEW` sort the rows that they fill the view with, so
   that queries with a condition on the first columns skip partitions.
@@ -125,6 +130,8 @@
   BY a ORDER BY COUNT(DISTINCT b)`) returned the groups of the wrong column, and
   one that is sorted by its groups (`GROUP BY a ORDER BY a`) returned them in
   another order.
+- An `ENUM` column compared with a string with spaces at the end found no rows
+  in a `PAD SPACE` collation.
 - **`FLOAT` and `DOUBLE` columns store the value that was inserted.**
   Comparisons near a stored value were wrong before. `IN` lists on `FLOAT`
   columns do not round their constants any more.

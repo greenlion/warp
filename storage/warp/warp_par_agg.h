@@ -457,6 +457,11 @@ static bool warp_pa_field_kind(Field *field, warp_pa_col *col) {
       col->kind = PA_STR;
       col->cs = field->charset();
       return true;
+    case MYSQL_TYPE_ENUM:
+      /* stored as its string, the field gets the value from the string */
+      col->kind = PA_STR;
+      col->cs = field->charset();
+      return true;
     default:
       return warp_pa_no(__LINE__);
   }
@@ -926,6 +931,8 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
           const int slot = warp_pa_add_col(plan.get(), field);
           if(slot < 0) return none;
           if(plan->cols[slot].kind == PA_STR) {
+            /* MySQL finds the smallest and largest value of an ENUM */
+            if(field->real_type() == MYSQL_TYPE_ENUM) return (warp_pa_no(__LINE__), none);
             agg.str_col = slot;
             agg.str_cs = plan->cols[slot].cs;
             agg.result_kind = PA_STR;
