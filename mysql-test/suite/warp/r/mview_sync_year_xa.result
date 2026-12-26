@@ -1,0 +1,96 @@
+#
+# WARP_MVIEW: groups of the year 0000 that are calculated again, and XA
+# transactions that change no table of a view
+#
+call mtr.add_suppression("WARP LOCKWAIT");
+SET sql_mode = '';
+CREATE TABLE t (id INT PRIMARY KEY, d DATE, a INT, b VARBINARY(10), dc DECIMAL(20,6), f DOUBLE);
+INSERT INTO t VALUES (1, '0000-00-00', 1, '0', 1.5, 0.1), (2, '0000-00-00', 5, '0', -2.25, 1e100), (3, '2020-01-01', 7, 'x', NULL, NULL);
+CREATE MATERIALIZED VIEW v1 ENGINE=InnoDB AS SELECT YEAR(d) AS y, COUNT(*) AS c, SUM(a) AS s, MAX(a) AS m FROM t GROUP BY YEAR(d);
+CREATE MATERIALIZED VIEW w1 ENGINE=WARP AS SELECT YEAR(d) AS y, COUNT(*) AS c, SUM(a) AS s, MAX(a) AS m FROM t GROUP BY YEAR(d);
+CREATE MATERIALIZED VIEW v2 ENGINE=InnoDB AS SELECT b, COUNT(*) AS c, MAX(dc) AS m, MIN(f) AS n, MAX(a) AS o FROM t GROUP BY b;
+CREATE MATERIALIZED VIEW w2 ENGINE=WARP AS SELECT b, COUNT(*) AS c, MAX(dc) AS m, MIN(f) AS n, MAX(a) AS o FROM t GROUP BY b;
+INSERT INTO t VALUES (4, '0000-00-00', 9, '0', 12345678901234.123456, -1.5e-10);
+v1: 2 rows, 0 missing, 0 extra
+w1: 2 rows, 0 missing, 0 extra
+v2: 2 rows, 0 missing, 0 extra
+w2: 2 rows, 0 missing, 0 extra
+DELETE FROM t WHERE id = 4;
+v1: 2 rows, 0 missing, 0 extra
+w1: 2 rows, 0 missing, 0 extra
+v2: 2 rows, 0 missing, 0 extra
+w2: 2 rows, 0 missing, 0 extra
+UPDATE t SET a = 20, dc = -7, f = 3 WHERE id = 1;
+v1: 2 rows, 0 missing, 0 extra
+w1: 2 rows, 0 missing, 0 extra
+v2: 2 rows, 0 missing, 0 extra
+w2: 2 rows, 0 missing, 0 extra
+DELETE FROM t WHERE id = 2;
+v1: 2 rows, 0 missing, 0 extra
+w1: 2 rows, 0 missing, 0 extra
+v2: 2 rows, 0 missing, 0 extra
+w2: 2 rows, 0 missing, 0 extra
+SELECT * FROM v1;
+y	c	s	m
+0000	1	20	20
+2020	1	7	7
+SELECT * FROM v2;
+b	c	m	n	o
+0	1	-7.000000	3	20
+x	1	NULL	NULL	7
+# an expression with the collation of the connection
+SET NAMES utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE TABLE cc (id INT PRIMARY KEY, d DATE, a INT, s VARCHAR(10) COLLATE utf8mb4_general_ci);
+INSERT INTO cc VALUES (1, '2020-01-01', 1, 'a'), (2, '2020-02-01', 2, 'A'), (3, NULL, 3, 'b');
+CREATE MATERIALIZED VIEW v3 ENGINE=InnoDB AS SELECT DATE_FORMAT(d, '%Y-%m') AS s, COUNT(*) AS c, MAX(a) AS m, SUM(a) AS x FROM cc GROUP BY DATE_FORMAT(d, '%Y-%m');
+CREATE MATERIALIZED VIEW w3 ENGINE=WARP AS SELECT DATE_FORMAT(d, '%Y-%m') AS s, COUNT(*) AS c, MAX(a) AS m, SUM(a) AS x FROM cc GROUP BY DATE_FORMAT(d, '%Y-%m');
+CREATE MATERIALIZED VIEW v4 ENGINE=InnoDB AS SELECT CONCAT(s, 'x') AS s, COUNT(*) AS c, MAX(a) AS m FROM cc GROUP BY CONCAT(s, 'x');
+INSERT INTO cc VALUES (4, '2020-02-01', 9, 'a'), (5, '2021-01-01', 1, 'B');
+UPDATE cc SET a = a + 1 WHERE id < 3;
+DELETE FROM cc WHERE id = 4;
+SELECT * FROM v3;
+s	c	m	x
+2020-01	1	2	2
+2020-02	1	3	3
+2021-01	1	1	1
+NULL	1	3	3
+SELECT * FROM w3;
+s	c	m	x
+2020-01	1	2	2
+2020-02	1	3	3
+2021-01	1	1	1
+NULL	1	3	3
+SELECT c, m FROM v4 ORDER BY c, m;
+c	m
+2	3
+2	3
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_apply_errors';
+VARIABLE_NAME	VARIABLE_VALUE
+Warp_mview_apply_errors	0
+SET NAMES utf8mb4;
+DROP MATERIALIZED VIEW v3, w3, v4;
+DROP TABLE cc;
+# XA transactions
+CREATE TABLE other (id INT PRIMARY KEY);
+XA START 'q1';
+INSERT INTO other VALUES (1);
+XA END 'q1';
+XA PREPARE 'q1';
+XA COMMIT 'q1';
+XA START 'q2';
+INSERT INTO other VALUES (2);
+XA END 'q2';
+XA PREPARE 'q2';
+XA ROLLBACK 'q2';
+refreshes: 0
+XA START 'q3';
+INSERT INTO t VALUES (9, '2020-05-05', 3, 'x', 1, 1);
+XA END 'q3';
+XA PREPARE 'q3';
+XA COMMIT 'q3';
+v1: 2 rows, 0 missing, 0 extra
+w1: 2 rows, 0 missing, 0 extra
+v2: 2 rows, 0 missing, 0 extra
+w2: 2 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW v1, w1, v2, w2;
+DROP TABLE t, other;

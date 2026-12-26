@@ -1,0 +1,113 @@
+--echo #
+--echo # WARP_MVIEW: groups of the year 0000 that are calculated again, and XA
+--echo # transactions that change no table of a view
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP LOCKWAIT");
+
+SET sql_mode = '';
+CREATE TABLE t (id INT PRIMARY KEY, d DATE, a INT, b VARBINARY(10), dc DECIMAL(20,6), f DOUBLE);
+INSERT INTO t VALUES (1, '0000-00-00', 1, '0', 1.5, 0.1), (2, '0000-00-00', 5, '0', -2.25, 1e100), (3, '2020-01-01', 7, 'x', NULL, NULL);
+--let $sel1= SELECT YEAR(d) AS y, COUNT(*) AS c, SUM(a) AS s, MAX(a) AS m FROM t GROUP BY YEAR(d)
+--let $sel2= SELECT b, COUNT(*) AS c, MAX(dc) AS m, MIN(f) AS n, MAX(a) AS o FROM t GROUP BY b
+eval CREATE MATERIALIZED VIEW v1 ENGINE=InnoDB AS $sel1;
+eval CREATE MATERIALIZED VIEW w1 ENGINE=WARP AS $sel1;
+eval CREATE MATERIALIZED VIEW v2 ENGINE=InnoDB AS $sel2;
+eval CREATE MATERIALIZED VIEW w2 ENGINE=WARP AS $sel2;
+--let $step= 4
+while ($step)
+{
+  if ($step == 4)
+  {
+    INSERT INTO t VALUES (4, '0000-00-00', 9, '0', 12345678901234.123456, -1.5e-10);
+  }
+  if ($step == 3)
+  {
+    DELETE FROM t WHERE id = 4;
+  }
+  if ($step == 2)
+  {
+    UPDATE t SET a = 20, dc = -7, f = 3 WHERE id = 1;
+  }
+  if ($step == 1)
+  {
+    DELETE FROM t WHERE id = 2;
+  }
+  --let $mview_select= $sel1
+  --let $mview= v1
+  --source suite/warp/include/mview_sync_check.inc
+  --let $mview= w1
+  --source suite/warp/include/mview_sync_check.inc
+  --let $mview_select= $sel2
+  --let $mview= v2
+  --source suite/warp/include/mview_sync_check.inc
+  --let $mview= w2
+  --source suite/warp/include/mview_sync_check.inc
+  --dec $step
+}
+--sorted_result
+SELECT * FROM v1;
+--sorted_result
+SELECT * FROM v2;
+
+--echo # an expression with the collation of the connection
+SET NAMES utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE TABLE cc (id INT PRIMARY KEY, d DATE, a INT, s VARCHAR(10) COLLATE utf8mb4_general_ci);
+INSERT INTO cc VALUES (1, '2020-01-01', 1, 'a'), (2, '2020-02-01', 2, 'A'), (3, NULL, 3, 'b');
+--let $sel3= SELECT DATE_FORMAT(d, '%Y-%m') AS s, COUNT(*) AS c, MAX(a) AS m, SUM(a) AS x FROM cc GROUP BY DATE_FORMAT(d, '%Y-%m')
+--let $sel4= SELECT CONCAT(s, 'x') AS s, COUNT(*) AS c, MAX(a) AS m FROM cc GROUP BY CONCAT(s, 'x')
+eval CREATE MATERIALIZED VIEW v3 ENGINE=InnoDB AS $sel3;
+eval CREATE MATERIALIZED VIEW w3 ENGINE=WARP AS $sel3;
+eval CREATE MATERIALIZED VIEW v4 ENGINE=InnoDB AS $sel4;
+--let $step= 3
+while ($step)
+{
+  if ($step == 3)
+  {
+    INSERT INTO cc VALUES (4, '2020-02-01', 9, 'a'), (5, '2021-01-01', 1, 'B');
+  }
+  if ($step == 2)
+  {
+    UPDATE cc SET a = a + 1 WHERE id < 3;
+  }
+  if ($step == 1)
+  {
+    DELETE FROM cc WHERE id = 4;
+  }
+  --source suite/warp/include/mview_sync_wait.inc
+  --dec $step
+}
+--sorted_result
+SELECT * FROM v3;
+--sorted_result
+SELECT * FROM w3;
+SELECT c, m FROM v4 ORDER BY c, m;
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_apply_errors';
+SET NAMES utf8mb4;
+DROP MATERIALIZED VIEW v3, w3, v4;
+DROP TABLE cc;
+
+--echo # XA transactions
+CREATE TABLE other (id INT PRIMARY KEY);
+--source suite/warp/include/mview_sync_wait.inc
+--let $full= `SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'`
+XA START 'q1'; INSERT INTO other VALUES (1); XA END 'q1'; XA PREPARE 'q1'; XA COMMIT 'q1';
+XA START 'q2'; INSERT INTO other VALUES (2); XA END 'q2'; XA PREPARE 'q2'; XA ROLLBACK 'q2';
+--source suite/warp/include/mview_sync_wait.inc
+--let $assert= `SELECT VARIABLE_VALUE - $full FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'`
+--echo refreshes: $assert
+XA START 'q3'; INSERT INTO t VALUES (9, '2020-05-05', 3, 'x', 1, 1); XA END 'q3'; XA PREPARE 'q3'; XA COMMIT 'q3';
+--let $mview_select= $sel1
+--let $mview= v1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview= w1
+--source suite/warp/include/mview_sync_check.inc
+--let $mview_select= $sel2
+--let $mview= v2
+--source suite/warp/include/mview_sync_check.inc
+--let $mview= w2
+--source suite/warp/include/mview_sync_check.inc
+--source suite/warp/include/mview_sync_wait.inc
+DROP MATERIALIZED VIEW v1, w1, v2, w2;
+DROP TABLE t, other;

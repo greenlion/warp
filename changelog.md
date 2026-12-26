@@ -178,6 +178,15 @@
   like `=`. It has the right numbers now, for the order of the joins. A range or
   a lookup with constants costs as much as the scan that it is for WARP, so that
   the parallel scan is still used.
+- **A join while its table was purged** failed now and then with "Out of memory":
+  the parallel hash join read the rows of its result by their numbers without
+  waiting for the purge, which changes them.
+- **Materialized views**: a group of the year 0000 (`GROUP BY YEAR(d)` with zero
+  dates) was written as the year 2000 when a `MIN` or `MAX` was calculated again;
+  and an `XA COMMIT` of a transaction that changed no table of a view refreshed
+  all views. A view that is grouped by an expression with the collation of the
+  connection (`DATE_FORMAT`) was not maintained without errors if that was not
+  `utf8mb4_0900_ai_ci`; such a view has to be created again.
 - **Memory that was never released**: the inner table of a nested loop join, and
   a table of a derived table or subquery that is computed for every outer row,
   lost the partition list of every scan but the last. A join of tables of 2000

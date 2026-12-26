@@ -1057,7 +1057,8 @@ void manual_only_collation(const Field *field, const char *what,
 
 /** "type [CHARACTER SET cs COLLATE cl]" of a column that holds the values
     of a field. */
-std::string column_type(const Field *field, bool warp) {
+std::string column_type(const Field *field, bool warp,
+                        const CHARSET_INFO *collation = nullptr) {
   if (field->type() == MYSQL_TYPE_NULL) return "binary(0)";
   char buffer[MAX_FIELD_WIDTH];
   String type(buffer, sizeof(buffer), system_charset_info);
@@ -1065,7 +1066,8 @@ std::string column_type(const Field *field, bool warp) {
   std::string def(type.ptr(), type.length());
   if (is_string_type(field) && field->has_charset()) {
     const CHARSET_INFO *cs =
-        warp ? warp_collation(field->charset()) : field->charset();
+        collation != nullptr ? collation : field->charset();
+    if (warp) cs = warp_collation(cs);
     def += " CHARACTER SET ";
     def += cs->csname;
     def += " COLLATE ";
@@ -1096,6 +1098,29 @@ Field *result_field(THD *thd, Item *item, TABLE *tmp_table) {
   Field *default_field;
   return create_tmp_field(thd, tmp_table, item, item->type(), nullptr,
                           &from_field, &default_field, false, false, false);
+}
+
+/**
+  The collation of the values of an expression, if it is not the one of its
+  field: DATE_FORMAT(d, '%Y-%m'), a number as a string and the like have the
+  collation of the connection.  The rows of the view are computed in an
+  internal session (Internal_session, the WARP_MVIEW daemon), whose collation
+  may be another one than that of the user who creates the view, and the daemon
+  compares the values with the columns of the view.
+*/
+const CHARSET_INFO *internal_collation(THD *thd, Item *item,
+                                       const Field *field) {
+  if (!is_string_type(field) || !field->has_charset() ||
+      field->charset() != thd->variables.collation_connection ||
+      item->collation.derivation == DERIVATION_EXPLICIT)
+    return nullptr;
+  /* the collation of a column of a table stays the same */
+  if (WalkItem(item, enum_walk::PREFIX | enum_walk::POSTFIX, [](Item *part) {
+        return part->type() == Item::FIELD_ITEM &&
+               part->result_type() == STRING_RESULT && !part->is_temporal();
+      }))
+    return nullptr;
+  return &my_charset_utf8mb4_0900_ai_ci;
 }
 
 /** Can the columns make a secondary index of a table of the engine? */
@@ -1795,7 +1820,11 @@ bool build_aggregate_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
         exact_sql(field, print_item(thd, group_items[i])));
     def->view_group_columns.push_back(name);
     build->column_definitions.push_back(
-        column_definition(name, column_type(field, warp), true));
+        column_definition(name,
+                          column_type(field, warp,
+                                      internal_collation(thd, group_items[i],
+                                                         field)),
+                          true));
     group_fields.push_back(field);
     if (i != 0) index_columns += ", ";
     index_columns += quote(name);
@@ -1815,7 +1844,8 @@ bool build_aggregate_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
   for (Item *item : qb->visible_fields()) {
     Field *field = result_field(thd, item, &tmp_table);
     if (field == nullptr) return true;
-    types.push_back(column_type(field, warp));
+    types.push_back(
+        column_type(field, warp, internal_collation(thd, item, field)));
   }
   Aggregate_builder builder(thd, warp, group_items, def, &tmp_table);
   std::vector<std::string> user_definitions;
