@@ -535,6 +535,7 @@ void ibis::mensa::estimate(const char* cond,
         return;
     }
 
+    nmax = 0; // the partitions are added
     for (ibis::partList::const_iterator it = parts.begin();
          it != parts.end(); ++ it) {
         ierr = qq.setPartition(*it);
@@ -564,6 +565,7 @@ void ibis::mensa::estimate(const ibis::qExpr* cond,
         return;
     }
 
+    nmax = 0; // the partitions are added
     for (ibis::partList::const_iterator it = parts.begin();
          it != parts.end(); ++ it) {
         ierr = qq.setPartition(*it);

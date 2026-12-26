@@ -1381,6 +1381,32 @@ class warp_prefetch_pool {
   bool stopping = false;
 };
 
+/* What the server adds to the cost of a scan of the table: the evaluation of
+   the conditions for every row, and about 2.  A scan of WARP reads only the rows
+   that its conditions select, with the same bitmap indexes as a range or a
+   lookup with constants, and it is the one that runs in parallel: these must
+   not look cheaper because they return fewer rows. */
+inline double warp_rows_of_scan_cost(const TABLE *table) {
+  return table->cost_model()->row_evaluate_cost((double)table->file->stats.records) + 3.0;
+}
+
+/* is this the cost of one lookup with constants?  The number of its rows is the
+   estimate of the range optimizer. */
+inline bool warp_is_constant_lookup(const TABLE *table, uint index, double rows) {
+  return table->quick_keys.is_set(index) && (double)table->quick_rows[index] == rows;
+}
+
+/* The cost of a lookup, which is cost without a limit.  The server limits
+   it with worst_seek_times (find_worst_seeks), before it knows which lookups
+   have constants: that limit has the rows of a scan in it, for them, and the
+   other lookups get their own limit here, the one without the rows. */
+inline double warp_lookup_cost(const TABLE *table, uint index, double rows, double cost,
+                               double worst_of_table, double worst_of_two, double scan_time) {
+  if(warp_is_constant_lookup(table, index, rows)) return cost + warp_rows_of_scan_cost(table);
+  const double scan = scan_time * table->cost_model()->page_read_cost(1.0);
+  return std::min(cost, std::max(std::min(worst_of_table, 3.0 * scan), worst_of_two));
+}
+
 class ha_warp : public handler {
   /* MySQL lock - Fastbit has its own internal mutex implementation.  This is used to protect the share.*/
   THR_LOCK_DATA lock; 
@@ -1889,10 +1915,8 @@ class ha_warp : public handler {
     if(per_cost == 0) {
       return handler::read_time(index, ranges, rows);
     }
-    const double cost = (double)THDVAR(table->in_use, index_cost_factor) * scan_time();
-    /* The server adds a cost of about 2 to every scan of a table.  A range that
-       has all the rows of a small table must not be cheaper because of it. */
-    return rows >= stats.records ? cost + 3.0 / table->cost_model()->page_read_cost(1.0) : cost;
+    return (double)THDVAR(table->in_use, index_cost_factor) * scan_time() +
+           warp_rows_of_scan_cost(table) / table->cost_model()->page_read_cost(1.0);
   }
   /* A lookup through an index (the optimizer asks for the cost of a number of
      separate accesses, and for the most that a lookup can cost) costs two
@@ -1904,7 +1928,10 @@ class ha_warp : public handler {
     if(per_cost == 0) {
       return handler::page_read_cost(index, reads);
     }
-    return std::max(reads, 1.0) * (double)THDVAR(table->in_use, index_cost_factor) * scan_time();
+    const double factor = (double)THDVAR(table->in_use, index_cost_factor) * scan_time();
+    return warp_lookup_cost(table, index, reads, std::max(reads, 1.0) * factor,
+                            std::max((double)stats.records / 10, 1.0) * factor, 2.0 * factor,
+                            scan_time());
   }
   virtual double worst_seek_times(double reads) override {
     const ulong per_cost = table != nullptr && table->in_use != nullptr
@@ -1912,7 +1939,9 @@ class ha_warp : public handler {
     if(per_cost == 0) {
       return handler::worst_seek_times(reads);
     }
-    return std::max(reads, 1.0) * (double)THDVAR(table->in_use, index_cost_factor) * scan_time();
+    /* the server limits page_read_cost with it, see warp_lookup_cost */
+    return std::max(reads, 1.0) * (double)THDVAR(table->in_use, index_cost_factor) * scan_time() +
+           warp_rows_of_scan_cost(table);
   }
   virtual double index_only_read_time(uint index, double records) override {
     const ulong per_cost = table != nullptr && table->in_use != nullptr
@@ -1920,7 +1949,9 @@ class ha_warp : public handler {
     if(per_cost == 0) {
       return handler::index_only_read_time(index, records);
     }
-    return (double)THDVAR(table->in_use, index_cost_factor) * scan_time();
+    return (double)THDVAR(table->in_use, index_cost_factor) * scan_time() +
+           (warp_is_constant_lookup(table, index, records)
+                ? warp_rows_of_scan_cost(table) / table->cost_model()->page_read_cost(1.0) : 0.0);
   }
   virtual double scan_time() {
     //return (double)(stats.records + stats.deleted) / 20.0 + 10;

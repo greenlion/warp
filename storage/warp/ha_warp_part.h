@@ -74,6 +74,24 @@ class ha_warp_part : public handler,
     return 3072;
   }
   double scan_time() override;
+  /* like the ones of ha_warp: a range or a lookup with constants is a scan */
+  double read_time(uint index, uint ranges, ha_rows rows) override {
+    return handler::read_time(index, ranges, rows) +
+           warp_rows_of_scan_cost(table) / table->cost_model()->page_read_cost(1.0);
+  }
+  double page_read_cost(uint index, double reads) override {
+    return warp_lookup_cost(table, index, reads, handler::page_read_cost(index, reads),
+                            handler::worst_seek_times((double)stats.records / 10),
+                            handler::worst_seek_times(2.0), scan_time());
+  }
+  double worst_seek_times(double reads) override {
+    return handler::worst_seek_times(reads) + warp_rows_of_scan_cost(table);
+  }
+  double index_only_read_time(uint index, double records) override {
+    return handler::index_only_read_time(index, records) +
+           (warp_is_constant_lookup(table, index, records)
+                ? warp_rows_of_scan_cost(table) / table->cost_model()->page_read_cost(1.0) : 0.0);
+  }
   ha_rows estimate_rows_upper_bound() override { return HA_POS_ERROR; }
   const handlerton *hton_supporting_engine_pushdown() override { return ht; }
   std::string explain_extra() const override;
