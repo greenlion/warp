@@ -108,9 +108,13 @@ static inline void warp_gj_column_value(const warp_gj_ctx &c, const warp_gj_node
 
 static inline double warp_gj_to_real(const warp_gj_val &v) {
   if(v.kind == WARP_GJ_REAL) return v.d;
+  /* one division, which rounds once like the conversion of the digits */
+  static const double power[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                                 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+  int scale = v.scale;
   double d = (double)v.i;
-  for(int k = 0; k < v.scale; ++k) d /= 10.0;
-  return d;
+  for(; scale > 22; --scale) d /= 10.0;
+  return d / power[scale];
 }
 
 static inline __int128 warp_gj_rescale(const warp_gj_val &v, int scale) {
@@ -436,6 +440,7 @@ struct warp_gj_compiler {
       n.c.kind = WARP_GJ_INT;
       n.c.null = false;
       n.c.i = (__int128)packed;
+      n.temporal = true;
       return add(n);
     }
     switch(item->result_type()) {
@@ -525,6 +530,9 @@ struct warp_gj_compiler {
     n.cmp = cmp;
     n.kids = {a, b};
     const int ka = nodes[a].kind, kb = nodes[b].kind;
+    /* the engine has a date as a packed number, which is not the number that
+       MySQL converts it to */
+    if(nodes[a].temporal != nodes[b].temporal) return -1;
     if(ka == WARP_GJ_STR || kb == WARP_GJ_STR) {
       if(ka != kb) return -1;
       const CHARSET_INFO *cs = func->compare_collation();
@@ -662,6 +670,7 @@ struct warp_gj_compiler {
           const bool value = (k % 2 == 1 && k < values) || (n.has_else && k == func->arg_count - 1);
           if(!value) continue;
           const warp_gj_node &kn = nodes[n.kids[k]];
+          if(kn.temporal) return -1;
           if(kn.kind == WARP_GJ_REAL) real_values = true;
           else if(kn.kind == WARP_GJ_STR) string_values = true;
           else scale = std::max(scale, kn.scale);
@@ -779,7 +788,7 @@ struct warp_gj_compiler {
     warp_gj_node n;
     for(uint k = 0; k < func->arg_count; ++k) {
       const int kid = compile(func->arguments()[k]);
-      if(kid < 0 || nodes[kid].kind == WARP_GJ_STR) return -1;
+      if(kid < 0 || nodes[kid].kind == WARP_GJ_STR || nodes[kid].temporal) return -1;
       n.kids.push_back(kid);
     }
     if(neg != nullptr) {
@@ -875,6 +884,11 @@ struct warp_gja_sink : warp_pa_sink_base {
           break;
         }
         default: {
+          /* an expression can have more digits than a column */
+          if(nodes[k].op != GJN_COL) {
+            l.key.append((const char *)&v.i, sizeof(v.i));
+            break;
+          }
           const int64_t i = (int64_t)v.i;
           l.key.append((const char *)&i, sizeof(i));
         }
@@ -888,6 +902,8 @@ struct warp_gja_sink : warp_pa_sink_base {
         warp_gj_eval(ctx, nodes, outs[k], &v);
         warp_pa_cell &cell = g->cells.emplace_back();
         cell.null = v.null;
+        const warp_gj_node &on = nodes[outs[k]];
+        cell.null_row = on.op == GJN_COL && on.level > 0 && p.chosen[on.level] == WARP_PJ_NULL_ROW;
         if(v.null) continue;
         switch(v.kind) {
           case WARP_GJ_REAL: cell.d = v.d; break;
@@ -1091,7 +1107,9 @@ static std::shared_ptr<warp_pa_plan> warp_gja_make_plan(THD *thd, AccessPath *ag
           break;
         case Item_sum::SUM_FUNC:
         case Item_sum::AVG_FUNC:
-          if(an.kind == WARP_GJ_STR) {
+          /* the sum of a date is the one of its number (20200201), the value
+             here is the packed one */
+          if(an.kind == WARP_GJ_STR || an.temporal) {
             undo();
             return (warp_pa_no(__LINE__), none);
           }
@@ -1113,6 +1131,10 @@ static std::shared_ptr<warp_pa_plan> warp_gja_make_plan(THD *thd, AccessPath *ag
           break;
         case Item_sum::MIN_FUNC:
         case Item_sum::MAX_FUNC:
+          if(an.temporal) {
+            undo();
+            return (warp_pa_no(__LINE__), none);
+          }
           agg.kind = type == Item_sum::MIN_FUNC ? warp_pa_agg::MIN : warp_pa_agg::MAX;
           if(an.kind == WARP_GJ_STR) {
             if(an.op != GJN_COL || an.cs != sum->collation.collation) {

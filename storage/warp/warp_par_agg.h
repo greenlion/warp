@@ -266,6 +266,7 @@ struct warp_pa_state {
 /* a value of a column of the group (or of the DISTINCT columns) */
 struct warp_pa_cell {
   bool null = false;
+  bool null_row = false;     // a column of a table of a LEFT JOIN that has no row
   int64_t i = 0;
   double d = 0;
   std::string s;
@@ -860,6 +861,7 @@ static bool warp_pa_simple_program(Item *arg, warp_pa_plan *plan, warp_pa_prog *
   }
   prog->scale = scale;
   prog->wide = !prog->real && bound > WARP_PA_SUM_BOUND;
+  if(!warp_star_depth_fits(prog->ops, warp_pa_op::COLUMN, warp_pa_op::CONSTANT)) return warp_pa_no(__LINE__);
   if(prog->real) {
     if(arg->result_type() != REAL_RESULT) {
       return warp_pa_no(__LINE__);
@@ -2921,13 +2923,26 @@ int ha_warp::pa_next(uchar *) {
   }
   if(plan.pos >= plan.groups.size()) {
     plan.set_current(nullptr);
+    for(const warp_pa_out &o : plan.outs) {
+      if(o.table->has_null_row()) o.table->reset_null_row();
+    }
     return HA_ERR_END_OF_FILE;
   }
   const warp_pa_group &group = plan.groups[plan.pos++];
+  /* a column that is NOT NULL is NULL in a row of NULLs of a LEFT JOIN */
+  for(size_t k = 0; k < plan.outs.size() && k < group.cells.size(); ++k) {
+    TABLE *out_table = plan.outs[k].table;
+    if(group.cells[k].null_row) {
+      if(!out_table->has_null_row()) out_table->set_null_row();
+    } else if(out_table->has_null_row()) {
+      out_table->reset_null_row();
+    }
+  }
   /* the columns of the tables of a join that MySQL reads above the aggregation */
   for(size_t k = 0; k < plan.outs.size() && k < group.cells.size(); ++k) {
     const warp_pa_out &o = plan.outs[k];
     const warp_pa_cell &cell = group.cells[k];
+    if(cell.null_row) continue;
     TABLE *out_table = o.table;
     my_bitmap_map *old_out = tmp_use_all_columns(out_table, out_table->write_set);
     Field *field = o.f;

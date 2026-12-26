@@ -1851,6 +1851,9 @@ struct warp_pj_prober {
     return true;
   }
 
+  uint64_t steps = 0;       // rows of the join, matches that were looked at
+  bool stopped = false;     // KILL
+
   bool expand(int level) {
     if(level > plan.nbuild) {
       if(sink != nullptr) {
@@ -1887,6 +1890,10 @@ struct warp_pj_prober {
     }
     bool matched = false;
     for(uint32_t at = t.data->hash.head(key); at != 0; at = t.data->hash.next[at - 1]) {
+      if((++steps & 0xFFFF) == 0 && thd_killed(plan.thd)) {
+        stopped = true;
+        return false;
+      }
       chosen[level] = at - 1;
       bool ok = true;
       for(const warp_pj_extra &extra : plan.extras[level]) {
@@ -2121,7 +2128,8 @@ static bool warp_pj_partition(warp_pj_plan &plan, ibis::part *part, const warp_s
         prober.index = i;
         prober.ordinal = (uint32_t)row;
         if(!prober.expand(1)) {
-          too_large = true;
+          if(prober.stopped) killed = true;
+          else too_large = true;
           return;
         }
       }
@@ -2298,7 +2306,8 @@ static bool warp_pj_execute(warp_pj_plan &plan, std::string *error) {
   snap.check_rowids = warp_state->has_history_locks() || warp_state->delete_bitmap->may_have_bits();
 
   for(int l = 1; l <= plan.nbuild; ++l) plan.tables[l].semi.clear();
-  /* a table of the join that the subquery of a semi reads too: MySQL
+  /* a table of the join that the subquery of a semi reads too (the same
+     instance of the table, another one has a handler of its own): MySQL
      pushed the conditions of the subquery into the handler of the table
      (it starts a new scan of the table for the subquery, and it clears
      what it pushed when the next scan starts), and the scan of the join
@@ -2308,11 +2317,11 @@ static bool warp_pj_execute(warp_pj_plan &plan, std::string *error) {
      the engine evaluates them itself). */
   for(const warp_pj_semi &semi : plan.semis) {
     for(TABLE *source : semi.sources) {
-      if(source->s == plan.probe->s) {
+      if(source == plan.probe) {
         plan.probe_handler->push_where_clause = "";
       }
       for(int l = 1; l <= plan.nbuild; ++l) {
-        if(plan.tables[l].table->s == source->s) {
+        if(plan.tables[l].table == source) {
           plan.tables[l].handler->push_where_clause = "";
         }
       }
@@ -3073,6 +3082,15 @@ static void warp_pj_find_semi_hash(AccessPath *inner, JOIN *join,
   }
   TABLE *derived = table_path->table_scan().table;
   if(derived == nullptr || expr == nullptr) {
+    return;
+  }
+  /* The keys replace the join only if a row of the table of the plan has at most
+     one row in the other table, whose columns nobody reads: the table without
+     duplicates of an IN with one column.  A derived table can have several rows
+     for a key, and columns that are read. */
+  if(derived->pos_in_table_list == nullptr || derived->pos_in_table_list->is_view_or_derived() ||
+     derived->visible_field_count() != 1 || expr->equijoin_conditions.size() != 1 ||
+     !expr->join_conditions.empty()) {
     return;
   }
   for(Item_eq_base *condition : expr->equijoin_conditions) {
