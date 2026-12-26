@@ -1,0 +1,68 @@
+--echo #
+--echo # The rows of the parallel hash join are read from a partition while
+--echo # another connection appends to it.  The columns were read without the
+--echo # lock of the partition: "could not read the rows of the parallel hash
+--echo # join", or the columns of a row that is not complete.
+--echo #
+SET SESSION cte_max_recursion_depth = 200000;
+CREATE TABLE d (id INT NOT NULL, name VARCHAR(10)) ENGINE=WARP;
+INSERT INTO d VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (3, 'three');
+CREATE TABLE f (id INT, d_id INT NULL, v INT NULL, w INT) ENGINE=WARP;
+INSERT INTO f WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 40000)
+  SELECT x, x % 4, x, 2 * x FROM n;
+
+delimiter |;
+CREATE PROCEDURE writer(n INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < n AND NOT IS_FREE_LOCK('readers_run') DO
+    INSERT INTO f SELECT 100000 + i * 100 + x.a, x.a % 4, 100000 + i * 100 + x.a, 2 * (100000 + i * 100 + x.a)
+      FROM (WITH RECURSIVE n(a) AS (SELECT 1 UNION ALL SELECT a + 1 FROM n WHERE a < 100) SELECT a FROM n) x;
+    SET i = i + 1;
+  END WHILE;
+END|
+CREATE PROCEDURE reader(ms INT, lim INT)
+BEGIN
+  DECLARE stop_at DATETIME(3) DEFAULT NOW(3) + INTERVAL ms * 1000 MICROSECOND;
+  DECLARE bad INT DEFAULT 0;
+  DECLARE wrong, few INT;
+  WHILE SYSDATE(3) < stop_at DO
+    SELECT IFNULL(SUM(NOT (f_v <=> f_id) OR NOT (f_w <=> 2 * f_id)), 0), COUNT(*) < 10000 * lim INTO wrong, few
+      FROM (SELECT f.id AS f_id, f.v AS f_v, f.w AS f_w, d.name FROM f JOIN d ON f.d_id = d.id WHERE d.id < lim LIMIT 10000000) q;
+    SET bad = bad + wrong + few;
+  END WHILE;
+  SELECT bad AS wrong_rows;
+END|
+delimiter ;|
+
+--connect (w, localhost, root,,)
+--let $case = 2
+--let $time = 6000
+--let $lim = 4
+while ($case)
+{
+  --connection default
+  if ($case == 1)
+  {
+    --echo # the join that is pushed down to the scan
+    SET SESSION warp_parallel_hash_join = OFF;
+    --let $time = 2000
+    --let $lim = 3
+  }
+  --replace_regex /  *\(cost=[^)]*\)//
+  EXPLAIN FORMAT=TREE SELECT f.id, f.v, f.w, d.name FROM f JOIN d ON f.d_id = d.id WHERE d.id < 3;
+  SELECT GET_LOCK('readers_run', 10);
+  --connection w
+  --send CALL writer(100000)
+  --connection default
+  eval CALL reader($time, $lim);
+  SELECT RELEASE_LOCK('readers_run');
+  --connection w
+  --reap
+  --dec $case
+}
+--connection default
+--disconnect w
+DROP PROCEDURE writer;
+DROP PROCEDURE reader;
+DROP TABLE d, f;
