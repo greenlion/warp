@@ -330,8 +330,9 @@ SELECT o_orderstatus, COUNT(*) FROM orders WHERE o_custkey > 3 GROUP BY o_orders
 # rewritten
 SELECT `v5`.`mv$g0` AS `o_orderstatus`, `v5`.`mv$count` AS `COUNT(*)` FROM `test`.`v5` `v5`
 #
-# A WARP view stores strings in binary collations: its string columns
-# do not stand for columns of other collations
+# A WARP view stores strings in the utf8 collation of the base table, and
+# strings of other character sets in a binary collation if theirs is case
+# insensitive: such a column does not stand for the one of the table
 #
 CREATE TABLE tw (id INT PRIMARY KEY, name VARCHAR(10), v INT)
 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
@@ -339,10 +340,21 @@ INSERT INTO tw VALUES (1, 'a', 1), (2, 'A', 2), (3, 'b', 3);
 CREATE MATERIALIZED VIEW vw ENGINE=WARP REFRESH MANUAL AS
 SELECT name, COUNT(*) AS n, SUM(v) AS s FROM tw GROUP BY name;
 SELECT name, COUNT(*) FROM tw GROUP BY name;
-# not rewritten
+# rewritten
+SELECT `vw`.`mv$g0` AS `name`, `vw`.`mv$count` AS `COUNT(*)` FROM `test`.`vw` `vw`
 SELECT COUNT(*), SUM(v) FROM tw;
 # rewritten
 SELECT CAST(COALESCE(SUM(`vw`.`mv$count`),0) AS SIGNED) AS `COUNT(*)`, SUM(`vw`.`mv$s1`) AS `SUM(v)` FROM `test`.`vw` `vw`
+CREATE TABLE tl (id INT PRIMARY KEY, name VARCHAR(10), v INT)
+DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
+INSERT INTO tl SELECT * FROM tw;
+CREATE MATERIALIZED VIEW vl ENGINE=WARP REFRESH MANUAL AS
+SELECT name, COUNT(*) AS n, SUM(v) AS s FROM tl GROUP BY name;
+SELECT name, COUNT(*) FROM tl GROUP BY name;
+# not rewritten
+SELECT COUNT(*), SUM(v) FROM tl;
+# rewritten
+SELECT CAST(COALESCE(SUM(`vl`.`mv$count`),0) AS SIGNED) AS `COUNT(*)`, SUM(`vl`.`mv$s1`) AS `SUM(v)` FROM `test`.`vl` `vl`
 #
 # The filter tree: the views it leaves out
 #
@@ -355,5 +367,5 @@ COUNT(*)
 5
 SET SESSION mview_rewrite_use_filter_tree = ON;
 # views tested with the filter tree: 0, without: 0
-DROP MATERIALIZED VIEW v2, v3, v4, v5, v6, vw;
-DROP TABLE lineitem, orders, part, customer, nation, tw;
+DROP MATERIALIZED VIEW v2, v3, v4, v5, v6, vw, vl;
+DROP TABLE lineitem, orders, part, customer, nation, tw, tl;

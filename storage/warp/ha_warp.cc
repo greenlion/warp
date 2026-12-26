@@ -404,6 +404,20 @@ static uint64_t warp_string_hash(uint32_t coll, const char *a, size_t alen) {
   if(cs == NULL) {
     return ibis::util::collationHash(0, a, alen);
   }
+  if(cs->pad_attribute == PAD_SPACE && (cs->state & MY_CS_BINSORT) == 0) {
+    /* hash_sort does not hash the spaces at the end, but it does hash those
+       that only characters without a weight come after (a zero width space),
+       which strnncollsp ignores too */
+    const void *space = memrchr(a, ' ', alen);
+    if(space != nullptr) {
+      const size_t at = static_cast<const char *>(space) - a;
+      const size_t tail = alen - at - 1;
+      if(tail > 0 && cs->coll->strnncollsp(cs, pointer_cast<const uchar *>(a + at + 1), tail,
+                                           pointer_cast<const uchar *>(""), 0) == 0) {
+        alen = at;
+      }
+    }
+  }
   uint64_t nr1 = 1, nr2 = 4;
   cs->coll->hash_sort(cs, pointer_cast<const uchar *>(a), alen, &nr1, &nr2);
   return nr1;
@@ -413,14 +427,18 @@ static uint64_t warp_string_hash(uint32_t coll, const char *a, size_t alen) {
    at the end, so only the character sets in which a character other than
    NUL has no 0 byte can be stored (not ucs2, utf16 or utf32), and binary
    strings, which may contain any byte, can not.  utf8mb4_bin is compared
-   by FastBit itself, the other collations with warp_string_compare.  Only
-   the case sensitive and the binary collations are supported. */
+   by FastBit itself, the other collations with warp_string_compare.  All
+   the collations of utf8mb3 and utf8mb4 are supported, and the case
+   sensitive and the binary collations of the other character sets. */
 static bool warp_collation_supported(const CHARSET_INFO *cs) {
   if(cs == NULL || cs == &my_charset_bin || cs->mbminlen != 1) {
     return false;
   }
   if(cs->number == 46) {
     return true; /* utf8mb4_bin */
+  }
+  if(strcmp(cs->csname, "utf8mb4") == 0 || strcmp(cs->csname, "utf8mb3") == 0) {
+    return true;
   }
   return (cs->state & (MY_CS_BINSORT | MY_CS_CSSORT)) != 0;
 }
@@ -3097,7 +3115,7 @@ int ha_warp::create_writer(TABLE *table_arg) {
         /* the strings are compared in the collation of the column, see
            warp_string_column_supported */
         if(!warp_string_column_supported(*field)) {
-          std::string errmsg = "Unsupported character set or collation for column (only binary strings and case sensitive and binary collations of character sets without NUL bytes are supported): " +
+          std::string errmsg = "Unsupported character set or collation for column (only utf8mb3, utf8mb4, binary strings, and case sensitive and binary collations of other character sets without NUL bytes are supported): " +
                              std::string((*field)->field_name);
           my_error(1031, MYF(0), errmsg.c_str());
           return 1;

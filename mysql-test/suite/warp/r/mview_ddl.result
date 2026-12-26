@@ -92,7 +92,7 @@ SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS
 WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME IN ('mv5', 'mv6')
 AND COLUMN_NAME = 'name' ORDER BY TABLE_NAME;
 TABLE_NAME	COLUMN_NAME	COLLATION_NAME
-mv5	name	utf8mb4_bin
+mv5	name	utf8mb4_0900_ai_ci
 mv6	name	utf8mb4_0900_ai_ci
 SELECT * FROM mv5 ORDER BY id;
 id	name
@@ -197,7 +197,7 @@ ERROR HY000: The definition of the materialized view is not supported: the SELEC
 CREATE MATERIALIZED VIEW mv7 AS SELECT id FROM t1 LIMIT 2;
 ERROR HY000: The definition of the materialized view is not supported: LIMIT.
 CREATE MATERIALIZED VIEW mv7 AS SELECT id FROM t1 ORDER BY id;
-ERROR HY000: The definition of the materialized view is not supported: ORDER BY.
+DROP MATERIALIZED VIEW mv7;
 CREATE MATERIALIZED VIEW mv7 AS SELECT id FROM t1 FOR UPDATE;
 ERROR HY000: The definition of the materialized view is not supported: locking clauses (FOR UPDATE, FOR SHARE).
 CREATE MATERIALIZED VIEW mv7 AS SELECT id FROM t1 FOR SHARE;

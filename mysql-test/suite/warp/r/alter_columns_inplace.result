@@ -429,8 +429,8 @@ ALTER TABLE t1 ADD COLUMN x INT, MODIFY COLUMN v BIGINT, ALGORITHM=INPLACE;
 ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
 ALTER TABLE t1 MODIFY COLUMN v INT NOT NULL, ALGORITHM=INPLACE;
 ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY.
-ALTER TABLE t1 ADD COLUMN x VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci, ALGORITHM=INPLACE;
-ERROR HY000: Table storage engine for 'Unsupported character set or collation for column (only binary strings and case sensitive and binary collations of character sets without NUL bytes are supported): x' doesn't have this option
+ALTER TABLE t1 ADD COLUMN x VARCHAR(10) CHARACTER SET latin1 COLLATE latin1_swedish_ci, ALGORITHM=INPLACE;
+ERROR HY000: Table storage engine for 'Unsupported character set or collation for column (only utf8mb3, utf8mb4, binary strings, and case sensitive and binary collations of other character sets without NUL bytes are supported): x' doesn't have this option
 files of the ALTER TABLE that are left: 0, DDL logs: 0
 SELECT * FROM t1 ORDER BY id;
 id	v

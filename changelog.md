@@ -48,6 +48,28 @@
   partition once after the server starts, and again only if its files changed
   or rows of it were deleted. A shutdown waits for one partition instead of
   the whole table.
+- **All collations of utf8mb4 and utf8mb3**: string columns can have a case or
+  accent insensitive collation, `utf8mb4_0900_ai_ci` (the default of the server)
+  included. Conditions, joins, `GROUP BY`, `DISTINCT`, unique keys, foreign keys
+  and skip indexes compare in it. The stored data does not change. The other
+  character sets still need a binary or case sensitive collation.
+  - `LIKE` is pushed down for `utf8mb4_bin` only; the server evaluates it for the
+    other collations.
+  - The columns of a new materialized view of WARP have the collation of the
+    base table, instead of a binary one.
+- **Faster scans of tables with many partitions**: releasing a partition looked
+  at all files in the cache with the lock of the cache held, so the threads of
+  a query on thousands of partitions waited for each other. It looks only at the
+  files of the partition now.
+- **`ORDER BY` in materialized views**: `CREATE MATERIALIZED VIEW` and
+  `REFRESH MATERIALIZED VIEW` sort the rows that they fill the view with, so
+  that queries with a condition on the first columns skip partitions.
+  - The maintenance sorts the rows of every batch that it inserts, but does not
+    move the rows that are there: the order drifts until the next `REFRESH`.
+  - A query of the view needs an `ORDER BY` of its own to get sorted rows.
+  - If the first `ORDER BY` column is an integer column of the first table,
+    `mview_populate_threads` sessions fill ranges of its values and sort
+    each. Otherwise one session sorts all rows. `sort_buffer_size` applies.
 - **Foreign keys**: `FOREIGN KEY` clauses of WARP tables were ignored without a
   warning. They are now stored and checked, with `ON DELETE` and `ON UPDATE`
   (`CASCADE`, `SET NULL`, `RESTRICT`), by the foreign key checks of the server.
@@ -59,6 +81,8 @@
   - `ALTER TABLE ... ADD FOREIGN KEY` copies the table to check its rows. With
     `foreign_key_checks = OFF` it does not copy or check them. `DROP FOREIGN
     KEY` does not copy the table.
+  - `ALTER TABLE` that only adds foreign keys with `foreign_key_checks = OFF`
+    changes no row: the materialized views of the table are not refreshed.
   - The keys are not checked with `innodb_native_foreign_keys = ON`, and are
     ignored in new tables with `warp_atomic_ddl = OFF`.
 - **Query rewrite uses the foreign keys of WARP tables**: a view that joins a
@@ -76,6 +100,10 @@
   have a generated `mv$row_id`.
 
 ### Upgrade notes
+
+- **`warp_partition_max_rows` is 128,000 by default** (was 1,000,000). The
+  partitions that exist keep their size; the background purge merges and fills
+  small partitions up to the new size only.
 
 - **Existing partitions have no ranges and are read as before.**
   `OPTIMIZE TABLE` adds the ranges. An older version reads the new partitions

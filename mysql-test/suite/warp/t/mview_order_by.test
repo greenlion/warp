@@ -1,0 +1,146 @@
+--echo #
+--echo # ORDER BY of a materialized view: the rows are sorted when the view is
+--echo # filled, and every batch of inserted rows is sorted by itself
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP_MVIEW");
+--let $e = 2
+while ($e)
+{
+  if ($e == 2)
+  {
+    SET default_storage_engine = InnoDB;
+  }
+  if ($e == 1)
+  {
+    SET default_storage_engine = WARP;
+  }
+  CREATE DATABASE ob COLLATE utf8mb4_bin;
+  USE ob;
+  CREATE TABLE d (k INT NOT NULL PRIMARY KEY, name VARCHAR(10));
+  CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT, v INT, s VARCHAR(10));
+  INSERT INTO d VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four');
+  SET SESSION cte_max_recursion_depth = 10000;
+  INSERT INTO t WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+    SELECT i, i MOD 5, (i * 7919) MOD 1009, CONCAT('s', (i * 31) MOD 97) FROM n;
+  INSERT INTO t VALUES (6000, 1, NULL, NULL), (6001, 2, NULL, 'x');
+
+  --echo # one session, one sort
+  SET SESSION mview_populate_threads = 1;
+  CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.v DESC, d.name;
+  --replace_regex /ENGINE=[A-Za-z]*/ENGINE=#/
+  SHOW CREATE VIEW mv;
+  --let $mview = mv
+  --let $mview_select = SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a
+  --let $order_columns = v DESC, name, `mv\$row_id`
+  --let $from = 0
+  --source suite/warp/include/mview_order_check.inc
+  --source suite/warp/include/mview_sync_check.inc
+
+  --echo # a batch is sorted, the rows that were there stay where they are
+  --source suite/warp/include/mview_sync_wait.inc
+  SELECT MAX(`mv$row_id`) INTO @last_row FROM mv;
+  --let $from = `SELECT @last_row`
+  INSERT INTO t WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+    SELECT 7000 + i, i MOD 5, (i * 7919) MOD 1009, 'new' FROM n;
+  --source suite/warp/include/mview_sync_check.inc
+  --source suite/warp/include/mview_order_check.inc
+  --let $kept = $from
+  --let $from = 0
+  --disable_query_log
+  eval SELECT SUM(`mv\$row_id` <= $kept) = 5002 AS rows_not_moved FROM mv;
+  --enable_query_log
+  UPDATE t SET v = v + 1 WHERE id < 100;
+  DELETE FROM t WHERE id BETWEEN 200 AND 300;
+  --source suite/warp/include/mview_sync_check.inc
+
+  --echo # REFRESH fills the view again: sorted
+  REFRESH MATERIALIZED VIEW mv;
+  --source suite/warp/include/mview_order_check.inc
+  --source suite/warp/include/mview_sync_check.inc
+  DROP MATERIALIZED VIEW mv;
+
+  --echo # several sessions, with a NULL range: the rows are complete
+  SET SESSION mview_populate_threads = 4;
+  --let $fills = query_get_value(SHOW GLOBAL STATUS LIKE 'Mview_populate_parallel', Value, 1)
+  CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.v, t.id;
+  --source suite/warp/include/mview_sync_check.inc
+  DROP MATERIALIZED VIEW mv;
+  CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY v DESC;
+  --source suite/warp/include/mview_sync_check.inc
+  DROP MATERIALIZED VIEW mv;
+  --let $fills2 = query_get_value(SHOW GLOBAL STATUS LIKE 'Mview_populate_parallel', Value, 1)
+  --disable_query_log
+  eval SELECT $fills2 - $fills AS parallel_fills;
+  --enable_query_log
+  --echo # a column of another table or an expression: one session, one sort
+  CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY 3, t.v + 1;
+  --let $order_columns = name, v + 1, `mv\$row_id`
+  --source suite/warp/include/mview_order_check.inc
+  --let $fills = query_get_value(SHOW GLOBAL STATUS LIKE 'Mview_populate_parallel', Value, 1)
+  --disable_query_log
+  eval SELECT $fills - $fills2 AS parallel_fills;
+  --enable_query_log
+  DROP MATERIALIZED VIEW mv;
+  --echo # a column that the view does not have
+  CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.s;
+  INSERT INTO t VALUES (8000, 1, 1, 'b'), (8001, 1, 1, 'a');
+  --source suite/warp/include/mview_sync_check.inc
+  SELECT GROUP_CONCAT(id ORDER BY `mv$row_id`) AS batch FROM mv WHERE id >= 8000;
+  DROP MATERIALIZED VIEW mv;
+
+  --echo # aggregate views: an alias, an aggregate that is not selected
+  CREATE MATERIALIZED VIEW mv AS SELECT v, COUNT(*) AS n, SUM(id) AS s FROM t GROUP BY v ORDER BY s DESC;
+  CREATE MATERIALIZED VIEW mv2 AS SELECT a, COUNT(*) AS n FROM t GROUP BY a ORDER BY SUM(v), a;
+  CREATE MATERIALIZED VIEW mv3 AS SELECT DISTINCT s FROM t ORDER BY s;
+  CREATE MATERIALIZED VIEW mv4 AS SELECT a, MAX(v) AS m FROM t GROUP BY a ORDER BY MAX(v) DESC;
+  INSERT INTO t VALUES (9000, 7, 5000, 'n1'), (9001, 8, 4000, 'n2'), (9002, 1, 1, 'n3');
+  UPDATE t SET v = v + 2, s = 'upd' WHERE id IN (5, 6, 7);
+  DELETE FROM t WHERE id IN (1, 2, 3, 6000);
+  --let $mview = mv
+  --let $mview_select = SELECT v, COUNT(*), SUM(id) FROM t GROUP BY v
+  --source suite/warp/include/mview_sync_check.inc
+  --let $mview = mv2
+  --let $mview_select = SELECT a, COUNT(*) FROM t GROUP BY a
+  --source suite/warp/include/mview_sync_check.inc
+  --let $mview = mv3
+  --let $mview_select = SELECT DISTINCT s FROM t
+  --source suite/warp/include/mview_sync_check.inc
+  --let $mview = mv4
+  --let $mview_select = SELECT a, MAX(v) FROM t GROUP BY a
+  --source suite/warp/include/mview_sync_check.inc
+  DROP MATERIALIZED VIEW mv, mv2, mv3, mv4;
+
+  --echo # constants order nothing; common table expressions
+  CREATE MATERIALIZED VIEW mv AS SELECT id, 7 AS c FROM t ORDER BY c;
+  DROP MATERIALIZED VIEW mv;
+  --echo # the query of a view with a common table expression is not answered
+  --echo # by its text: its order is not the order of the rows
+  --let $q = WITH x AS (SELECT a, SUM(v) AS s FROM t GROUP BY a) SELECT a, s FROM x ORDER BY s DESC
+  --disable_query_log
+  eval CREATE MATERIALIZED VIEW mv AS $q;
+  --enable_query_log
+  INSERT INTO t VALUES (9100, 9, 900000, 'z');
+  --let $mview = mv
+  --let $mview_select = SELECT a, SUM(v) FROM t GROUP BY a
+  --source suite/warp/include/mview_sync_check.inc
+  --disable_query_log
+  --disable_warnings
+  eval $q LIMIT 1;
+  eval $q;
+  --enable_warnings
+  --enable_query_log
+  DROP MATERIALIZED VIEW mv;
+
+  --error ER_MVIEW_UNSUPPORTED_DEFINITION
+  CREATE MATERIALIZED VIEW mv AS SELECT id FROM t ORDER BY RAND();
+  --error ER_MVIEW_UNSUPPORTED_DEFINITION
+  CREATE MATERIALIZED VIEW mv AS SELECT id FROM t ORDER BY (SELECT MAX(k) FROM d WHERE d.k = t.a);
+  --error ER_MVIEW_UNSUPPORTED_DEFINITION
+  CREATE MATERIALIZED VIEW mv AS SELECT id FROM t ORDER BY id LIMIT 3;
+  DROP TABLE t, d;
+  USE test;
+  DROP DATABASE ob;
+  --dec $e
+}

@@ -637,7 +637,6 @@ bool check_parsed_query(LEX *lex) {
   if (qb->first_inner_query_expression() != nullptr)
     return unsupported("subqueries");
   if (qb->has_limit()) return unsupported("LIMIT");
-  if (qb->order_list.elements != 0) return unsupported("ORDER BY");
   if (qb->olap != UNSPECIFIED_OLAP_TYPE)
     return unsupported("GROUP BY with ROLLUP, CUBE or GROUPING SETS (a table "
                        "cannot hold super-aggregate rows)");
@@ -882,6 +881,14 @@ bool check_resolved_query(Query_block *qb, Mview_analysis *analysis) {
     if (check_expression(*group->item, analysis)) return true;
     analysis->group_items.push_back(*group->item);
   }
+  {
+    /* the order does not change which rows the view has */
+    const bool time_zone_dependent = analysis->time_zone_dependent;
+    for (ORDER *order = qb->order_list.first; order != nullptr;
+         order = order->next)
+      if (check_expression(*order->item, analysis)) return true;
+    analysis->time_zone_dependent = time_zone_dependent;
+  }
   const bool grouped = qb->is_grouped() || analysis->has_aggregates;
   if (qb->is_distinct()) {
     if (grouped)
@@ -906,11 +913,14 @@ bool check_resolved_query(Query_block *qb, Mview_analysis *analysis) {
 
 /**
   The collation of a string column of a WARP table: WARP stores only binary
-  strings and strings of binary and case sensitive collations of character
-  sets without NUL bytes (see warp_collation_supported in ha_warp.cc).
+  strings, strings of utf8mb3 and utf8mb4, and strings of binary and case
+  sensitive collations of the other character sets without NUL bytes (see
+  warp_collation_supported in ha_warp.cc).
 */
 const CHARSET_INFO *warp_collation(const CHARSET_INFO *cs) {
   if (cs == &my_charset_bin) return cs;
+  if (strcmp(cs->csname, "utf8mb4") == 0 || strcmp(cs->csname, "utf8mb3") == 0)
+    return cs;
   if (cs->mbminlen == 1) {
     if ((cs->state & (MY_CS_BINSORT | MY_CS_CSSORT)) != 0) return cs;
     const CHARSET_INFO *bin =
@@ -1194,6 +1204,9 @@ bool build_tables(THD *thd, Query_block *qb,
   };
   for (Item *item : qb->visible_fields()) collect(item);
   for (Item *item : group_items) collect(item);
+  for (ORDER *order = qb->order_list.first; order != nullptr;
+       order = order->next)
+    collect(*order->item);
   collect(qb->where_cond());
   for_each_join_condition(qb->m_table_nest, collect);
   if (foreign_column) return unsupported("a column of an unknown table");
@@ -1245,6 +1258,26 @@ bool build_tables(THD *thd, Query_block *qb,
   }
   if (qb->where_cond() != nullptr)
     def->where_sql = print_item(thd, qb->where_cond());
+
+  /* ORDER BY.  A constant orders nothing, and a number would be a position
+     in the generated statements. */
+  bool first = true;
+  for (ORDER *order = qb->order_list.first; order != nullptr;
+       order = order->next) {
+    Item *item = *order->item;
+    if (item->const_item()) continue;
+    const bool descending = order->direction == ORDER_DESC;
+    def->order_sql += (first ? "" : ", ") + print_item(thd, item) +
+                      (descending ? " DESC" : "");
+    if (first && item->real_item()->type() == Item::FIELD_ITEM) {
+      const Field *field = down_cast<Item_field *>(item->real_item())->field;
+      if (field->table == leaves[def->root]->table) {
+        def->order_column = field->field_name;
+        def->order_descending = descending;
+      }
+    }
+    first = false;
+  }
   return false;
 }
 
@@ -1665,6 +1698,20 @@ bool build_aggregate_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
         ") STORED NULL");
     pos++;
   }
+  /* The order over the columns of the view; an aggregate function that is
+     only in ORDER BY gets a state of its own. */
+  for (ORDER *order = qb->order_list.first; order != nullptr;
+       order = order->next) {
+    if ((*order->item)->const_item()) continue;
+    Item *expr = builder.rewrite(*order->item);
+    if (expr == nullptr) return true;
+    def->order_view_sql +=
+        (def->order_view_sql.empty() ? "" : ", ") +
+        print_item(thd, expr,
+                   enum_query_type(QT_TO_ARGUMENT_CHARSET | QT_NO_DB |
+                                   QT_NO_TABLE)) +
+        (order->direction == ORDER_DESC ? " DESC" : "");
+  }
   for (const std::string &state : builder.state_definitions())
     build->column_definitions.push_back(state);
   for (const std::string &user : user_definitions)
@@ -1707,6 +1754,7 @@ std::string insert_statement(const Mview_def &def) {
   if (!def.where_sql.empty()) sql += " WHERE " + def.where_sql;
   for (size_t i = 0; i < def.group_exprs.size(); i++)
     sql += (i == 0 ? " GROUP BY " : ", ") + def.group_exprs[i];
+  if (!def.order_sql.empty()) sql += " ORDER BY " + def.order_sql;
   return sql;
 }
 
@@ -1780,6 +1828,9 @@ std::string wide_string(Wide value) {
   ranges of an integer column of its root table (the first of its row key,
   else of the columns the view references), plus the rows where the column
   is NULL.  Empty if there is no such column or it has too few values.
+
+  A view with ORDER BY is divided by its first ORDER BY column, in that
+  order: every session sorts the rows of its ranges.
 */
 bool split_rows(Internal_session *session, const Mview_def &def, size_t parts,
                 std::vector<std::string> *conditions) {
@@ -1810,8 +1861,11 @@ bool split_rows(Internal_session *session, const Mview_def &def, size_t parts,
     return false;
   };
   std::string column;
+  const std::vector<std::string> order_columns{def.order_column};
+  const bool ordered = !def.order_sql.empty();
   for (const std::vector<std::string> *names :
-       {&root.pk_columns, &root.ref_columns}) {
+       {ordered ? &order_columns : &root.pk_columns,
+        ordered ? &order_columns : &root.ref_columns}) {
     for (const std::string &name : *names) {
       if (is_integer(name)) {
         column = name;
@@ -1837,17 +1891,54 @@ bool split_rows(Internal_session *session, const Mview_def &def, size_t parts,
   const Wide span = high - low + 1;
   const Wide n = std::min<Wide>(span, static_cast<Wide>(parts));
   if (n < 2) return false;
-  const std::string ref = quote(root.alias) + "." + quote(column);
-  for (Wide i = 0; i < n; i++) {
-    const Wide from = low + span * i / n;
-    if (i + 1 < n)
-      conditions->push_back(ref + " >= " + wide_string(from) + " AND " + ref +
-                            " < " + wide_string(low + span * (i + 1) / n));
-    else
-      conditions->push_back(ref + " >= " + wide_string(from) + " AND " + ref +
-                            " <= " + wide_string(high));
+  /* where the ranges start */
+  std::vector<Wide> starts;
+  if (ordered && span <= 1000000) {
+    /* The values of a column that rows are sorted by (dates as numbers, for
+       example) have gaps: ranges of about as many rows. */
+    if (session->query("SELECT CAST(" + quote(column) +
+                           " AS CHAR), CAST(COUNT(*) AS CHAR) FROM " +
+                           qualified(root.db, root.table) + " GROUP BY " +
+                           quote(column),
+                       &rows))
+      return true;
+    std::map<Wide, Wide> counts;
+    Wide total = 0;
+    for (const auto &row : rows) {
+      Wide value, count;
+      if (row.size() != 2 || row[0].first) continue;
+      if (parse_wide(row[0].second, &value) ||
+          parse_wide(row[1].second, &count))
+        return false;
+      counts[value] += count;
+      total += count;
+    }
+    Wide before = 0;
+    for (const auto &value : counts) {
+      if (starts.empty())
+        starts.push_back(low);
+      else if (before * n >= total * static_cast<Wide>(starts.size()))
+        starts.push_back(value.first);
+      before += value.second;
+    }
+    if (starts.size() < 2) return false;
+  } else {
+    for (Wide i = 0; i < n; i++) starts.push_back(low + span * i / n);
   }
-  conditions->push_back(ref + " IS NULL");
+  const std::string ref = quote(root.alias) + "." + quote(column);
+  if (ordered) conditions->push_back(ref + " IS NULL");
+  for (size_t i = 0; i < starts.size(); i++) {
+    if (i + 1 < starts.size())
+      conditions->push_back(ref + " >= " + wide_string(starts[i]) + " AND " +
+                            ref + " < " + wide_string(starts[i + 1]));
+    else
+      conditions->push_back(ref + " >= " + wide_string(starts[i]) + " AND " +
+                            ref + " <= " + wide_string(high));
+  }
+  if (!ordered)
+    conditions->push_back(ref + " IS NULL");
+  else if (def.order_descending)
+    std::reverse(conditions->begin(), conditions->end());
   return false;
 }
 
@@ -1864,7 +1955,10 @@ struct Populate_work {
   /// INSERT ... SELECT ... WHERE [(<where>) AND ]: a condition follows.
   std::string statement;
   std::vector<std::string> conditions;
+  /// after the condition: ORDER BY
+  std::string order;
   ulong lock_wait_timeout{0};
+  ulong sort_buffer_size{0};
   /// Every session reads a WARP snapshot that it starts before it fills
   /// anything; the caller lets writers in when no session is pending.
   bool snapshot{false};
@@ -1948,6 +2042,7 @@ void populate_worker(Populate_work *work) {
   bool failed = thd == nullptr;
   if (thd != nullptr) {
     Internal_session session(thd);
+    thd->variables.sortbuff_size = work->sort_buffer_size;
     /* one transaction for all the ranges */
     thd->variables.option_bits &= ~OPTION_AUTOCOMMIT;
     thd->variables.option_bits |= OPTION_NOT_AUTOCOMMIT;
@@ -1963,7 +2058,8 @@ void populate_worker(Populate_work *work) {
     while (!work->stop && !failed) {
       const size_t i = work->next++;
       if (i >= work->conditions.size()) break;
-      if (session.run(work->statement + "(" + work->conditions[i] + ")")) {
+      if (session.run(work->statement + "(" + work->conditions[i] + ")" +
+                      work->order)) {
         failed = true;
         work->fail(thd);
         break;
@@ -2022,7 +2118,9 @@ bool populate_parallel(Internal_session *session, const Mview_def &def,
                    def.detail_columns + ") " + def.detail_select + " " +
                    def.from_sql + " WHERE ";
   if (!def.where_sql.empty()) work.statement += "(" + def.where_sql + ") AND ";
+  if (!def.order_sql.empty()) work.order = " ORDER BY " + def.order_sql;
   work.lock_wait_timeout = thd->variables.lock_wait_timeout;
+  work.sort_buffer_size = thd->variables.sortbuff_size;
   const size_t workers = std::min(threads, work.conditions.size());
   work.snapshot = snapshot;
   work.snapshots_pending = snapshot ? workers : 0;

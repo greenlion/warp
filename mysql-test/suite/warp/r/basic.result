@@ -5,10 +5,10 @@ SELECT ENGINE, SUPPORT, TRANSACTIONS FROM INFORMATION_SCHEMA.ENGINES
 WHERE ENGINE = 'WARP';
 ENGINE	SUPPORT	TRANSACTIONS
 WARP	YES	YES
-# String columns must use a case sensitive or binary collation
+# String columns that are not utf8 must use a case sensitive or binary collation
 CREATE TABLE t_bad (c VARCHAR(10)) ENGINE=WARP
-DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
-ERROR HY000: Table storage engine for 'Unsupported character set or collation for column (only binary strings and case sensitive and binary collations of character sets without NUL bytes are supported): c' doesn't have this option
+DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
+ERROR HY000: Table storage engine for 'Unsupported character set or collation for column (only utf8mb3, utf8mb4, binary strings, and case sensitive and binary collations of other character sets without NUL bytes are supported): c' doesn't have this option
 CREATE TABLE t1 (
 id INT NOT NULL,
 name VARCHAR(20),

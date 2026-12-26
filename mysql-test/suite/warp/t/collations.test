@@ -285,7 +285,7 @@ SELECT COUNT(*) = (SELECT COUNT(*) FROM pool JOIN ik ON ik.cs = pool.s COLLATE u
 --echo # may have a 0 byte (binary strings are supported, see binary_strings)
 --echo #
 --error ER_ILLEGAL_HA
-CREATE TABLE bad (v VARCHAR(10) COLLATE utf8mb4_0900_ai_ci) ENGINE=WARP;
+CREATE TABLE bad (v VARCHAR(10) CHARACTER SET latin2 COLLATE latin2_general_ci) ENGINE=WARP;
 --error ER_ILLEGAL_HA
 CREATE TABLE bad (v VARCHAR(10) CHARACTER SET latin1 COLLATE latin1_swedish_ci) ENGINE=WARP;
 --error ER_ILLEGAL_HA

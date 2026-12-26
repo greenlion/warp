@@ -121,8 +121,8 @@ sessions with ANSI_QUOTES or NO_BACKSLASH_ESCAPES, a character_set_client
 other than the character set of collation_connection, or another
 collation_connection than the default of the server.
 
-A string column of a WARP view stores a binary collation: it does not
-stand for a column of another collation.
+A WARP view stores a string column that is not utf8 in a binary collation if
+the one of the column is case insensitive: it does not stand for the column.
 
 
 Variables

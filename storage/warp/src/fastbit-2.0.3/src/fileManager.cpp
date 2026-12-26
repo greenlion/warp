@@ -355,65 +355,64 @@ void ibis::fileManager::flushDir(const char* name) {
     const uint32_t len1 = std::strlen(name);
     const uint32_t len0 = len1 - (FASTBIT_DIRSEP == name[len1-1]);
 
+    // The lists are in the order of the names (strcmp), so the files of the
+    // directory are next to each other.  Looking at all files instead, with
+    // the lock of the file manager held, takes a time that is quadratic in
+    // the number of partitions when a query flushes one after the other.
+    const std::string prefix = std::string(name, len0) + FASTBIT_DIRSEP;
     uint32_t cnt = 0;
-    fileList::iterator it = mapped.begin();
-    // look through all files in mapped
+    fileList::iterator it = mapped.lower_bound(prefix.c_str());
+    // look through the files of the directory in mapped
     while (it != mapped.end()) {
         fileList::iterator next = it; ++next;
-        if (strncmp((*it).first, name, len0) == 0) {
-            if ((*it).first[len0] == FASTBIT_DIRSEP) {
-                if ((*it).second->inUse() > 0) {
-                    ++ cnt;
-                    ibis::util::logger lg;
-                    lg() << "Warning -- fileManager::flushDir "
-                         << "can not remove mapped file ("
-                         << (*it).first << ").  It is in use";
-                    if (ibis::gVerbose > 3) {
-                        lg() << "\n";
-                        (*it).second->printStatus(lg());
-                    }
-                }
-                else {
-                    LOGGER(ibis::gVerbose > 7)
-                        << "fileManager::flushDir -- removing \""
-                        << (*it).first
-                        << "\" from the list of mapped files";
-                    delete (*it).second;
-                    mapped.erase(it);
-                    ++ deleted;
-                }
+        if (strncmp((*it).first, prefix.c_str(), prefix.size()) != 0) break;
+        if ((*it).second->inUse() > 0) {
+            ++ cnt;
+            ibis::util::logger lg;
+            lg() << "Warning -- fileManager::flushDir "
+                 << "can not remove mapped file ("
+                 << (*it).first << ").  It is in use";
+            if (ibis::gVerbose > 3) {
+                lg() << "\n";
+                (*it).second->printStatus(lg());
             }
+        }
+        else {
+            LOGGER(ibis::gVerbose > 7)
+                << "fileManager::flushDir -- removing \""
+                << (*it).first
+                << "\" from the list of mapped files";
+            delete (*it).second;
+            mapped.erase(it);
+            ++ deleted;
         }
         it = next;
     }
 
-    it = incore.begin();
-    // loop through all files in incore
+    it = incore.lower_bound(prefix.c_str());
+    // loop through the files of the directory in incore
     while (it != incore.end()) {
         fileList::iterator next = it; ++next;
-        if (strncmp((*it).first, name, len0) == 0) {
-            if ((*it).first[len0] == FASTBIT_DIRSEP) {
-                if ((*it).second->inUse()) {
-                    ++ cnt;
-                    ibis::util::logger lg;
-                    lg() << "Warning -- fileManager::flushDir "
-                         << "can not remove in-memory file ("
-                         << (*it).first << ").  It is in use";
-                    if (ibis::gVerbose > 3) {
-                        lg() << "\n";
-                        (*it).second->printStatus(lg());
-                    }
-                }
-                else {
-                    LOGGER(ibis::gVerbose > 7)
-                        << "fileManager::flushDir -- removing \""
-                        << (*it).first
-                        << "\" from the list of incore files";
-                    delete (*it).second;
-                    incore.erase(it);
-                    ++ deleted;
-                }
+        if (strncmp((*it).first, prefix.c_str(), prefix.size()) != 0) break;
+        if ((*it).second->inUse()) {
+            ++ cnt;
+            ibis::util::logger lg;
+            lg() << "Warning -- fileManager::flushDir "
+                 << "can not remove in-memory file ("
+                 << (*it).first << ").  It is in use";
+            if (ibis::gVerbose > 3) {
+                lg() << "\n";
+                (*it).second->printStatus(lg());
             }
+        }
+        else {
+            LOGGER(ibis::gVerbose > 7)
+                << "fileManager::flushDir -- removing \""
+                << (*it).first
+                << "\" from the list of incore files";
+            delete (*it).second;
+            incore.erase(it);
+            ++ deleted;
         }
         it = next;
     }

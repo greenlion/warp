@@ -118,8 +118,8 @@ f1_index
 # in a case insensitive collation is refused, and so is a multi-valued
 # index
 #
-CREATE TABLE bad (s VARCHAR(10), v VARCHAR(10) AS (LOWER(s)) COLLATE utf8mb4_0900_ai_ci) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
-ERROR HY000: Table storage engine for 'Unsupported character set or collation for column (only binary strings and case sensitive and binary collations of character sets without NUL bytes are supported): v' doesn't have this option
+CREATE TABLE bad (s VARCHAR(10), v VARCHAR(10) CHARACTER SET latin1 COLLATE latin1_swedish_ci AS (LOWER(s))) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+ERROR HY000: Table storage engine for 'Unsupported character set or collation for column (only utf8mb3, utf8mb4, binary strings, and case sensitive and binary collations of other character sets without NUL bytes are supported): v' doesn't have this option
 CREATE TABLE bad (j JSON, KEY ((CAST(j->'$.a' AS UNSIGNED ARRAY)))) ENGINE=WARP;
 ERROR 42000: The storage engine for the table doesn't support multi-valued indexes
 DROP TABLE w, i;

@@ -245,6 +245,13 @@ std::string mview_def_to_json(const Mview_def &def,
   put(&w, "from", def.from_sql);
   put(&w, "from_template", def.from_template);
   put(&w, "where", def.where_sql);
+  if (!def.order_sql.empty()) {
+    put(&w, "order", def.order_sql);
+    put(&w, "order_view", def.order_view_sql);
+    put(&w, "order_column", def.order_column);
+    w.Key("order_descending");
+    w.Bool(def.order_descending);
+  }
   w.Key("aggregate");
   w.Bool(def.is_aggregate);
   w.Key("time_zone_dependent");
@@ -350,6 +357,10 @@ bool mview_def_from_dd(const char *db, const dd::Abstract_table &table,
   /* not in the metadata of the views of earlier versions */
   def->time_zone_dependent = false;
   (void)get(doc, "time_zone_dependent", &def->time_zone_dependent);
+  (void)get(doc, "order", &def->order_sql);
+  (void)get(doc, "order_view", &def->order_view_sql);
+  (void)get(doc, "order_column", &def->order_column);
+  (void)get(doc, "order_descending", &def->order_descending);
   /* a view with common table expressions or derived tables */
   (void)get(doc, "owner", &def->owner);
   (void)get(doc, "hidden_views", &def->hidden_views);

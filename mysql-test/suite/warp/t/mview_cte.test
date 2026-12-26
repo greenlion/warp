@@ -74,7 +74,7 @@ eval CREATE MATERIALIZED VIEW IF NOT EXISTS mv_inv AS $inv_query;
 eval CREATE MATERIALIZED VIEW mv_inv AS $inv_query;
 --echo # the query of the view is not supported
 --error ER_MVIEW_UNSUPPORTED_DEFINITION
-CREATE MATERIALIZED VIEW mv_bad AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item) d ORDER BY d.i_item_sk;
+CREATE MATERIALIZED VIEW mv_bad AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item) d ORDER BY d.i_item_sk LIMIT 3;
 --echo # the query of a derived table, and of a common table expression
 --error ER_MVIEW_UNSUPPORTED_DEFINITION
 CREATE MATERIALIZED VIEW mv_bad AS SELECT d.i_item_sk FROM (SELECT i_item_sk FROM item LIMIT 3) d;

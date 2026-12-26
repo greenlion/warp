@@ -1250,11 +1250,28 @@ static inline void warp_pa_collation_key(const CHARSET_INFO *cs, const std::stri
     key->assign(s.data(), n);
     return;
   }
-  const size_t max_length = cs->coll->strnxfrmlen(cs, s.size());
-  key->resize(max_length);
-  const size_t length = cs->coll->strnxfrm(cs, (uchar *)&(*key)[0], max_length, (uint)max_length,
-                                           (const uchar *)s.data(), s.size(), 0);
-  key->resize(length);
+  /* strnxfrmlen takes the length of a string of the longest characters: a
+     character of utf8mb4_general_ci has a weight of two bytes, whatever its
+     length is */
+  const auto weights = [cs](const char *str, size_t n, std::string *out) {
+    const size_t max_length = cs->coll->strnxfrmlen(cs, n * cs->mbmaxlen);
+    out->resize(max_length);
+    out->resize(cs->coll->strnxfrm(cs, (uchar *)&(*out)[0], max_length, (uint)max_length,
+                                   (const uchar *)str, n, 0));
+  };
+  weights(s.data(), s.size(), key);
+  if(cs->pad_attribute == PAD_SPACE) {
+    /* the weights of the spaces at the end do not count.  They are looked for
+       in the key: a character without a weight may come after the spaces. */
+    std::string space;
+    weights(" ", 1, &space);
+    const size_t unit = space.size();
+    size_t length = key->size();
+    if(unit != 0 && length % unit == 0) {
+      while(length >= unit && key->compare(length - unit, unit, space) == 0) length -= unit;
+      key->resize(length);
+    }
+  }
 }
 
 /* The order of two strings in a collation, for MIN and MAX.  The keys of

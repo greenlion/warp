@@ -639,6 +639,109 @@ static void leading_words(const char *query, size_t length, size_t max_words,
   }
 }
 
+/**
+  Is this an ALTER TABLE that only adds foreign keys?
+
+  With foreign_key_checks = OFF it changes no row and no column, only the
+  definition of the table (and an index that the foreign key needs).
+  Whatever is not understood is taken for another change: a comment that the
+  server executes, another clause, ALGORITHM = COPY.
+*/
+static bool only_adds_foreign_keys(const char *query, size_t length) {
+  /* the words in upper case, quoted names as "`", other characters */
+  std::vector<std::string> tokens;
+  for (size_t i = 0; i < length;) {
+    const unsigned char c = static_cast<unsigned char>(query[i]);
+    if (isspace(c)) {
+      i++;
+    } else if (c == '/' && i + 1 < length && query[i + 1] == '*') {
+      if (i + 2 < length &&
+          (query[i + 2] == '!' || query[i + 2] == '+' || query[i + 2] == 'M'))
+        return false;
+      i += 2;
+      while (i + 1 < length && !(query[i] == '*' && query[i + 1] == '/')) i++;
+      i += 2;
+    } else if (c == '#' ||
+               (c == '-' && i + 1 < length && query[i + 1] == '-')) {
+      while (i < length && query[i] != '\n') i++;
+    } else if (c == '`' || c == '"') {
+      /* a quote in the name is written twice: two names, refused below */
+      for (i++; i < length && static_cast<unsigned char>(query[i]) != c;) i++;
+      if (i++ >= length) return false;
+      tokens.emplace_back("`");
+    } else if (is_ident_char(c)) {
+      std::string word;
+      for (; i < length && is_ident_char(static_cast<unsigned char>(query[i]));
+           i++)
+        word.push_back(static_cast<char>(
+            toupper(static_cast<unsigned char>(query[i]))));
+      tokens.push_back(std::move(word));
+    } else {
+      tokens.emplace_back(1, static_cast<char>(c));
+      i++;
+    }
+  }
+  while (!tokens.empty() && tokens.back() == ";") tokens.pop_back();
+
+  size_t at = 0;
+  const auto is = [&](const char *word) {
+    return at < tokens.size() && tokens[at] == word;
+  };
+  const auto skip = [&](const char *word) {
+    if (!is(word)) return false;
+    at++;
+    return true;
+  };
+  const auto name = [&]() {
+    if (at >= tokens.size() ||
+        !(tokens[at] == "`" ||
+          is_ident_char(static_cast<unsigned char>(tokens[at][0]))))
+      return false;
+    at++;
+    return true;
+  };
+  const auto table = [&]() { return name() && (!skip(".") || name()); };
+  const auto columns = [&]() {
+    if (!skip("(")) return false;
+    do {
+      if (!name()) return false;
+    } while (skip(","));
+    return skip(")");
+  };
+
+  if (!skip("ALTER") || !skip("TABLE") || !table()) return false;
+  bool any = false;
+  do {
+    if (is("ALGORITHM") || is("LOCK")) {
+      const bool algorithm = is("ALGORITHM");
+      at++;
+      skip("=");
+      if (algorithm && !is("INPLACE") && !is("DEFAULT")) return false;
+      if (!name()) return false;
+      continue;
+    }
+    if (!skip("ADD")) return false;
+    if (skip("CONSTRAINT") && !is("FOREIGN") && !name()) return false;
+    if (!skip("FOREIGN") || !skip("KEY")) return false;
+    if (!is("(") && !name()) return false;
+    if (!columns() || !skip("REFERENCES") || !table()) return false;
+    if (is("(") && !columns()) return false;
+    if (skip("MATCH") && !name()) return false;
+    while (skip("ON")) {
+      if (!skip("DELETE") && !skip("UPDATE")) return false;
+      if (skip("SET")) {
+        if (!skip("NULL") && !skip("DEFAULT")) return false;
+      } else if (skip("NO")) {
+        if (!skip("ACTION")) return false;
+      } else if (!skip("CASCADE") && !skip("RESTRICT")) {
+        return false;
+      }
+    }
+    any = true;
+  } while (skip(","));
+  return any && at == tokens.size();
+}
+
 static std::string trimmed(const char *text, size_t length) {
   size_t b = 0, e = length;
   while (b < e && isspace(static_cast<unsigned char>(text[b]))) b++;
@@ -1958,6 +2061,7 @@ static uint64_t view_signature(const Mview_def &def) {
   hash = fnv1a(std::to_string(def.root), hash);
   hash = fnv1a(def.from_template, hash);
   hash = fnv1a(def.where_sql, hash);
+  if (!def.order_sql.empty()) hash = fnv1a(def.order_sql, hash);
   for (const Mview_table &table : def.tables) {
     hash = fnv1a(table.db, hash);
     hash = fnv1a(table.table, hash);
@@ -2994,6 +3098,13 @@ void Daemon::process_query(Query_log_event *ev) {
     }
   }
 
+  /* No row changes, the views stay as they are.  With the checks the rows
+     do not change either, but the table is copied. */
+  if (w0 == "ALTER" && ev->flags2_inited &&
+      (ev->flags2 & OPTION_NO_FOREIGN_KEY_CHECKS) &&
+      only_adds_foreign_keys(query, length))
+    return;
+
   bool any = false;
   /* the rows of the events before the statement, as they were decoded */
   if (in_trx) finish_jobs(0);
@@ -3709,6 +3820,7 @@ bool Daemon::apply_view_once(size_t view,
              " IN (SELECT " + k_select + " FROM " + v.key_table +
              " AS `warp_mvk`)";
     }
+    if (!def.order_sql.empty()) sql += " ORDER BY " + def.order_sql;
     if (exec(sql, error)) return true;
     if (cascade_capture(view, false, "`warp_mvd`", cascade_from, error))
       return true;
@@ -5694,6 +5806,7 @@ bool Daemon::recompute_groups(size_t view, Sql_error *error) {
   }
   if (!where.empty()) sql += " WHERE " + where;
   sql += group_by(def);
+  if (!def.order_sql.empty()) sql += " ORDER BY " + def.order_sql;
   return copy_rows(sql, def.group_exprs.size() + 1 + def.states.size(),
                    "INSERT INTO " + v.name + " (" + view_columns(def, "") +
                        ") VALUES ",
@@ -6235,7 +6348,9 @@ bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
   /* A view without GROUP BY always has its one row. */
   if (exec("INSERT INTO " + v.name + " (" + view_columns(def, "") +
                ") SELECT " + view_columns(def, "") + " FROM " + nv +
-               (grouped ? " WHERE " + qi(def.count_column) + " <> 0" : ""),
+               (grouped ? " WHERE " + qi(def.count_column) + " <> 0" : "") +
+               (def.order_view_sql.empty() ? ""
+                                           : " ORDER BY " + def.order_view_sql),
            error))
     return true;
   if (lost_groups > 0 && recompute_groups(view, error)) return true;

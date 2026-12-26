@@ -1,0 +1,211 @@
+#
+# ORDER BY of a materialized view: the rows are sorted when the view is
+# filled, and every batch of inserted rows is sorted by itself
+#
+call mtr.add_suppression("WARP_MVIEW");
+SET default_storage_engine = InnoDB;
+CREATE DATABASE ob COLLATE utf8mb4_bin;
+USE ob;
+CREATE TABLE d (k INT NOT NULL PRIMARY KEY, name VARCHAR(10));
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT, v INT, s VARCHAR(10));
+INSERT INTO d VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four');
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO t WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+SELECT i, i MOD 5, (i * 7919) MOD 1009, CONCAT('s', (i * 31) MOD 97) FROM n;
+INSERT INTO t VALUES (6000, 1, NULL, NULL), (6001, 2, NULL, 'x');
+# one session, one sort
+SET SESSION mview_populate_threads = 1;
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.v DESC, d.name;
+SHOW CREATE VIEW mv;
+View	Create View	character_set_client	collation_connection
+mv	CREATE MATERIALIZED VIEW `mv` (`id`, `v`, `name`) ENGINE=# REFRESH SYNCHRONOUS AS select `ob`.`t`.`id` AS `id`,`ob`.`t`.`v` AS `v`,`ob`.`d`.`name` AS `name` from (`ob`.`t` join `ob`.`d` on((`ob`.`d`.`k` = `ob`.`t`.`a`))) order by `ob`.`t`.`v` desc,`ob`.`d`.`name`	utf8mb4	utf8mb4_0900_ai_ci
+has_rows	out_of_order
+1	0
+mv: 5002 rows, 0 missing, 0 extra
+# a batch is sorted, the rows that were there stay where they are
+SELECT MAX(`mv$row_id`) INTO @last_row FROM mv;
+INSERT INTO t WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+SELECT 7000 + i, i MOD 5, (i * 7919) MOD 1009, 'new' FROM n;
+mv: 5502 rows, 0 missing, 0 extra
+has_rows	out_of_order
+1	0
+rows_not_moved
+1
+UPDATE t SET v = v + 1 WHERE id < 100;
+DELETE FROM t WHERE id BETWEEN 200 AND 300;
+mv: 5401 rows, 0 missing, 0 extra
+# REFRESH fills the view again: sorted
+REFRESH MATERIALIZED VIEW mv;
+has_rows	out_of_order
+1	0
+mv: 5401 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW mv;
+# several sessions, with a NULL range: the rows are complete
+SET SESSION mview_populate_threads = 4;
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.v, t.id;
+mv: 5401 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW mv;
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY v DESC;
+mv: 5401 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW mv;
+parallel_fills
+2
+# a column of another table or an expression: one session, one sort
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY 3, t.v + 1;
+has_rows	out_of_order
+1	0
+parallel_fills
+0
+DROP MATERIALIZED VIEW mv;
+# a column that the view does not have
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.s;
+INSERT INTO t VALUES (8000, 1, 1, 'b'), (8001, 1, 1, 'a');
+mv: 5403 rows, 0 missing, 0 extra
+SELECT GROUP_CONCAT(id ORDER BY `mv$row_id`) AS batch FROM mv WHERE id >= 8000;
+batch
+8001,8000
+DROP MATERIALIZED VIEW mv;
+# aggregate views: an alias, an aggregate that is not selected
+CREATE MATERIALIZED VIEW mv AS SELECT v, COUNT(*) AS n, SUM(id) AS s FROM t GROUP BY v ORDER BY s DESC;
+CREATE MATERIALIZED VIEW mv2 AS SELECT a, COUNT(*) AS n FROM t GROUP BY a ORDER BY SUM(v), a;
+CREATE MATERIALIZED VIEW mv3 AS SELECT DISTINCT s FROM t ORDER BY s;
+CREATE MATERIALIZED VIEW mv4 AS SELECT a, MAX(v) AS m FROM t GROUP BY a ORDER BY MAX(v) DESC;
+INSERT INTO t VALUES (9000, 7, 5000, 'n1'), (9001, 8, 4000, 'n2'), (9002, 1, 1, 'n3');
+UPDATE t SET v = v + 2, s = 'upd' WHERE id IN (5, 6, 7);
+DELETE FROM t WHERE id IN (1, 2, 3, 6000);
+mv: 1012 rows, 0 missing, 0 extra
+mv2: 7 rows, 0 missing, 0 extra
+mv3: 105 rows, 0 missing, 0 extra
+mv4: 7 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW mv, mv2, mv3, mv4;
+# constants order nothing; common table expressions
+CREATE MATERIALIZED VIEW mv AS SELECT id, 7 AS c FROM t ORDER BY c;
+DROP MATERIALIZED VIEW mv;
+# the query of a view with a common table expression is not answered
+# by its text: its order is not the order of the rows
+INSERT INTO t VALUES (9100, 9, 900000, 'z');
+mv: 8 rows, 0 missing, 0 extra
+a	s
+9	900000
+a	s
+9	900000
+0	545890
+4	544314
+2	544149
+3	543527
+1	542754
+7	5000
+8	4000
+DROP MATERIALIZED VIEW mv;
+CREATE MATERIALIZED VIEW mv AS SELECT id FROM t ORDER BY RAND();
+ERROR HY000: The definition of the materialized view is not supported: function 'rand' is not deterministic or depends on the session.
+CREATE MATERIALIZED VIEW mv AS SELECT id FROM t ORDER BY (SELECT MAX(k) FROM d WHERE d.k = t.a);
+ERROR HY000: The definition of the materialized view is not supported: subqueries.
+CREATE MATERIALIZED VIEW mv AS SELECT id FROM t ORDER BY id LIMIT 3;
+ERROR HY000: The definition of the materialized view is not supported: LIMIT.
+DROP TABLE t, d;
+USE test;
+DROP DATABASE ob;
+SET default_storage_engine = WARP;
+CREATE DATABASE ob COLLATE utf8mb4_bin;
+USE ob;
+CREATE TABLE d (k INT NOT NULL PRIMARY KEY, name VARCHAR(10));
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT, v INT, s VARCHAR(10));
+INSERT INTO d VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four');
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO t WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+SELECT i, i MOD 5, (i * 7919) MOD 1009, CONCAT('s', (i * 31) MOD 97) FROM n;
+INSERT INTO t VALUES (6000, 1, NULL, NULL), (6001, 2, NULL, 'x');
+# one session, one sort
+SET SESSION mview_populate_threads = 1;
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.v DESC, d.name;
+SHOW CREATE VIEW mv;
+View	Create View	character_set_client	collation_connection
+mv	CREATE MATERIALIZED VIEW `mv` (`id`, `v`, `name`) ENGINE=# REFRESH SYNCHRONOUS AS select `ob`.`t`.`id` AS `id`,`ob`.`t`.`v` AS `v`,`ob`.`d`.`name` AS `name` from (`ob`.`t` join `ob`.`d` on((`ob`.`d`.`k` = `ob`.`t`.`a`))) order by `ob`.`t`.`v` desc,`ob`.`d`.`name`	utf8mb4	utf8mb4_0900_ai_ci
+has_rows	out_of_order
+1	0
+mv: 5002 rows, 0 missing, 0 extra
+# a batch is sorted, the rows that were there stay where they are
+SELECT MAX(`mv$row_id`) INTO @last_row FROM mv;
+INSERT INTO t WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+SELECT 7000 + i, i MOD 5, (i * 7919) MOD 1009, 'new' FROM n;
+mv: 5502 rows, 0 missing, 0 extra
+has_rows	out_of_order
+1	0
+rows_not_moved
+1
+UPDATE t SET v = v + 1 WHERE id < 100;
+DELETE FROM t WHERE id BETWEEN 200 AND 300;
+mv: 5401 rows, 0 missing, 0 extra
+# REFRESH fills the view again: sorted
+REFRESH MATERIALIZED VIEW mv;
+has_rows	out_of_order
+1	0
+mv: 5401 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW mv;
+# several sessions, with a NULL range: the rows are complete
+SET SESSION mview_populate_threads = 4;
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.v, t.id;
+mv: 5401 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW mv;
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY v DESC;
+mv: 5401 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW mv;
+parallel_fills
+2
+# a column of another table or an expression: one session, one sort
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY 3, t.v + 1;
+has_rows	out_of_order
+1	0
+parallel_fills
+0
+DROP MATERIALIZED VIEW mv;
+# a column that the view does not have
+CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.s;
+INSERT INTO t VALUES (8000, 1, 1, 'b'), (8001, 1, 1, 'a');
+mv: 5403 rows, 0 missing, 0 extra
+SELECT GROUP_CONCAT(id ORDER BY `mv$row_id`) AS batch FROM mv WHERE id >= 8000;
+batch
+8001,8000
+DROP MATERIALIZED VIEW mv;
+# aggregate views: an alias, an aggregate that is not selected
+CREATE MATERIALIZED VIEW mv AS SELECT v, COUNT(*) AS n, SUM(id) AS s FROM t GROUP BY v ORDER BY s DESC;
+CREATE MATERIALIZED VIEW mv2 AS SELECT a, COUNT(*) AS n FROM t GROUP BY a ORDER BY SUM(v), a;
+CREATE MATERIALIZED VIEW mv3 AS SELECT DISTINCT s FROM t ORDER BY s;
+CREATE MATERIALIZED VIEW mv4 AS SELECT a, MAX(v) AS m FROM t GROUP BY a ORDER BY MAX(v) DESC;
+INSERT INTO t VALUES (9000, 7, 5000, 'n1'), (9001, 8, 4000, 'n2'), (9002, 1, 1, 'n3');
+UPDATE t SET v = v + 2, s = 'upd' WHERE id IN (5, 6, 7);
+DELETE FROM t WHERE id IN (1, 2, 3, 6000);
+mv: 1012 rows, 0 missing, 0 extra
+mv2: 7 rows, 0 missing, 0 extra
+mv3: 105 rows, 0 missing, 0 extra
+mv4: 7 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW mv, mv2, mv3, mv4;
+# constants order nothing; common table expressions
+CREATE MATERIALIZED VIEW mv AS SELECT id, 7 AS c FROM t ORDER BY c;
+DROP MATERIALIZED VIEW mv;
+# the query of a view with a common table expression is not answered
+# by its text: its order is not the order of the rows
+INSERT INTO t VALUES (9100, 9, 900000, 'z');
+mv: 8 rows, 0 missing, 0 extra
+a	s
+9	900000
+a	s
+9	900000
+0	545890
+4	544314
+2	544149
+3	543527
+1	542754
+7	5000
+8	4000
+DROP MATERIALIZED VIEW mv;
+CREATE MATERIALIZED VIEW mv AS SELECT id FROM t ORDER BY RAND();
+ERROR HY000: The definition of the materialized view is not supported: function 'rand' is not deterministic or depends on the session.
+CREATE MATERIALIZED VIEW mv AS SELECT id FROM t ORDER BY (SELECT MAX(k) FROM d WHERE d.k = t.a);
+ERROR HY000: The definition of the materialized view is not supported: subqueries.
+CREATE MATERIALIZED VIEW mv AS SELECT id FROM t ORDER BY id LIMIT 3;
+ERROR HY000: The definition of the materialized view is not supported: LIMIT.
+DROP TABLE t, d;
+USE test;
+DROP DATABASE ob;

@@ -1,0 +1,57 @@
+--echo #
+--echo # ALTER TABLE ... ADD FOREIGN KEY with foreign_key_checks = OFF changes no
+--echo # row: the views of the tables are not refreshed
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP_MVIEW");
+--let $e = 2
+while ($e)
+{
+  if ($e == 2)
+  {
+    SET default_storage_engine = InnoDB;
+  }
+  if ($e == 1)
+  {
+    SET default_storage_engine = WARP;
+  }
+  CREATE DATABASE fk COLLATE utf8mb4_bin;
+  USE fk;
+  CREATE TABLE d (k INT NOT NULL PRIMARY KEY, name VARCHAR(10));
+  CREATE TABLE d2 (k INT NOT NULL PRIMARY KEY);
+  CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT, b INT, v INT);
+  INSERT INTO d VALUES (1, 'a'), (2, 'b');
+  INSERT INTO d2 VALUES (1), (2);
+  INSERT INTO t VALUES (1, 1, 1, 10), (2, 1, 2, 20), (3, 2, 1, 30);
+  --let $mview = fk.mv
+  --let $mview_select = SELECT t.id, t.v, d.name FROM fk.t JOIN fk.d ON d.k = t.a
+  --disable_query_log
+  eval CREATE MATERIALIZED VIEW mv AS $mview_select;
+  --enable_query_log
+  --source suite/warp/include/mview_sync_check.inc
+
+  --echo # not refreshed
+  SET foreign_key_checks = OFF;
+  --let $alter = ALTER TABLE t ADD CONSTRAINT f1 FOREIGN KEY (a) REFERENCES d (k), ADD FOREIGN KEY (`b`) REFERENCES `fk`.`d2` (`k`) ON DELETE SET NULL ON UPDATE NO ACTION, ALGORITHM = INPLACE
+  --source suite/warp/include/mview_fk_refreshes.inc
+  --echo # the changes after it are applied as before
+  INSERT INTO t VALUES (4, 2, 2, 40);
+  UPDATE d SET name = 'bb' WHERE k = 2;
+  --let $alter = DELETE FROM t WHERE id = 1
+  --source suite/warp/include/mview_fk_refreshes.inc
+
+  --echo # refreshed: another clause, the copy of the table, the checks
+  --let $alter = ALTER TABLE t ADD CONSTRAINT f3 FOREIGN KEY (b) REFERENCES d (k), ADD COLUMN w INT
+  --source suite/warp/include/mview_fk_refreshes.inc
+  --let $alter = ALTER TABLE t ADD CONSTRAINT f4 FOREIGN KEY (b) REFERENCES d (k), ALGORITHM = COPY
+  --source suite/warp/include/mview_fk_refreshes.inc
+  SET foreign_key_checks = ON;
+  --let $alter = ALTER TABLE t ADD CONSTRAINT f5 FOREIGN KEY (b) REFERENCES d (k)
+  --source suite/warp/include/mview_fk_refreshes.inc
+  DROP MATERIALIZED VIEW mv;
+  DROP TABLE t, d, d2;
+  USE test;
+  DROP DATABASE fk;
+  --dec $e
+}
