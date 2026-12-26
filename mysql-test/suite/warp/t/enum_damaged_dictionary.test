@@ -6,24 +6,36 @@
 --echo # made again.
 --echo #
 CREATE TABLE t1 (id INT, e ENUM('ASIA','EUROPE','AFRICA')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE t3 LIKE t1;
+CREATE TABLE t4 LIKE t1;
 CREATE TABLE t2 (id INT, e ENUM('','x')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 SET SESSION cte_max_recursion_depth = 1000000;
 INSERT INTO t1 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 9000) SELECT x, 1 + x % 3 FROM s;
 INSERT INTO t2 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 9000) SELECT x, 1 FROM s;
+INSERT INTO t3 SELECT * FROM t1;
+--echo # one value in all the rows: nothing is wrong with its files
+INSERT INTO t4 SELECT id, 'ASIA' FROM t1;
 SELECT COUNT(*) FROM t1 WHERE e = 'ASIA';
+SELECT COUNT(*) FROM t3 WHERE e = 'ASIA';
+SELECT COUNT(*) FROM t4 WHERE e = 'ASIA';
 SELECT COUNT(*) FROM t2 WHERE e = 'x';
 SELECT COUNT(*) FROM t2 WHERE e = '';
 
---echo # the files of a column with empty strings only: what a failed read left
+--echo # the files of a column with empty strings only, and a dictionary without
+--echo # any string, which is what a failed read left
 let ED_DIR= `SELECT CONCAT(@@datadir, 'test')`;
 --source include/shutdown_mysqld.inc
 perl;
   use File::Copy;
   my $n = 0;
   for my $x ('dic', 'idx', 'int') {
-    my ($from, $to) = ("$ENV{ED_DIR}/t2.data/p0/c1.$x", "$ENV{ED_DIR}/t1.data/p0/c1.$x");
-    if (-e $from && -e $to) { copy($from, $to) or die; ++$n; }
+    for my $t ('t1', 't3') {
+      my ($from, $to) = ("$ENV{ED_DIR}/t2.data/p0/c1.$x", "$ENV{ED_DIR}/$t.data/p0/c1.$x");
+      if (-e $from && -e $to) { copy($from, $to) or die; ++$n; }
+    }
   }
+  open(F, '>', "$ENV{ED_DIR}/t3.data/p0/c1.dic") or die; binmode F;
+  print F "#IBIS Dictionary" . pack('VV', 2, 0); close F;
   print "$n files\n";
 EOF
 --source include/start_mysqld.inc
@@ -32,5 +44,8 @@ SELECT COUNT(*) FROM t1 WHERE e = 'ASIA';
 SELECT COUNT(*) FROM t1 WHERE e IN ('ASIA', 'AFRICA');
 SELECT e, COUNT(*), SUM(id) FROM t1 GROUP BY e ORDER BY e;
 SELECT * FROM t1 WHERE id < 5 ORDER BY id;
+SELECT COUNT(*) FROM t3 WHERE e = 'ASIA';
+SELECT e, COUNT(*), SUM(id) FROM t3 GROUP BY e ORDER BY e;
+SELECT e, COUNT(*) FROM t4 WHERE e = 'ASIA' GROUP BY e;
 SELECT e = '', COUNT(*) FROM t2 GROUP BY e;
-DROP TABLE t1, t2;
+DROP TABLE t1, t2, t3, t4;

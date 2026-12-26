@@ -137,7 +137,7 @@ ibis::category::selectStrings(const ibis::bitvector& mask) const {
         return new std::vector<std::string>();
     if (dic.size() == 0 || idx == 0)
         prepareMembers();
-    if (idx == 0 && dic.size() < 2) // there is no dictionary, read the strings
+    if (idx == 0 && dic.size() == 0) // there is no dictionary, read the strings
         return ibis::text::selectStrings(mask);
     if (dic.size() == 0) // return empty strings
         return new std::vector<std::string>(mask.cnt(), "");
@@ -295,11 +295,13 @@ void ibis::category::prepareMembers() const {
 /// Is there a dictionary without strings although the data file has some?
 /// Such files were written when the data file could not be read, all the
 /// values were taken to be empty strings.  They are made again.  A data file
-/// with nothing but empty strings has one byte for each row.  The entry 0 of
-/// a dictionary is the null value.
+/// with nothing but empty strings has one byte for each row.
 bool ibis::category::damagedDictionary() const {
-    if (dic.size() > 1 || thePart == 0 || thePart->currentDataDir() == 0)
+    if (thePart == 0 || thePart->currentDataDir() == 0)
         return false;
+    if (dic.size() > 1 ||
+        (dic.size() == 1 && dic[0U] != 0 && *(dic[0U]) != 0))
+        return false; // it has a string
     std::string raw = thePart->currentDataDir();
     raw += FASTBIT_DIRSEP;
     raw += m_name;
@@ -387,6 +389,10 @@ ibis::direkte* ibis::category::fillIndex(const char *dir) const {
     if (dir == 0) return 0;
     if (dic.size() == 0)
         readDictionary(dir);
+    if (thePart != 0 && thePart->currentDataDir() != 0 &&
+        std::strcmp(dir, thePart->currentDataDir()) == 0 &&
+        damagedDictionary())
+        dic.clear();
 
     std::string evt = "category";
     if (ibis::gVerbose > 1) {
@@ -421,7 +427,7 @@ ibis::direkte* ibis::category::fillIndex(const char *dir) const {
         raw += m_name; // primary data file name
         std::string intfile = raw;
         intfile += ".int";
-        if (dic.size() > 1) // read .int file only if a dictionary is present
+        if (dic.size() > 0) // read .int file only if a dictionary is present
             ints.read(intfile.c_str());
         if (ints.size() == 0 ||
             (iscurrent && ints.size() < thePart->nRows())) {
@@ -756,7 +762,7 @@ long ibis::category::stringSearch(const char* str,
     }
     ibis::util::timer mytimer(evt.c_str(), 4);
     prepareMembers();
-    if (idx == 0 && dic.size() < 2) // there is no dictionary
+    if (idx == 0 && dic.size() == 0) // there is no dictionary
         return ibis::text::stringSearch(str, hits);
     uint32_t ind = dic[withoutPadding(str).c_str()];
     if (ind < dic.size()) { // found it in the dictionary
@@ -933,7 +939,7 @@ long ibis::category::stringSearch(const std::vector<std::string>& strs,
         return stringSearch(strs.back().c_str(), hits);
 
     prepareMembers();
-    if (idx == 0 && dic.size() < 2) // there is no dictionary
+    if (idx == 0 && dic.size() == 0) // there is no dictionary
         return ibis::text::stringSearch(strs, hits);
     // there are more than one value in the list
     std::vector<uint32_t> inds;

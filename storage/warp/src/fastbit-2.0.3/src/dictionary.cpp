@@ -296,7 +296,7 @@ int ibis::dictionary::read(const char* name) {
 
     uint32_t version = 0xFFFFFFFFU;
     long int sz = ftell(fptr); // file size
-    if (sz > 24) {
+    if (sz >= 24) { // 24: the header of a dictionary without any key
         char header[20];
         ierr = fseek(fptr, 0, SEEK_SET);
         if (ierr != 0) {
@@ -573,6 +573,7 @@ int ibis::dictionary::readKeys2(const char *evt, FILE *fptr) {
     }
 
     clear();
+    if (nkeys == 0) return 0; // nothing follows the number of keys
 
     array_t<uint32_t> codes(nkeys);
     array_t<uint64_t> offsets(nkeys+1);
