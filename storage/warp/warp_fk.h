@@ -96,8 +96,8 @@ bool ha_warp::fk_looks_for_children() const {
    index.  The number of the lock is made from the name of the foreign key and
    the value, it is the same for the columns of the child and of the parent:
    they have the same types, only the length of strings can be different.  Two
-   foreign keys can have the same name in two databases, they share the lock:
-   a transaction may wait without need. */
+   foreign keys can have the same name in two databases: the parent table is
+   part of the number. */
 int ha_warp::fk_lock(const uchar *record, key_part_map keypart_map, int lock_type) {
   auto trx = warp_get_trx(warp_hton, table->in_use);
   if(trx == NULL) return HA_ERR_INTERNAL_ERROR;
@@ -112,6 +112,26 @@ int ha_warp::fk_lock(const uchar *record, key_part_map keypart_map, int lock_typ
     mix(&lower, 1);
   }
   const uchar separator = 0;
+  const char *parent_db = table->s->db.str;
+  const char *parent_name = table->s->table_name.str;
+  if(fk_looks_for_children()) {
+    for(uint i = 0; i < table->s->foreign_keys; ++i) {
+      const TABLE_SHARE_FOREIGN_KEY_INFO &fk = table->s->foreign_key[i];
+      if(my_strcasecmp(system_charset_info, fk.fk_name.str, table->open_for_fk_name) == 0) {
+        parent_db = fk.referenced_table_db.str;
+        parent_name = fk.referenced_table_name.str;
+      }
+    }
+  }
+  for(const char *name : {parent_db, parent_name}) {
+    mix(&separator, 1);
+    for(const char *c = name; *c != 0; ++c) {
+      /* the names have the letter case of the statements with some settings of
+         lower_case_table_names */
+      const uchar lower = my_tolower(system_charset_info, *c);
+      mix(&lower, 1);
+    }
+  }
   const KEY *key_info = &table->key_info[active_index];
   const ptrdiff_t diff = record - table->record[0];
   std::vector<uchar> image;
