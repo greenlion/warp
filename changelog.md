@@ -150,6 +150,8 @@
   could change the wrong row, a condition that was pushed down could lose rows,
   a failed statement in a transaction could leave some of its changes, and
   strings with NUL characters were cut.
+- Joins: wrong results with semijoins and derived tables, a CTE that is read
+  twice, unsigned values, and `SUM` and `AVG` of a date above a parallel join.
 - Several sessions that read an `ENUM` or `SET` column of a partition for the
   first time at the same moment could miss rows or fail. A session could wait
   for ever when another one had unloaded an index from the cache.

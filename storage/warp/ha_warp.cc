@@ -7050,6 +7050,10 @@ static void warp_try_semi_keys(THD *thd, AccessPath *root, JOIN *join) {
     }
     if(inner->type != AccessPath::MATERIALIZE || inner->materialize().param == nullptr ||
        inner->materialize().param->rematerialize || inner->materialize().param->m_operands.empty() ||
+       inner->materialize().param->limit_rows != HA_POS_ERROR || inner->materialize().param->reject_multiple_rows ||
+       /* a CTE that is read twice: the other reference needs the other rows */
+       (inner->materialize().param->cte != nullptr &&
+        inner->materialize().param->cte->references.size() > 1) ||
        (inner->materialize().param->m_operands.size() != 1 &&
         !warp_union_operands_can_be_limited(inner->materialize().param))) {
       return false;
@@ -8009,7 +8013,11 @@ bool ha_warp::semi_values_of(const std::shared_ptr<warp_semi_in> &candidate, std
     ibis::partList parts;
     ibis::util::gatherParts(parts, outer->share->data_dir_name, true);
     bool failed = false;
-    const std::string where = outer->push_where_clause == "" ? "1=1" : outer->push_where_clause;
+    /* a table that is read with index lookups has the key of the current lookup
+       in push_where_clause */
+    const std::string &conditions =
+        outer->inited == handler::INDEX ? outer->index_base_where : outer->push_where_clause;
+    const std::string where = conditions == "" ? "1=1" : conditions;
     warp_skip_partitions(current_thd, parts, where);
     const std::string column = "c" + std::to_string(candidate->outer_col);
     for(ibis::part *part : parts) {

@@ -109,7 +109,11 @@
 #include "sparse.hpp"
 
 // used for debugging in development
-#define dbug(x) std::cerr << __LINE__ << ": " << x << "\n"; fflush(stdout)
+#ifdef WARP_DEBUG_TRACE
+#define dbug(x) std::cerr << __LINE__ << ": " << x << "\n"
+#else
+#define dbug(x) do {} while(0)
+#endif
 
 /*
   Version for file format.

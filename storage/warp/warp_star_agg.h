@@ -579,6 +579,23 @@ static void warp_star_adopt_count(THD *thd, Item_sum *item) {
 /* the part of the work that does not depend on the data                  */
 /* ---------------------------------------------------------------------- */
 
+/* the largest absolute value that an integer expression of + - * can have */
+static long double warp_star_unsigned_bound(Item *item) {
+  item = item->real_item();
+  if(item->type() == Item::FIELD_ITEM) {
+    const Field *field = down_cast<Item_field *>(item)->field;
+    return field == nullptr ? HUGE_VALL
+                            : ldexpl(1.0L, 8 * (int)field->pack_length() - (field->is_flag_set(UNSIGNED_FLAG) ? 0 : 1));
+  }
+  if(item->type() == Item::INT_ITEM) return fabsl((long double)item->val_int());
+  if(item->type() != Item::FUNC_ITEM) return HUGE_VALL;
+  Item_func *func = down_cast<Item_func *>(item);
+  if(func->argument_count() != 2) return HUGE_VALL;
+  const long double a = warp_star_unsigned_bound(func->arguments()[0]);
+  const long double b = warp_star_unsigned_bound(func->arguments()[1]);
+  return func->functype() == Item_func::MUL_FUNC ? a * b : a + b;
+}
+
 /* Postfix form of a SUM argument made of integer columns of the fact table,
    integer constants and + - *.  The result is what MySQL computes with
    BIGINT arithmetic. */
@@ -649,6 +666,12 @@ static bool warp_star_compile(Item *item, TABLE *fact, std::vector<uint> *cols,
     if(func->argument_count() != 2) {
       return warp_star_no(__LINE__);
     }
+    /* BIGINT UNSIGNED: a negative result is an error, and one above the largest
+       BIGINT is not */
+    if(func->unsigned_flag &&
+       (kind == warp_star_op::SUB || warp_star_unsigned_bound(func) > (long double)INT64_MAX)) {
+      return warp_star_no(__LINE__);
+    }
     if(!warp_star_compile(func->arguments()[0], fact, cols, null_cols, ops) ||
        !warp_star_compile(func->arguments()[1], fact, cols, null_cols, ops)) {
       return warp_star_no(__LINE__);
@@ -659,6 +682,17 @@ static bool warp_star_compile(Item *item, TABLE *fact, std::vector<uint> *cols,
     return true;
   }
   return warp_star_no(__LINE__);
+}
+
+/* Fits the program in the stacks of the evaluation? */
+template <typename Op, typename Kind>
+static bool warp_star_depth_fits(const std::vector<Op> &ops, Kind column, Kind constant) {
+  int top = 0;
+  for(const Op &op : ops) {
+    if(op.kind != column && op.kind != constant) --top;
+    else if(++top > 16) return false;
+  }
+  return true;
 }
 
 /* An equality of two columns of two tables: a join condition. */
@@ -1302,7 +1336,8 @@ static std::shared_ptr<warp_star_agg> warp_star_make_plan(THD *thd, AccessPath *
     entry.item = sum;
     Item *sum_arg = warp_star_resolve(thd, sum->get_arg(0), stream);
     if(sum_arg == nullptr ||
-       !warp_star_compile(sum_arg, fact, &plan->fact_cols, &plan->null_cols, &entry.ops)) {
+       !warp_star_compile(sum_arg, fact, &plan->fact_cols, &plan->null_cols, &entry.ops) ||
+       !warp_star_depth_fits(entry.ops, warp_star_op::COLUMN, warp_star_op::CONSTANT)) {
       return (warp_star_no(__LINE__), none);
     }
     for(const auto &op : entry.ops) {
@@ -2316,6 +2351,7 @@ static bool warp_star_partition(warp_star_agg &plan, ibis::part *part,
     }
     return true;
   };
+  uint64_t combinations = 0;
   auto process = [&](size_t row) -> bool {
     if(!invisible.empty() && invisible[row]) {
       return true;
@@ -2346,6 +2382,9 @@ static bool warp_star_partition(warp_star_agg &plan, ibis::part *part,
     }
     std::vector<size_t> at(ndims, 0);
     for(;;) {
+      if((++combinations & 0xFFFFF) == 0 && thd_killed(plan.thd)) {
+        return false;
+      }
       uint64_t g = 0;
       for(size_t d = 0; d < ndims; ++d) {
         g += (uint64_t)choices[d][at[d]] * plan.dims[d].stride;

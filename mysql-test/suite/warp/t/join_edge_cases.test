@@ -1,0 +1,10 @@
+--echo # The same joins with InnoDB and with WARP, first with the default settings
+--let $engine = InnoDB
+--source suite/warp/include/join_edge_cases.inc
+--let $engine = WARP
+--source suite/warp/include/join_edge_cases.inc
+--echo # and with the parallel join and aggregation for small tables
+SET warp_parallel_join_min_rows = 0, warp_parallel_min_rows = 1;
+--source suite/warp/include/join_edge_cases.inc
+SET warp_star_aggregation = OFF;
+--source suite/warp/include/join_edge_cases.inc
