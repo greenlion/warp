@@ -6250,6 +6250,14 @@ int ha_warp::lookup_cache_next(uchar *buf, int not_found) {
   return 0;
 }
 
+/* The bytes that the value of a column uses in a record */
+static size_t warp_stored_length(const Field *field, const uchar *ptr) {
+  if(field->real_type() == MYSQL_TYPE_VARCHAR) {
+    return field->get_length_bytes() == 1 ? 1 + (size_t)*ptr : 2 + (size_t)uint2korr(ptr);
+  }
+  return field->pack_length_in_rec();
+}
+
 /* The first row of the scan that start_index_scan has started.  If the rows are
    wanted in the order of the index, all of them are read and sorted here. */
 int ha_warp::first_index_row(uchar *buf) {
@@ -6257,45 +6265,78 @@ int ha_warp::first_index_row(uchar *buf) {
     return rnd_next(buf);
   }
   warp_sorted_rows &sorted = sorted_rows;
-  const size_t record_length = table->s->reclength;
-  sorted.row_size = sizeof(uint64_t) + record_length;
-  uint32_t count = 0;
+  const size_t null_bytes = table->s->null_bytes;
+  const size_t header = sizeof(uint64_t) + null_bytes;
   int rc;
-  while((rc = rnd_next(buf)) == 0) {
-    if(count == UINT32_MAX) return HA_ERR_OUT_OF_MEM;
-    try {
-      sorted.rows.resize(sorted.rows.size() + sorted.row_size);
-      sorted.order.push_back(count);
-      uchar *row = &sorted.rows[count * sorted.row_size];
-      ++count;
+  try {
+    const KEY *key = &table->key_info[active_index];
+    sorted.fields.clear();
+    for(uint p = 0; p < key->user_defined_key_parts; ++p) {
+      sorted.fields.push_back(key->key_part[p].field);
+    }
+    sorted.key_fields = sorted.fields.size();
+    for(uint f = 0; f < table->s->fields; ++f) {
+      Field *field = table->field[f];
+      if(bitmap_is_set(table->read_set, f) &&
+         std::find(sorted.fields.begin(), sorted.fields.end(), field) == sorted.fields.end()) {
+        sorted.fields.push_back(field);
+      }
+    }
+    while((rc = rnd_next(buf)) == 0) {
+      size_t size = header;
+      for(const Field *field : sorted.fields) {
+        size += warp_stored_length(field, buf + field->offset(table->record[0]));
+      }
+      uchar *row = sorted.alloc(size);
+      sorted.rows.push_back(row);
       const uint64_t rowid = current_rowid;
       memcpy(row, &rowid, sizeof(rowid));
-      uchar *record = row + sizeof(rowid);
-      memcpy(record, buf, record_length);
-      for(uint i = 0; i < table->s->blob_fields; ++i) {
-        const uint f = table->s->blob_field[i];
-        Field_blob *field = down_cast<Field_blob *>(table->field[f]);
-        if(!bitmap_is_set(table->read_set, f)) continue;
-        const ptrdiff_t to_buf = buf - table->record[0];
-        if(field->is_null(to_buf)) continue;
-        const uint32_t length = field->get_length(to_buf);
-        const uchar *data = field->get_blob_data(to_buf);
-        sorted.blobs.emplace_back((const char *)data, data == nullptr ? 0 : length);
-        const char *copy = sorted.blobs.back().data();
-        memcpy(record + field->offset(table->record[0]) + field->pack_length_no_ptr(), &copy, sizeof(copy));
+      memcpy(row + sizeof(rowid), buf, null_bytes);
+      uchar *to = row + header;
+      for(const Field *field : sorted.fields) {
+        const uchar *from = buf + field->offset(table->record[0]);
+        const size_t length = warp_stored_length(field, from);
+        memcpy(to, from, length);
+        if(field->is_flag_set(BLOB_FLAG) && !field->is_null(buf - table->record[0])) {
+          /* the record has a pointer to the value, which is gone with the next row */
+          const Field_blob *blob = down_cast<const Field_blob *>(field);
+          const uint32_t blob_length = blob->get_length(buf - table->record[0]);
+          uchar *copy = sorted.alloc(blob_length + 1);
+          const uchar *data;
+          memcpy(&data, from + blob->pack_length_no_ptr(), sizeof(data));
+          if(blob_length > 0) memcpy(copy, data, blob_length);
+          memcpy(to + blob->pack_length_no_ptr(), &copy, sizeof(copy));
+        }
+        to += length;
       }
-    } catch(const std::bad_alloc &) {
-      return HA_ERR_OUT_OF_MEM;
     }
+    if(rc != HA_ERR_END_OF_FILE && rc != HA_ERR_KEY_NOT_FOUND) {
+      return rc;
+    }
+    /* the order of key_rec_cmp: NULL is before the values */
+    std::stable_sort(sorted.rows.begin(), sorted.rows.end(), [&](const uchar *a, const uchar *b) {
+      const uchar *nulls_a = a + sizeof(uint64_t), *nulls_b = b + sizeof(uint64_t);
+      const uchar *pa = a + header, *pb = b + header;
+      for(size_t k = 0; k < sorted.key_fields; ++k) {
+        const Field *field = sorted.fields[k];
+        bool null_a = false, null_b = false;
+        if(field->is_nullable()) {
+          null_a = nulls_a[field->null_offset()] & field->null_bit;
+          null_b = nulls_b[field->null_offset()] & field->null_bit;
+        }
+        if(null_a != null_b) return null_a;
+        if(!null_a) {
+          const int c = field->cmp(pa, pb);
+          if(c != 0) return c < 0;
+        }
+        pa += warp_stored_length(field, pa);
+        pb += warp_stored_length(field, pb);
+      }
+      return false;
+    });
+  } catch(const std::bad_alloc &) {
+    return HA_ERR_OUT_OF_MEM;
   }
-  if(rc != HA_ERR_END_OF_FILE && rc != HA_ERR_KEY_NOT_FOUND) {
-    return rc;
-  }
-  KEY *key[2] = {&table->key_info[active_index], nullptr};
-  std::stable_sort(sorted.order.begin(), sorted.order.end(), [&](uint32_t a, uint32_t b) {
-    return key_rec_cmp(key, &sorted.rows[a * sorted.row_size + sizeof(uint64_t)],
-                       &sorted.rows[b * sorted.row_size + sizeof(uint64_t)]) < 0;
-  });
   sorted.active = true;
   rc = next_sorted_row(buf);
   return rc == HA_ERR_END_OF_FILE ? HA_ERR_KEY_NOT_FOUND : rc;
@@ -6303,14 +6344,20 @@ int ha_warp::first_index_row(uchar *buf) {
 
 int ha_warp::next_sorted_row(uchar *buf) {
   warp_sorted_rows &sorted = sorted_rows;
-  if(sorted.pos >= sorted.order.size()) {
+  if(sorted.pos >= sorted.rows.size()) {
     return HA_ERR_END_OF_FILE;
   }
-  const uchar *row = &sorted.rows[sorted.order[sorted.pos++] * sorted.row_size];
+  const uchar *row = sorted.rows[sorted.pos++];
   uint64_t rowid;
   memcpy(&rowid, row, sizeof(rowid));
   current_rowid = rowid;   // ::position
-  memcpy(buf, row + sizeof(rowid), table->s->reclength);
+  memcpy(buf, row + sizeof(rowid), table->s->null_bytes);
+  const uchar *from = row + sizeof(rowid) + table->s->null_bytes;
+  for(const Field *field : sorted.fields) {
+    const size_t length = warp_stored_length(field, from);
+    memcpy(buf + field->offset(table->record[0]), from, length);
+    from += length;
+  }
   return 0;
 }
 
@@ -6325,6 +6372,12 @@ int ha_warp::index_init(uint idxno, bool sorted) {
   sorted_rows.clear();
   index_sorted = sorted;
   active_index = idxno;
+  if(sorted) {
+    /* the rows are compared by the whole key */
+    for(uint p = 0; p < table->key_info[idxno].user_defined_key_parts; ++p) {
+      bitmap_set_bit(table->read_set, table->key_info[idxno].key_part[p].field->field_index());
+    }
+  }
   DBUG_RETURN(0);
 }
 
