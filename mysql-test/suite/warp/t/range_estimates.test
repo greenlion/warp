@@ -1,0 +1,37 @@
+--echo #
+--echo # The estimated rows of a range are the ones of the range, not the ones of
+--echo # the table too; and a range or a lookup with constants, which WARP reads
+--echo # like a scan, does not replace the scan that runs in parallel
+--echo #
+SET @save = @@GLOBAL.warp_index_min_rows;
+SET GLOBAL warp_index_min_rows = 1;
+SET cte_max_recursion_depth = 100000;
+CREATE TABLE t (pk INT PRIMARY KEY, i INT, j INT, v INT, KEY (i), KEY (j)) ENGINE = WARP;
+INSERT INTO t WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 50000) SELECT n, n % 100, n % 1000, n % 7 FROM s;
+CREATE TABLE p (pk INT NOT NULL, i INT, v INT, KEY (i)) ENGINE = WARP PARTITION BY HASH (pk) PARTITIONS 4;
+INSERT INTO p SELECT pk, i, v FROM t;
+CREATE TABLE d (id INT PRIMARY KEY, g INT, KEY (g)) ENGINE = WARP;
+INSERT INTO d SELECT pk, pk % 10 FROM t WHERE pk <= 1000;
+CREATE TABLE q (n INT PRIMARY KEY, tab CHAR(1), w VARCHAR(100)) ENGINE = InnoDB;
+INSERT INTO q VALUES (1, 't', 'i BETWEEN 5 AND 6'), (2, 't', 'i BETWEEN 10 AND 60'), (3, 't', 'i > 50'), (4, 't', 'i < 3'),
+ (5, 't', 'i = 5'), (6, 't', 'i = 5 OR i = 7'), (7, 't', 'j BETWEEN 100 AND 101'), (8, 't', 'pk < 10'), (9, 't', 'i > 200'),
+ (10, 'p', 'i BETWEEN 5 AND 6'), (11, 'p', 'i = 5'), (12, 't', 'i >= 90'), (13, 't', 'i <= 9');
+SET optimizer_trace = 'enabled=on';
+--let $n= 13
+while ($n)
+{
+  --let $q= `SELECT CONCAT('FROM ', tab, ' WHERE ', w) FROM q WHERE n = $n`
+  --let $type= query_get_value(EXPLAIN FORMAT=TRADITIONAL SELECT v $q, type, 1)
+  --let $estimate= `SELECT JSON_EXTRACT(trace, CONCAT(CHAR(36 USING utf8mb4), '**.range_scan_alternatives[0].rows')) FROM information_schema.optimizer_trace`
+  --let $rows= `SELECT COUNT(*) $q`
+  --echo $q: access $type, estimate $estimate, rows $rows
+  --dec $n
+}
+SET optimizer_trace = DEFAULT;
+DROP TABLE q;
+--echo # the table with few rows after its conditions is read first
+--let $first= query_get_value(EXPLAIN FORMAT=TRADITIONAL SELECT COUNT(*) FROM t JOIN d ON t.j = d.id WHERE d.g > 0 AND t.i = 5, table, 1)
+--echo first: $first
+SELECT COUNT(*) FROM t JOIN d ON t.j = d.id WHERE d.g > 0 AND t.i = 5;
+DROP TABLE t, p, d;
+SET GLOBAL warp_index_min_rows = @save;

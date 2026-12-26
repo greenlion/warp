@@ -6538,11 +6538,20 @@ ha_rows ha_warp::records_in_range(uint idxno, key_range *min_key,
   const uint saved_idx = active_index;
   active_index = idxno;
   std::string condition;
-  const bool ok = make_key_condition(
-      min_key, max_key,
-      min_key != NULL && max_key != NULL && min_key->flag == HA_READ_KEY_EXACT &&
-          max_key->flag == HA_READ_AFTER_KEY,
-      condition);
+  /* The flags of ">= 5" are the ones of "= 5" here: it is one value only if both
+     ends are the same key */
+  const bool one_value = min_key != NULL && max_key != NULL && min_key->flag == HA_READ_KEY_EXACT &&
+                         max_key->flag == HA_READ_AFTER_KEY &&
+                         min_key->keypart_map == max_key->keypart_map &&
+                         min_key->length == max_key->length &&
+                         memcmp(min_key->key, max_key->key, min_key->length) == 0;
+  key_range from;
+  if(min_key != NULL && min_key->flag == HA_READ_KEY_EXACT && !one_value) {
+    from = *min_key;
+    from.flag = HA_READ_KEY_OR_NEXT;
+    min_key = &from;
+  }
+  const bool ok = make_key_condition(min_key, max_key, one_value, condition);
   active_index = saved_idx;
   if(!ok) {
     return HA_POS_ERROR;

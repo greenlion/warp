@@ -173,6 +173,11 @@
   twice, or were missing when both conditions had to be true; and with small
   tables no rows were found at all. Foreign keys with the same name in two
   databases do not wait for each other any more.
+- **Estimates of ranges**: the optimizer was given the rows of the whole table
+  in addition to the ones of the range, and `BETWEEN` and `>=` were estimated
+  like `=`. It has the right numbers now, for the order of the joins. A range or
+  a lookup with constants costs as much as the scan that it is for WARP, so that
+  the parallel scan is still used.
 - **Memory that was never released**: the inner table of a nested loop join, and
   a table of a derived table or subquery that is computed for every outer row,
   lost the partition list of every scan but the last. A join of tables of 2000
