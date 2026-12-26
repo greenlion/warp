@@ -4066,6 +4066,11 @@ Apply_result Daemon::refresh_view(size_t view, const char *reason) {
       }
       mark_in_sync(view);
       refreshed[v.name] = depends_mark();
+      if (!views[view].is_aggregate) {
+        /* it has the rows of the batch, whatever happens to the batch */
+        join_where_done(view);
+        note_consumed(view);
+      }
       /* its hidden views were filled too: they are looked at again when
          the registry is loaded, which the REFRESH has asked for */
       if (v.in_tree)
@@ -7010,6 +7015,9 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
         if (result == Apply_result::OK) note_consumed(i);
       }
     } else if (bad_keys) {
+      /* refreshed in a pass before this one that had to start again */
+      if (join_where_start(i) == batch.trx_ends.size() && join_where_start(i))
+        continue;
       result = refresh_view(i, "the row keys of changed rows cannot be "
                                "used");
     } else if (key_count == 0) {
