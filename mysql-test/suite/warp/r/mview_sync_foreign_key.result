@@ -1,0 +1,87 @@
+#
+# ALTER TABLE ... ADD FOREIGN KEY with foreign_key_checks = OFF changes no
+# row: the views of the tables are not refreshed
+#
+call mtr.add_suppression("WARP_MVIEW");
+SET default_storage_engine = InnoDB;
+CREATE DATABASE fk COLLATE utf8mb4_bin;
+USE fk;
+CREATE TABLE d (k INT NOT NULL PRIMARY KEY, name VARCHAR(10));
+CREATE TABLE d2 (k INT NOT NULL PRIMARY KEY);
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT, b INT, v INT);
+INSERT INTO d VALUES (1, 'a'), (2, 'b');
+INSERT INTO d2 VALUES (1), (2);
+INSERT INTO t VALUES (1, 1, 1, 10), (2, 1, 2, 20), (3, 2, 1, 30);
+fk.mv: 3 rows, 0 missing, 0 extra
+# not refreshed
+SET foreign_key_checks = OFF;
+ALTER TABLE t ADD CONSTRAINT f1 FOREIGN KEY (a) REFERENCES d (k), ADD FOREIGN KEY (`b`) REFERENCES `fk`.`d2` (`k`) ON DELETE SET NULL ON UPDATE NO ACTION, ALGORITHM = INPLACE;
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+0
+# the changes after it are applied as before
+INSERT INTO t VALUES (4, 2, 2, 40);
+UPDATE d SET name = 'bb' WHERE k = 2;
+DELETE FROM t WHERE id = 1;
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+0
+# refreshed: another clause, the copy of the table, the checks
+ALTER TABLE t ADD CONSTRAINT f3 FOREIGN KEY (b) REFERENCES d (k), ADD COLUMN w INT;
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+1
+ALTER TABLE t ADD CONSTRAINT f4 FOREIGN KEY (b) REFERENCES d (k), ALGORITHM = COPY;
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+1
+SET foreign_key_checks = ON;
+ALTER TABLE t ADD CONSTRAINT f5 FOREIGN KEY (b) REFERENCES d (k);
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+1
+DROP MATERIALIZED VIEW mv;
+DROP TABLE t, d, d2;
+USE test;
+DROP DATABASE fk;
+SET default_storage_engine = WARP;
+CREATE DATABASE fk COLLATE utf8mb4_bin;
+USE fk;
+CREATE TABLE d (k INT NOT NULL PRIMARY KEY, name VARCHAR(10));
+CREATE TABLE d2 (k INT NOT NULL PRIMARY KEY);
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, a INT, b INT, v INT);
+INSERT INTO d VALUES (1, 'a'), (2, 'b');
+INSERT INTO d2 VALUES (1), (2);
+INSERT INTO t VALUES (1, 1, 1, 10), (2, 1, 2, 20), (3, 2, 1, 30);
+fk.mv: 3 rows, 0 missing, 0 extra
+# not refreshed
+SET foreign_key_checks = OFF;
+ALTER TABLE t ADD CONSTRAINT f1 FOREIGN KEY (a) REFERENCES d (k), ADD FOREIGN KEY (`b`) REFERENCES `fk`.`d2` (`k`) ON DELETE SET NULL ON UPDATE NO ACTION, ALGORITHM = INPLACE;
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+0
+# the changes after it are applied as before
+INSERT INTO t VALUES (4, 2, 2, 40);
+UPDATE d SET name = 'bb' WHERE k = 2;
+DELETE FROM t WHERE id = 1;
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+0
+# refreshed: another clause, the copy of the table, the checks
+ALTER TABLE t ADD CONSTRAINT f3 FOREIGN KEY (b) REFERENCES d (k), ADD COLUMN w INT;
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+1
+ALTER TABLE t ADD CONSTRAINT f4 FOREIGN KEY (b) REFERENCES d (k), ALGORITHM = COPY;
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+1
+SET foreign_key_checks = ON;
+ALTER TABLE t ADD CONSTRAINT f5 FOREIGN KEY (b) REFERENCES d (k);
+fk.mv: 3 rows, 0 missing, 0 extra
+views_refreshed
+1
+DROP MATERIALIZED VIEW mv;
+DROP TABLE t, d, d2;
+USE test;
+DROP DATABASE fk;

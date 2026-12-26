@@ -1,0 +1,75 @@
+--echo #
+--echo # Case insensitive utf8 collations: ALTER TABLE, foreign keys, the default
+--echo # collation of the server, skip indexes, materialized views
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+SET NAMES utf8mb4;
+call mtr.add_suppression("WARP");
+SET default_storage_engine = WARP;
+CREATE TABLE t (id INT NOT NULL PRIMARY KEY, s VARCHAR(20) NOT NULL, x TEXT, j JSON, e ENUM('one', 'Two'));
+SHOW CREATE TABLE t;
+INSERT INTO t VALUES (1, 'Straße', 'Long TEXT', '{"a": "B"}', 'ONE'), (2, 'STRASSE', 'long text', '{"a": "b"}', 'two'), (3, 'Müller', 'x', NULL, 'one');
+SELECT id FROM t WHERE s = 'strasse' ORDER BY id;
+SELECT id FROM t WHERE x = 'LONG text' ORDER BY id;
+SELECT id FROM t WHERE s LIKE 'MUL%';
+SELECT id FROM t WHERE e = 'TWO';
+SELECT e, COUNT(*) FROM t GROUP BY e ORDER BY e;
+
+--echo # the stored strings do not change, but which of them are equal does
+ALTER TABLE t MODIFY s VARCHAR(20) COLLATE utf8mb4_bin NOT NULL;
+SELECT id FROM t WHERE s = 'strasse';
+ALTER TABLE t ADD UNIQUE KEY (s);
+--error ER_DUP_ENTRY
+ALTER TABLE t MODIFY s VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL;
+DELETE FROM t WHERE id = 2;
+ALTER TABLE t MODIFY s VARCHAR(20) COLLATE utf8mb4_0900_ai_ci NOT NULL;
+--error ER_DUP_ENTRY
+INSERT INTO t VALUES (4, 'STRASSE', '', NULL, 'one');
+--error ER_DUP_ENTRY
+UPDATE t SET s = 'MULLER' WHERE id = 1;
+INSERT INTO t VALUES (5, 'mueller', '', NULL, 'one');
+ALTER TABLE t CONVERT TO CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci;
+SELECT id, s FROM t WHERE s IN ('MÜLLER', 'x') ORDER BY id;
+
+--echo # foreign keys compare in the collation
+CREATE TABLE p (name VARCHAR(20) NOT NULL PRIMARY KEY);
+CREATE TABLE c (id INT, name VARCHAR(20), FOREIGN KEY f (name) REFERENCES p (name) ON DELETE CASCADE);
+INSERT INTO p VALUES ('Alpha'), ('Beta');
+INSERT INTO c VALUES (1, 'ALPHA'), (2, 'alpha'), (3, 'bétA'), (4, NULL);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (5, 'gamma');
+DELETE FROM p WHERE name = 'ALPHA';
+SELECT * FROM c ORDER BY id;
+DROP TABLE c, p;
+
+--echo # partitions are skipped in the order of the collation
+CREATE TABLE r (id INT, s VARCHAR(10));
+SET SESSION warp_partition_max_rows = 64000;
+SET SESSION cte_max_recursion_depth = 1000000;
+INSERT INTO r WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+  SELECT i, CONCAT(IF(i % 2, 'k', 'K'), LPAD(i, 6, '0')) FROM n;
+SET SESSION warp_partition_max_rows = DEFAULT;
+SELECT COUNT(*), MIN(id), MAX(id) FROM r WHERE s BETWEEN 'k150000' AND 'K150009';
+SELECT COUNT(*) FROM r WHERE s IN ('k000002', 'K199999', 'J');
+SELECT COUNT(*) FROM r WHERE s < 'K000011';
+DROP TABLE r;
+
+--echo # materialized views keep the collation of the columns
+CREATE TABLE b (id INT NOT NULL PRIMARY KEY, name VARCHAR(20), v INT) ENGINE=InnoDB;
+INSERT INTO b VALUES (1, 'anna', 1), (2, 'ANNA', 2), (3, 'Änna', 4), (4, 'bert', 8), (5, NULL, 16);
+CREATE MATERIALIZED VIEW mj AS SELECT id, name, v FROM b WHERE name >= 'A' ORDER BY name;
+CREATE MATERIALIZED VIEW ma AS SELECT name, COUNT(*) AS n, SUM(v) AS s FROM b GROUP BY name;
+SELECT table_name, column_name, collation_name FROM information_schema.columns
+  WHERE table_schema = 'test' AND table_name IN ('mj', 'ma') AND column_name = 'name' ORDER BY 1;
+INSERT INTO b VALUES (6, 'ANNÀ', 32), (7, 'BERT', 64), (8, 'carl', 128);
+UPDATE b SET name = 'Bert' WHERE id = 1;
+DELETE FROM b WHERE name = 'CARL';
+--let $mview = mj
+--let $mview_select = SELECT id, name, v FROM b WHERE name >= 'A'
+--source suite/warp/include/mview_sync_check.inc
+--let $wait_condition = SELECT COUNT(*) = 3 AND SUM(s * n) = 38 * 3 + 73 * 3 + 16 FROM ma
+--source include/wait_condition.inc
+SELECT UPPER(CONVERT(name USING ascii)) IS NULL AS no_name, n, s FROM ma ORDER BY name;
+DROP MATERIALIZED VIEW mj, ma;
+DROP TABLE b, t;

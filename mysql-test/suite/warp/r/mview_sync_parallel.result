@@ -75,7 +75,7 @@ SET GLOBAL warp_mview_apply_threads = DEFAULT;
 # not changed
 SELECT @@global.warp_partition_max_rows, @@session.warp_partition_max_rows;
 @@global.warp_partition_max_rows	@@session.warp_partition_max_rows
-1000000	1000000
+128000	128000
 DROP MATERIALIZED VIEW p_join;
 DROP MATERIALIZED VIEW p_minmax;
 DROP MATERIALIZED VIEW p_one;

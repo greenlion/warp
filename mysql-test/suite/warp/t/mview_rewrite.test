@@ -291,8 +291,9 @@ REFRESH MATERIALIZED VIEW v5;
 --source $q_check
 
 --echo #
---echo # A WARP view stores strings in binary collations: its string columns
---echo # do not stand for columns of other collations
+--echo # A WARP view stores strings in the utf8 collation of the base table, and
+--echo # strings of other character sets in a binary collation if theirs is case
+--echo # insensitive: such a column does not stand for the one of the table
 --echo #
 CREATE TABLE tw (id INT PRIMARY KEY, name VARCHAR(10), v INT)
   DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
@@ -302,6 +303,15 @@ CREATE MATERIALIZED VIEW vw ENGINE=WARP REFRESH MANUAL AS
 --let $mvr_query = SELECT name, COUNT(*) FROM tw GROUP BY name
 --source $q_check
 --let $mvr_query = SELECT COUNT(*), SUM(v) FROM tw
+--source $q_check
+CREATE TABLE tl (id INT PRIMARY KEY, name VARCHAR(10), v INT)
+  DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
+INSERT INTO tl SELECT * FROM tw;
+CREATE MATERIALIZED VIEW vl ENGINE=WARP REFRESH MANUAL AS
+  SELECT name, COUNT(*) AS n, SUM(v) AS s FROM tl GROUP BY name;
+--let $mvr_query = SELECT name, COUNT(*) FROM tl GROUP BY name
+--source $q_check
+--let $mvr_query = SELECT COUNT(*), SUM(v) FROM tl
 --source $q_check
 
 --echo #
@@ -318,5 +328,5 @@ SET SESSION mview_rewrite_use_filter_tree = ON;
 --expr $without_tree = $c2 - $c1
 --echo # views tested with the filter tree: $with_tree, without: $without_tree
 
-DROP MATERIALIZED VIEW v2, v3, v4, v5, v6, vw;
-DROP TABLE lineitem, orders, part, customer, nation, tw;
+DROP MATERIALIZED VIEW v2, v3, v4, v5, v6, vw, vl;
+DROP TABLE lineitem, orders, part, customer, nation, tw, tl;

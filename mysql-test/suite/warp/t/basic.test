@@ -7,10 +7,10 @@ call mtr.add_suppression("MY-015655");
 SELECT ENGINE, SUPPORT, TRANSACTIONS FROM INFORMATION_SCHEMA.ENGINES
 WHERE ENGINE = 'WARP';
 
---echo # String columns must use a case sensitive or binary collation
+--echo # String columns that are not utf8 must use a case sensitive or binary collation
 --error ER_ILLEGAL_HA
 CREATE TABLE t_bad (c VARCHAR(10)) ENGINE=WARP
-  DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+  DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
 
 CREATE TABLE t1 (
   id INT NOT NULL,

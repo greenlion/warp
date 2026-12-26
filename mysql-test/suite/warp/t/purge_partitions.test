@@ -93,6 +93,6 @@ SELECT COUNT(*) AS rows_that_differ FROM (SELECT * FROM i1 EXCEPT ALL SELECT * F
 
 SET GLOBAL warp_purge_threshold = 10;
 SET GLOBAL warp_purge_interval = 60;
-SET GLOBAL warp_partition_max_rows = 1000000;
+SET GLOBAL warp_partition_max_rows = DEFAULT;
 SET SESSION warp_partition_max_rows = DEFAULT;
 DROP TABLE t1, i1;

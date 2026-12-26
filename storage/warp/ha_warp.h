@@ -161,7 +161,7 @@ static MYSQL_THDVAR_ULONGLONG(
   "The maximum number of rows in a Fastbit partition.  An entire partition must fit in the cache.",
   NULL,
   NULL,
-  1000000,
+  128000,
   64000,
   1ULL<<63,
   0

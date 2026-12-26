@@ -254,6 +254,18 @@ struct Mview_def {
   std::string from_template;
   /// The view's WHERE condition without the keyword; empty if none.
   std::string where_sql;
+  /// ORDER BY of the definition without the keyword, over the join as
+  /// from_sql has it; empty if none.  The rows are sorted when the view is
+  /// filled, and the rows that one statement of the maintenance inserts are
+  /// sorted among themselves: the order of the table drifts, and a query of
+  /// the view needs an ORDER BY of its own.
+  std::string order_sql;
+  /// The same over the columns of V (aggregate views).
+  std::string order_view_sql;
+  /// The first ORDER BY expression, if it is a column of the root instance:
+  /// the sessions that fill a join view divide its values.
+  std::string order_column;
+  bool order_descending{false};
 
   // ---- Join views only ----
   /// Column list of V, comma separated and quoted, matching detail_select

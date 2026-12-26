@@ -317,7 +317,8 @@ std::shared_ptr<Registry> load_registry(THD *thd) {
     if (def.unfilled) continue;
     /* A view with common table expressions or derived tables answers the
        statements that are its query. */
-    if (!def.query_text.empty()) {
+    /* The rows of the view are not in the order that the query asks for. */
+    if (!def.query_text.empty() && def.order_sql.empty()) {
       const mv_rewrite::Table_info *table = catalog.get(def.db, def.name);
       if (table != nullptr) {
         mv_rewrite::Text_view text_view;

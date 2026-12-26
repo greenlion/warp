@@ -481,7 +481,7 @@ bool Matcher::match_qq(const Expr &a, const Expr &b) {
 /**
   Can an output of the view stand for its expression?  A string column of
   a WARP view may have a binary collation instead of the one of the
-  expression (WARP stores only binary and case sensitive collations):
+  expression (WARP stores case insensitive collations of utf8 only):
   comparisons, grouping and ordering on it would differ.
 */
 bool Matcher::output_usable(size_t output) {
