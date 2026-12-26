@@ -1,0 +1,48 @@
+--echo #
+--echo # The dictionary of an ENUM column is made when a partition is first read.
+--echo # Several sessions that read it first at the same time have the same rows.
+--echo #
+--disable_query_log
+let $c = 12;
+while ($c)
+{
+  connect (s$c, localhost, root,,test);
+  dec $c;
+}
+connection default;
+CREATE TABLE seen (rnd INT, cnt INT, cx INT, cy INT, cn INT, s BIGINT) ENGINE=InnoDB;
+let $r = 40;
+while ($r)
+{
+  connection default;
+  CREATE TABLE r1 (id INT PRIMARY KEY, e ENUM('x','y')) ENGINE=WARP;
+  INSERT INTO r1 WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 300)
+    SELECT i, ELT(1 + i % 3, 'x', 'y', NULL) FROM s;
+  let $c = 12;
+  while ($c)
+  {
+    connection s$c;
+    send_eval INSERT INTO seen SELECT $r, COUNT(*), SUM(e = 'x'), SUM(e = 'y'), SUM(e IS NULL), SUM(id * IFNULL(e = 'x', 0)) FROM (SELECT id, e FROM r1 ORDER BY id LIMIT 1000) t;
+    dec $c;
+  }
+  let $c = 12;
+  while ($c)
+  {
+    connection s$c;
+    reap;
+    dec $c;
+  }
+  connection default;
+  DROP TABLE r1;
+  dec $r;
+}
+let $c = 12;
+while ($c)
+{
+  disconnect s$c;
+  dec $c;
+}
+connection default;
+--enable_query_log
+SELECT COUNT(*), cnt, cx, cy, cn, s FROM seen GROUP BY cnt, cx, cy, cn, s;
+DROP TABLE seen;

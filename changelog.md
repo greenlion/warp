@@ -146,6 +146,9 @@
 
 ### Bug fixes
 
+- Several sessions that read an `ENUM` or `SET` column of a partition for the
+  first time at the same moment could miss rows or fail. A session could wait
+  for ever when another one had unloaded an index from the cache.
 - A join whose condition is pushed down lost rows if a key of the smaller table was not unique, and compared signed with unsigned keys wrongly.
 - A row that a rolled back transaction had changed could be seen twice, or be reported as a duplicate key, when it was changed again while another transaction was open.
 - Parallel aggregation: MIN and MAX of a DECIMAL without values returned 0 instead of NULL, COUNT(NULL) counted the rows, and COUNT and AVG were wrong with a subquery in the select list. HAVING with DOUBLE(M,D) and with large unsigned constants, div_precision_increment above 27 and PAD_CHAR_TO_FULL_LENGTH are handled.

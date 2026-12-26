@@ -6148,11 +6148,11 @@ uint64_t ibis::column::estimateIndexBytes(const char* spec) const {
     return data + nr * 8U + distinct * perValue;
 } // ibis::column::estimateIndexBytes
 
-namespace {
+namespace ibis {
 /// Returns a locked mutex that serializes the loading and building of the
-/// index file of one column of one data directory.  A fixed set of mutexes
-/// is shared by all files; two files that map to the same mutex only wait
-/// for each other.
+/// index file (and of the dictionary files, see category.cpp) of one column
+/// of one data directory.  A fixed set of mutexes is shared by all files; two
+/// files that map to the same mutex only wait for each other.
 std::unique_lock<std::recursive_mutex> indexFileLock(const char* dir,
                                                      const char* name) {
     static std::recursive_mutex locks[256];

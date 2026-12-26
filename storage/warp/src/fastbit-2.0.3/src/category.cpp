@@ -21,6 +21,12 @@
 #include <string_view>
 #include <unordered_set>
 
+namespace ibis {
+// column.cpp
+std::unique_lock<std::recursive_mutex> indexFileLock(const char* dir,
+                                                     const char* name);
+}
+
 ////////////////////////////////////////////////////////////////////////
 // functions for ibis::category
 ibis::category::category(const part* tbl, FILE* file)
@@ -86,6 +92,11 @@ ibis::category::~category() {
         dataFileName(dname);
         if (! dname.empty()) {
             dname += ".dic";
+            // another ibis::part may be writing the file (see prepareMembers)
+            std::unique_lock<std::recursive_mutex> filelock;
+            if (thePart != 0 && thePart->currentDataDir() != 0)
+                filelock = ibis::indexFileLock(thePart->currentDataDir(),
+                                               name());
             if (ibis::util::getFileSize(dname.c_str()) <= 0)
                 dic.write(dname.c_str());
         }
@@ -250,6 +261,14 @@ ibis::category::selectStrings(const ibis::bitvector& mask) const {
 /// members.  It is callable from const member functions.
 void ibis::category::prepareMembers() const {
     mutexLock lock(this, "category::prepareMembers");
+    if (dic.size() > 0 && idx != 0) return;
+    // The dictionary, the codes and the index are files that are made when
+    // the column is first read, and WARP opens an ibis::part for every scan.
+    // Only one of them reads or makes the files at a time, the others find
+    // them complete.
+    std::unique_lock<std::recursive_mutex> filelock;
+    if (thePart != 0 && thePart->currentDataDir() != 0)
+        filelock = ibis::indexFileLock(thePart->currentDataDir(), name());
     if (dic.size() == 0) {
         readDictionary();
     }
@@ -387,6 +406,9 @@ ibis::direkte* ibis::category::fillIndex(const char *dir) const {
         dir = thePart->currentDataDir();
     }
     if (dir == 0) return 0;
+    // see prepareMembers
+    std::unique_lock<std::recursive_mutex> filelock =
+        ibis::indexFileLock(dir, name());
     if (dic.size() == 0)
         readDictionary(dir);
     if (thePart != 0 && thePart->currentDataDir() != 0 &&
