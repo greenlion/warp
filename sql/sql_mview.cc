@@ -310,6 +310,7 @@ class Internal_session {
         m_generate_pk(thd->variables.sql_generate_invisible_primary_key),
         m_select_limit(thd->variables.select_limit),
         m_time_zone(thd->variables.time_zone),
+        m_time_zone_used(thd->time_zone_used),
         m_commit_in_middle(thd->is_commit_in_middle_of_statement),
         m_owned_gtid(thd->owned_gtid),
         m_owned_tsid(thd->owned_tsid),
@@ -348,6 +349,10 @@ class Internal_session {
       is two).  See Mview_def::time_zone_dependent.
     */
     thd->variables.time_zone = my_tz_UTC;
+    /* TIMESTAMP'...' in the query of the view has set it; the event of an
+       internal statement would have the name of the time zone, and UTC has
+       none */
+    thd->time_zone_used = false;
     thd->is_commit_in_middle_of_statement = true;
     /*
       The GTID of the statement (the one a replica applies it with) is not
@@ -366,6 +371,7 @@ class Internal_session {
     m_thd->is_commit_in_middle_of_statement = m_commit_in_middle;
     m_thd->variables.select_limit = m_select_limit;
     m_thd->variables.time_zone = m_time_zone;
+    m_thd->time_zone_used = m_time_zone_used;
     m_thd->variables.sql_generate_invisible_primary_key = m_generate_pk;
     m_thd->variables.sql_require_primary_key = m_require_pk;
     m_thd->variables.character_set_client = m_cs_client;
@@ -479,6 +485,7 @@ class Internal_session {
   bool m_generate_pk;
   ha_rows m_select_limit;
   Time_zone *m_time_zone;
+  bool m_time_zone_used;
   bool m_commit_in_middle;
   Gtid m_owned_gtid;
   mysql::gtid::Tsid m_owned_tsid;
