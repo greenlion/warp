@@ -1,30 +1,74 @@
 --echo #
---echo # The FastBit cache (warp_cache_size) is too small to buffer the rows
---echo # of a large INSERT.  The statement must fail with an error.  It must
---echo # not abort the server, and it must not leave rows with missing
---echo # values behind.
---echo #
---echo # Regression test: the exception FastBit throws when the row buffer
---echo # can not grow was not caught and terminated the server.
+--echo # The FastBit cache (warp_cache_size) is smaller than what a large
+--echo # INSERT needs.  A statement that changes data must not fail because
+--echo # of it: the files that nobody uses are removed from the cache, and if
+--echo # that is not enough more memory is used.  All the rows must be there.
 --echo #
 
-call mtr.add_suppression("WARP: out of memory");
-call mtr.add_suppression("WARP: could not write");
 
 SELECT @@warp_cache_size;
 SET SESSION cte_max_recursion_depth = 1000000;
 
+--echo # the checks are INSERT statements, which can use more memory too
+CREATE TABLE chk (c1 BIGINT, c2 BIGINT, c3 BIGINT, c4 BIGINT) ENGINE=InnoDB;
 CREATE TABLE t1 (id INT, a INT, b BIGINT) ENGINE=WARP;
 INSERT INTO t1 VALUES (1, 10, 100), (2, 20, 200);
 
---error ER_OUT_OF_RESOURCES
 INSERT INTO t1 WITH RECURSIVE s(x) AS (SELECT 3 UNION ALL SELECT x + 1 FROM s WHERE x < 200000)
   SELECT x, x * 10, x * 100 FROM s;
+DELETE FROM chk;
+INSERT INTO chk (c1,c2,c3,c4) SELECT COUNT(*), SUM(id), SUM(a IS NULL), SUM(b <> id * 100) FROM t1;
+SELECT c1,c2,c3,c4 FROM chk;
 
---echo # The server is still running, the failed statement left no rows with
---echo # default values behind and the table can still be used
-SELECT COUNT(*), SUM(a IS NULL), SUM(b = 0) FROM t1 WHERE id > 2;
-INSERT INTO t1 VALUES (3, 30, 300);
-SELECT id, a, b FROM t1 WHERE id = 3;
+--echo # a SELECT that needs little memory has all the rows: the partitions were
+--echo # skipped when their metadata could not be read
+SELECT COUNT(*) FROM t1;
 
-DROP TABLE t1;
+--echo # an INSERT that reads a join, in parallel sessions
+CREATE TABLE d1 (k INT, region VARCHAR(8)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE d2 (k INT, cat VARCHAR(8), flag INT) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE t2 (id INT, a INT, b BIGINT, region VARCHAR(8), cat VARCHAR(8)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+INSERT INTO d1 WITH RECURSIVE s(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM s WHERE x < 299) SELECT x, CONCAT('R', x % 5) FROM s;
+INSERT INTO d2 WITH RECURSIVE s(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM s WHERE x < 199) SELECT x, CONCAT('C', x % 4), x % 3 FROM s;
+let $i= 4;
+while ($i)
+{
+  --connect (c$i,localhost,root,,test)
+  --send
+  eval INSERT INTO t2 SELECT t1.id + $i * 1000000, a, b, region, cat FROM t1 JOIN d1 ON t1.id % 300 = d1.k JOIN d2 ON t1.a % 200 = d2.k;
+  dec $i;
+}
+let $i= 4;
+while ($i)
+{
+  --connection c$i
+  --reap
+  --disconnect c$i
+  dec $i;
+}
+--connection default
+DELETE FROM chk;
+INSERT INTO chk (c1,c2,c3,c4) SELECT COUNT(*), COUNT(DISTINCT id), SUM(b), SUM(region IS NULL OR cat IS NULL) FROM t2;
+SELECT c1,c2,c3,c4 FROM chk;
+
+--echo # a view, which is filled by several sessions, and its maintenance
+CREATE MATERIALIZED VIEW mv1 AS SELECT t2.id, t2.a, t2.b, d1.region FROM t2 JOIN d1 ON t2.region = d1.region AND d1.k < 5;
+DELETE FROM chk;
+INSERT INTO chk (c1,c2) SELECT COUNT(*), SUM(b) FROM mv1;
+SELECT c1,c2 FROM chk;
+
+--echo # UPDATE, DELETE, CREATE TABLE ... SELECT and ALTER TABLE
+UPDATE t1 SET b = b + 1 WHERE id > 100000;
+DELETE FROM t1 WHERE id <= 1000;
+DELETE FROM chk;
+INSERT INTO chk (c1,c2) SELECT COUNT(*), SUM(b) FROM t1;
+SELECT c1,c2 FROM chk;
+CREATE TABLE t3 ENGINE=WARP AS SELECT id, a, b FROM t1;
+ALTER TABLE t3 ADD COLUMN c INT DEFAULT 7;
+DELETE FROM chk;
+INSERT INTO chk (c1,c2,c3) SELECT COUNT(*), SUM(b), SUM(c) FROM t3;
+SELECT c1,c2,c3 FROM chk;
+
+DROP MATERIALIZED VIEW mv1;
+DROP TABLE t1, t2, t3, d1, d2, chk;
+SELECT @@warp_cache_size;

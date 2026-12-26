@@ -2544,7 +2544,9 @@ static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
   std::mutex error_mutex;
   std::string first_error;
 
+  const bool exceed_cache = ibis::fileManager::mayExceedLimit();
   auto worker = [&](size_t id) {
+    ibis::fileManager::exceedLimitScope exceed_scope(exceed_cache);
     try {
       for(;;) {
         const size_t k = next.fetch_add(1);

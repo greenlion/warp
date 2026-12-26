@@ -692,7 +692,12 @@ namespace ibis {
             /// Construct a budget for a degree of parallelism of dop.
             explicit ThreadBudget(unsigned dop)
                 : capacity_(dop > 1 ? dop - 1 : 0), avail_(capacity_),
-                  peak_(0) {}
+                  peak_(0), exceedCache_(false) {}
+
+            /// May the threads of the statement use more memory than the
+            /// file manager is allowed to (fileManager::mayExceedLimit)?
+            bool exceedsCache() const {return exceedCache_.load();}
+            void setExceedsCache(bool on) {exceedCache_.store(on);}
 
             /// The number of extra threads this budget allows.
             unsigned capacity() const {return capacity_;}
@@ -711,6 +716,7 @@ namespace ibis {
             unsigned capacity_;
             std::atomic<unsigned> avail_;
             std::atomic<unsigned> peak_;
+            std::atomic<bool> exceedCache_;
             ThreadBudget(const ThreadBudget&);
             ThreadBudget& operator=(const ThreadBudget&);
         };

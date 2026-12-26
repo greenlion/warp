@@ -125,6 +125,18 @@
 
 ### Bug fixes
 
+- **A statement that changes data does not fail because `warp_cache_size` is
+  small**: `INSERT`, `LOAD DATA`, `UPDATE`, `DELETE`, `ALTER TABLE` and the
+  creation and maintenance of materialized views ended with "Out of memory"
+  (error 1041) when the FastBit cache was full, even of files that nobody used.
+  Such files are removed from the cache first, and when that is not enough the
+  statement uses more memory than `warp_cache_size` while it needs it. A
+  `SELECT` keeps the limit, but unused files are removed for it too.
+- A query with a full cache could return too few rows without an error: the
+  partitions whose metadata could not be read were skipped.
+- Threads that waited for a file that another thread was reading waited forever
+  when the reading failed, or got an error when the file was removed from the
+  cache before they ran.
 - **`COUNT(DISTINCT)` with `GROUP BY` and `ORDER BY`**: with the parallel
   aggregation, a query that is sorted by something else than its groups (`GROUP
   BY a ORDER BY COUNT(DISTINCT b)`) returned the groups of the wrong column, and

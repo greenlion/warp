@@ -28,6 +28,9 @@
 #include <time.h>
 #include <stdexcept>    // std::runtime_error
 #include <iomanip>      // std::setprecision
+#include <algorithm>    // std::sort
+#include <atomic>
+#include <chrono>
 
 #if defined(HAVE_SYS_SYSCTL) || defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/sysctl.h> // sysctl
@@ -221,6 +224,79 @@ void ibis::fileManager::makeRoom(uint64_t nbytes) {
     if (maxBytes == 0 || nbytes + totalBytes() <= maxBytes) return;
     ibis::util::mutexLock lck(&mutex, "fileManager::makeRoom");
     (void) unload(nbytes);
+}
+
+namespace {
+thread_local bool fbExceedLimit = false;
+// when a search for unused files found none, the next one is made after this
+// time (in ms): every allocation would look at all the files otherwise
+std::atomic<int64_t> fbNextEviction(0);
+int64_t fbNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>
+        (std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
+
+bool ibis::fileManager::getExceedLimit() {return fbExceedLimit;}
+void ibis::fileManager::setExceedLimit(bool on) {fbExceedLimit = on;}
+
+bool ibis::fileManager::mayExceedLimit() {
+    if (fbExceedLimit) return true;
+    const std::shared_ptr<ibis::util::ThreadBudget> b =
+        ibis::util::ThreadBudget::current();
+    return b && b->exceedsCache();
+}
+
+bool ibis::fileManager::haveRoom(size_t n) {
+    if (n + totalBytes() <= maxBytes) return true;
+    const bool exceed = mayExceedLimit();
+    if (! exceed || fbNowMs() >= fbNextEviction.load()) {
+        instance().evictIdle(n);
+        if (n + totalBytes() <= maxBytes) return true;
+    }
+    return exceed;
+}
+
+/// Remove files that nobody uses until there is room for sz bytes, and some
+/// more, so that the next allocations do not have to look for files again.
+/// It never waits for memory.  Nothing is done if the calling thread has the
+/// mutex already: it is reading a file and called unload for it.
+void ibis::fileManager::evictIdle(size_t sz) {
+    if (pthread_mutex_lock(&mutex) != 0) return; // EDEADLK
+    struct unlocker {
+        pthread_mutex_t* m;
+        ~unlocker() {(void) pthread_mutex_unlock(m);}
+    } guard = {&mutex};
+    if (sz + totalBytes() <= maxBytes) return; // another thread made room
+
+    try {
+        typedef std::pair<float, fileList::iterator> candidate;
+        std::vector<candidate> idle;
+        for (fileList::iterator it = mapped.begin(); it != mapped.end(); ++ it)
+            if ((*it).second->inUse() == 0 && (*it).second->pastUse() > 0)
+                idle.push_back(candidate((*it).second->score(), it));
+        for (fileList::iterator it = incore.begin(); it != incore.end(); ++ it)
+            if ((*it).second->inUse() == 0 && (*it).second->pastUse() > 0)
+                idle.push_back(candidate((*it).second->score(), it));
+        std::sort(idle.begin(), idle.end(),
+                  [](const candidate& a, const candidate& b) {
+                      return a.first < b.first;
+                  });
+        const uint64_t want = sz + maxBytes / 16;
+        for (size_t i = 0;
+             i < idle.size() && want + totalBytes() > maxBytes; ++ i) {
+            fileList::iterator it = idle[i].second;
+            roFile* tmp = (*it).second;
+            if (tmp->mapped) mapped.erase(it);
+            else incore.erase(it);
+            delete tmp;
+        }
+    }
+    catch (const std::bad_alloc&) {
+        // the caller finds out that there is no room
+    }
+    if (sz + totalBytes() > maxBytes)
+        fbNextEviction.store(fbNowMs() + 20);
 }
 
 int ibis::fileManager::getFilePinned(const char* name, storage** st,
@@ -745,7 +821,13 @@ ibis::fileManager::fileManager()
     // if (pthread_rwlock_init(&lock, 0) != 0)
     //  throw ibis::bad_alloc("pthread_rwlock_init failed in fileManager "
     //                        "ctor");
-    if (pthread_mutex_init(&mutex, 0) != 0)
+    // an error checking mutex: evictIdle can be called by a thread that has it
+    pthread_mutexattr_t mattr;
+    (void) pthread_mutexattr_init(&mattr);
+    (void) pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_ERRORCHECK);
+    const int merr = pthread_mutex_init(&mutex, &mattr);
+    (void) pthread_mutexattr_destroy(&mattr);
+    if (merr != 0)
         throw ibis::bad_alloc("pthread_mutex_init failed in "
                               "fileManager ctor" IBIS_FILE_LINE);
     if (pthread_cond_init(&cond, 0) != 0)
@@ -872,6 +954,21 @@ void ibis::fileManager::unrecordFile(ibis::fileManager::roFile *st) {
     }
 } // ibis::fileManager::unrecordFile
 
+/// The name of a file is on the list of the files being read.  Whatever way
+/// the reading ends, it is taken from the list and the threads that wait for
+/// the file are told; they waited forever when it ended with an error.
+struct ibis::fileManager::readGuard {
+    ibis::fileManager &fm;
+    const char *name;
+    roFile *file;
+    readGuard(ibis::fileManager &f, const char *n) : fm(f), name(n), file(0) {}
+    ~readGuard() {
+        fm.reading.erase(name);
+        (void) pthread_cond_broadcast(&fm.readCond);
+        delete file;
+    }
+};
+
 /// Retrieve the file content as a storage object.  The object *st returned
 /// from this function is owned by the fileManager.  The caller should NOT
 /// delete *st!  This function will wait for the fileManager to unload some
@@ -931,32 +1028,11 @@ int ibis::fileManager::getFile(const char* name, storage **st,
 
     //20100922readLock rock(evt.c_str());
     ibis::util::mutexLock lck(&mutex, evt.c_str()); // only one instance can run
-    // is the named file among those mapped ?
-    fileList::iterator it = mapped.find(name);
-    if (it != mapped.end()) { // found it
-        *st = (*it).second; pinForCaller(*st);
-        return ierr;
-    }
-
-    // is the named file among those incore
-    it = incore.find(name);
-    if (it != incore.end()) { // found it
-        *st = (*it).second; pinForCaller(*st);
-        return ierr;
-    }
-
-    // is the file being read by another thread?
-    if (reading.find(name) != reading.end()) {
-        do {
-            LOGGER(ibis::gVerbose > 5)
-                << evt << " -- waiting for another thread to read \""
-                << name << "\"";
-            ierr = pthread_cond_wait(&readCond, &mutex);
-            if (ierr != 0) {
-                return -112;
-            }
-        } while (reading.find(name) != reading.end());
-
+    // Is the named file in memory?  If another thread is reading it, wait and
+    // look again.  The file is not there afterward if that thread failed, or if
+    // the file was removed again before this thread ran: this one reads it.
+    fileList::iterator it;
+    for (;;) {
         it = mapped.find(name);
         if (it != mapped.end()) {
             *st = (*it).second; pinForCaller(*st);
@@ -967,8 +1043,14 @@ int ibis::fileManager::getFile(const char* name, storage **st,
             *st = (*it).second; pinForCaller(*st);
             return ierr;
         }
-        return -110; // the pending read did not succeed. retry?
+        if (reading.find(name) == reading.end()) break;
+        LOGGER(ibis::gVerbose > 5)
+            << evt << " -- waiting for another thread to read \""
+            << name << "\"";
+        if (0 != pthread_cond_wait(&readCond, &mutex))
+            return -112;
     }
+    readGuard rguard(*this, name);
     reading.insert(name); // add to the reading list
     LOGGER(ibis::gVerbose > 5)
         << evt << " -- attempting to read " << name << " ("
@@ -998,7 +1080,6 @@ int ibis::fileManager::getFile(const char* name, storage **st,
             << "Warning -- " << evt << " failed to free up "
             << ibis::util::groupby1000(bytes) << " bytes to read \""
             << name << "\", ierr = -102";
-        reading.erase(name);
         return -102;
     }
 
@@ -1007,9 +1088,9 @@ int ibis::fileManager::getFile(const char* name, storage **st,
         LOGGER(ibis::gVerbose >= 0)
             << evt << " -- failed to allocate a new roFile object for \""
             << name << "\"";
-        reading.erase(name);
         return -103;
     }
+    rguard.file = tmp; // deleted if the reading throws
     ibis::horometer timer;
     if (ibis::gVerbose > 7)
         timer.start();
@@ -1089,6 +1170,7 @@ int ibis::fileManager::getFile(const char* name, storage **st,
     }
     readNoLock(tmp, name);
 #endif
+    rguard.file = 0;
     if (tmp->size() == bytes) {
         recordFile(tmp);
         LOGGER(ibis::gVerbose > 4)
@@ -1208,6 +1290,7 @@ int ibis::fileManager::tryGetFile(const char* name, storage **st,
     if (reading.find(name) != reading.end()) {
         return -111; // another thread is reading the same file
     }
+    readGuard rguard(*this, name);
     reading.insert(name); // record the name
     LOGGER(ibis::gVerbose > 5)
         << evt << " determined the file size to be " << bytes;
@@ -1215,6 +1298,7 @@ int ibis::fileManager::tryGetFile(const char* name, storage **st,
     //////////////////////////////////////////////////////////////////////
     // need to actually open it up -- need to modify the two lists
     ibis::fileManager::roFile* tmp = new ibis::fileManager::roFile();
+    rguard.file = tmp; // deleted if the reading throws
     ibis::horometer timer;
     if (ibis::gVerbose > 7)
         timer.start();
@@ -1293,6 +1377,7 @@ int ibis::fileManager::tryGetFile(const char* name, storage **st,
     }
     readNoLock(tmp, name);
 #endif
+    rguard.file = 0;
     if (tmp->size() == bytes) {
         recordFile(tmp);
         LOGGER(ibis::gVerbose > 4)
@@ -1472,6 +1557,10 @@ int ibis::fileManager::unload(size_t sz) {
         // there is enough space
         return 0;
     }
+    const bool exceed = mayExceedLimit();
+    if (sz > maxBytes && exceed) {
+        sz = 0; // unload what can be unloaded and use more than the limit
+    }
     if (sz > maxBytes) {
         LOGGER(ibis::gVerbose > 2)
             << "Warning -- request fileManager::unload(" << sz
@@ -1613,14 +1702,7 @@ int ibis::fileManager::unload(size_t sz) {
 
         candidates.clear(); // remove space taken up by candiates
 
-        if (nwaiting > 0) {
-            // a primitive strategy: only one thread can wait for any
-            // positive amount of space
-            LOGGER(ibis::gVerbose > 2)
-                << "Warning -- fileManager::unload yields to another thread "
-                << "already waiting for memory ...";
-            return -108;
-        }
+        if (exceed) return 0; // use more than the limit, do not wait
 
         ++ nwaiting;
         if (ibis::gVerbose > 3) {
@@ -1637,32 +1719,18 @@ int ibis::fileManager::unload(size_t sz) {
             }
         }
         int ierr = 0;
-        // has to wait for condition to change
-#if defined(CLOCK_MONOTONIC) && (defined(HAVE_STRUCT_TIMESPEC) || defined(__USE_POSIX) || _POSIX_VERSION+0 > 199900)
-        // has clock_gettime to get the current time
-        struct timespec tsp;
-        ierr = clock_gettime(CLOCK_MONOTONIC, &tsp);
-        if (ierr == 0) {
-            tsp.tv_sec += (FASTBIT_MAX_WAIT_TIME > 4 ?
-                           (FASTBIT_MAX_WAIT_TIME  >> 2) : 1);
+        // Wait until the condition changes.  The memory that is freed
+        // without a signal is noticed after a short time.
+        {
+            struct timespec tsp; // the condition uses the real time clock
+            (void) clock_gettime(CLOCK_REALTIME, &tsp);
+            tsp.tv_nsec += 50000000L;
+            if (tsp.tv_nsec >= 1000000000L) {
+                tsp.tv_nsec -= 1000000000L;
+                ++ tsp.tv_sec;
+            }
             ierr = pthread_cond_timedwait(&cond, &mutex, &tsp);
         }
-        else {
-            tsp.tv_sec = current + (FASTBIT_MAX_WAIT_TIME > 4 ?
-                                    (FASTBIT_MAX_WAIT_TIME  >> 2) : 1) + 1;
-            tsp.tv_nsec = 0;
-            ierr = pthread_cond_timedwait(&cond, &mutex, &tsp);
-        }
-#elif (defined(_WIN32) && defined(_MSC_VER)) || defined(HAVE_STRUCT_TIMESPEC) || defined(__USE_POSIX) || _POSIX_VERSION+0 > 199900
-        // assume pthread implementation has pthread_cond_timedwait
-        struct timespec tsp;
-        tsp.tv_sec = current + (FASTBIT_MAX_WAIT_TIME > 4 ?
-                                (FASTBIT_MAX_WAIT_TIME  >> 2) : 1) + 1;
-        tsp.tv_nsec = 0;
-        ierr = pthread_cond_timedwait(&cond, &mutex, &tsp);
-#else
-        ierr = pthread_cond_wait(&cond, &mutex);
-#endif
         -- nwaiting;
         if (ierr != 0 && ierr != ETIMEDOUT) {
             LOGGER(ibis::gVerbose > 2)
@@ -1969,7 +2037,7 @@ ibis::fileManager::storage::storage(size_t n)
     LOGGER(ibis::gVerbose > 15)
         << "fileManager::storage::storage(" << n << ") ...";
     if (n == 0) n = 8; // give 8 bytes if asks for 0
-    if (n+ibis::fileManager::totalBytes() > ibis::fileManager::maxBytes) {
+    if (! ibis::fileManager::haveRoom(n)) {
 #ifdef FASTBIT_RECURSIVE_UNLOAD
         ibis::util::mutexLock lck(&ibis::fileManager::instance().mutex,
                                   "fileManager::storage::ctor");
@@ -2116,7 +2184,7 @@ ibis::fileManager::storage::storage(const char* begin, const char* end)
         << "fileManager::storage::storage(" << static_cast<const void*>(begin)
         << ", " << static_cast<const void*>(end) << ") ...";
     int64_t nbytes = end - begin;
-    if (nbytes+ibis::fileManager::totalBytes() > ibis::fileManager::maxBytes) {
+    if (! ibis::fileManager::haveRoom(nbytes)) {
 #ifdef FASTBIT_RECURSIVE_UNLOAD
         ibis::util::mutexLock lck(&ibis::fileManager::instance().mutex,
                                   "fileManager::storage::ctor");
@@ -2207,7 +2275,7 @@ ibis::fileManager::storage::storage(const ibis::fileManager::storage& rhs)
     uint64_t nbytes = rhs.size();
     if (nbytes == 0) return;
 
-    if (nbytes+ibis::fileManager::totalBytes() > ibis::fileManager::maxBytes) {
+    if (! ibis::fileManager::haveRoom(nbytes)) {
 #ifdef FASTBIT_RECURSIVE_UNLOAD
         ibis::util::mutexLock lck(&ibis::fileManager::instance().mutex,
                                   "fileManager::storage::ctor");
