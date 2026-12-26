@@ -1,0 +1,8 @@
+#
+# The dictionary of an ENUM column is made when a partition is first read.
+# Several sessions that read it first at the same time have the same rows.
+#
+SELECT COUNT(*), cnt, cx, cy, cn, s FROM seen GROUP BY cnt, cx, cy, cn, s;
+COUNT(*)	cnt	cx	cy	cn	s
+480	300	100	100	100	15150
+DROP TABLE seen;
