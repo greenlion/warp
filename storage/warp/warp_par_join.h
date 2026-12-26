@@ -2679,6 +2679,12 @@ static ibis::table *warp_pj_rows_table(const std::string &dir, const std::string
                                        bool *out_of_cache) {
   *error = "could not open " + dir;
   *out_of_cache = true;
+  /* No row is written while the columns are read: a partition that a writer
+     appends to has columns of different lengths, and more rows than its
+     metadata says.  The join released its lock when it had the row numbers,
+     which stay the same: rows are only appended, and a merge waits for the
+     scans that run. */
+  warp_partition_read_lock data_lock(dir);
   ibis::partList parts;
   ibis::util::gatherParts(parts, dir.c_str(), true);
   ibis::table *result = nullptr;

@@ -145,6 +145,10 @@
 
 ### Bug fixes
 
+- A query that uses the parallel hash join no longer fails with "Out of memory"
+  (error 1041, "could not read the rows of the parallel hash join" in the error
+  log) when another connection inserts rows into the table that is probed: the
+  rows of the result were read without the lock of the partition.
 - **`ENUM` columns read as empty strings**: when the FastBit cache was full
   while the dictionary and the bitmaps of an `ENUM` column were made, the values
   that could not be read were taken to be empty strings, and the files gave
