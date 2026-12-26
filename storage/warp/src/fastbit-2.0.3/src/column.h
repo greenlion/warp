@@ -687,6 +687,7 @@ public:
 private:
     const ibis::column* theColumn;
     const char* mesg;
+    bool locked;	// the constructor has locked the column
 
     indexLock();
     indexLock(const indexLock&);

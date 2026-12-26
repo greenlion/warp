@@ -12642,7 +12642,7 @@ int ibis::column::searchSortedOOCD(const char* fname,
 /// Constructor of index lock.  Must have a valid column object as argument
 /// 1.  This class could do nothing without a valid column object.
 ibis::column::indexLock::indexLock(const ibis::column* col, const char* m)
-    : theColumn(col), mesg(m) {
+    : theColumn(col), mesg(m), locked(false) {
     bool toload = false;
     if (col != 0) {
         ibis::column::readLock lk(col, m);
@@ -12667,21 +12667,29 @@ ibis::column::indexLock::indexLock(const ibis::column* col, const char* m)
                 << static_cast<const void*>(&(theColumn->rwlock)) << ") for "
                 << mesg << " returned " << ierr << " (" << strerror(ierr)
                 << ')';
+            return;
         }
-        else {
-            LOGGER(ibis::gVerbose > 9)
-                << evt << " -- pthread_rwlock_rdlock("
-                << static_cast<const void*>(&(theColumn->rwlock)) << ") for "
-                << mesg;
+        LOGGER(ibis::gVerbose > 9)
+            << evt << " -- pthread_rwlock_rdlock("
+            << static_cast<const void*>(&(theColumn->rwlock)) << ") for "
+            << mesg;
+        // Another thread that needs memory may have unloaded the index
+        // before the lock was granted (fileManager calls the cleaner of
+        // every partition).  There is nothing to lock then.
+        if (theColumn->idx == 0) {
+            (void) pthread_rwlock_unlock(&(col->rwlock));
+            return;
         }
 
         ++ theColumn->idxcnt; // increment the counter
+        locked = true;
     }
 }
 
 /// Destructor of index lock.
 ibis::column::indexLock::~indexLock() {
-    if (theColumn->idx != 0) {
+    // what the constructor locked is unlocked, also if the index was removed
+    if (locked) {
         -- (theColumn->idxcnt); // decrement counter
 
         int ierr = pthread_rwlock_unlock(&(theColumn->rwlock));
