@@ -1,0 +1,53 @@
+#
+# The parallel hash join reads the rows of its result by their numbers:
+# a purge of the table waits until it has them
+#
+SET @interval = @@GLOBAL.warp_purge_interval, @threshold = @@GLOBAL.warp_purge_threshold, @rows = @@GLOBAL.warp_parallel_join_min_rows;
+SET GLOBAL warp_purge_interval = 1, GLOBAL warp_purge_threshold = 1, GLOBAL warp_parallel_join_min_rows = 0;
+CREATE TABLE t (id INT PRIMARY KEY, bal INT, g INT, v VARCHAR(30)) ENGINE = WARP;
+INSERT INTO t WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 400) SELECT i, 1000, i % 10, 'v' FROM q;
+CREATE TABLE stop (a INT) ENGINE = InnoDB;
+CREATE PROCEDURE joins(IN seconds INT)
+BEGIN
+DECLARE wrong INT DEFAULT 0;
+DECLARE failed INT DEFAULT 0;
+DECLARE t0 DATETIME(6) DEFAULT SYSDATE(6);
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET failed = failed + 1;
+WHILE SYSDATE(6) < t0 + INTERVAL seconds SECOND DO
+SELECT COUNT(*), SUM(a.g + b.g) INTO @c, @s FROM t a JOIN t b ON a.id = b.id;
+IF NOT (@c <=> 400 AND @s <=> 3600) THEN SET wrong = wrong + 1; END IF;
+END WHILE;
+SELECT wrong, failed;
+END|
+CREATE PROCEDURE changes()
+BEGIN
+DECLARE k INT DEFAULT 0;
+WHILE NOT EXISTS (SELECT 1 FROM stop) DO
+UPDATE t SET bal = bal + 1 WHERE id = 1 + k % 400;
+SET k = k + 7;
+END WHILE;
+END|
+CALL changes();
+CALL joins(10);
+CALL joins(10);
+CALL joins(10);
+CALL joins(10);
+CALL joins(10);
+CALL joins(10);
+wrong	failed
+0	0
+wrong	failed
+0	0
+wrong	failed
+0	0
+wrong	failed
+0	0
+wrong	failed
+0	0
+wrong	failed
+0	0
+INSERT INTO stop VALUES (1);
+SET GLOBAL warp_purge_interval = @interval, GLOBAL warp_purge_threshold = @threshold, GLOBAL warp_parallel_join_min_rows = @rows;
+DROP PROCEDURE joins;
+DROP PROCEDURE changes;
+DROP TABLE t, stop;
