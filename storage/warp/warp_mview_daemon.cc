@@ -534,77 +534,103 @@ static bool is_ident_char(unsigned char c) {
          (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80;
 }
 
-/* Whether the statement has the identifier as a whole word, compared
-   without case for ASCII letters. Conservative: a string or a comment that
-   has the word matches as well. */
-static bool mentions(const char *query, size_t length,
-                     const std::string &ident) {
-  const size_t n = ident.size();
-  if (n == 0 || n > length) return false;
-  for (size_t i = 0; i + n <= length; i++) {
-    if (strncasecmp(query + i, ident.data(), n) != 0) continue;
-    if (i > 0 && is_ident_char(static_cast<unsigned char>(query[i - 1])))
-      continue;
-    if (i + n < length &&
-        is_ident_char(static_cast<unsigned char>(query[i + n])))
-      continue;
-    return true;
+/** A name or a character of a statement (not a string or a comment). */
+struct Token {
+  std::string text;
+  bool name;
+};
+
+/**
+  The names and the other characters of a statement of the binary log, in
+  utf8mb4.  The statement is in the character set of its session.  A quoted
+  name is without its quotes.  "..." is taken for a name: it is one with
+  ANSI_QUOTES.  The text of a comment that the server executes counts.
+*/
+static std::vector<Token> tokens_of(const Query_log_event *ev) {
+  std::string text(ev->query, ev->q_len);
+  if (ev->charset_inited) {
+    const CHARSET_INFO *cs = get_charset(uint2korr(ev->charset), MYF(0));
+    if (cs != nullptr && strcmp(cs->csname, "utf8mb4") != 0 &&
+        cs != &my_charset_bin) {
+      String converted;
+      uint errors = 0;
+      if (!converted.copy(ev->query, ev->q_len, cs, &my_charset_utf8mb4_bin,
+                          &errors))
+        text.assign(converted.ptr(), converted.length());
+    }
   }
+  const bool backslash = (ev->sql_mode & MODE_NO_BACKSLASH_ESCAPES) == 0;
+  std::vector<Token> tokens;
+  const size_t length = text.size();
+  for (size_t i = 0; i < length;) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c == ' ' || (c >= '\t' && c <= '\r')) {
+      i++;
+    } else if (c == '/' && i + 1 < length && text[i + 1] == '*') {
+      if (i + 2 < length && text[i + 2] == '!') {
+        i += 3; /* executed; its end is two characters that say nothing */
+        continue;
+      }
+      i = text.find("*/", i + 2);
+      i = i == std::string::npos ? length : i + 2;
+    } else if (c == '#' || (c == '-' && i + 1 < length && text[i + 1] == '-' &&
+                            (i + 2 == length ||
+                             static_cast<unsigned char>(text[i + 2]) <= ' '))) {
+      while (i < length && text[i] != '\n') i++;
+    } else if (c == '\'' || c == '"' || c == '`') {
+      Token token{std::string(), c != '\''};
+      for (i++; i < length; i++) {
+        if (text[i] == static_cast<char>(c)) {
+          if (i + 1 == length || text[i + 1] != static_cast<char>(c)) break;
+          i++;
+        } else if (text[i] == '\\' && c != '`' && backslash &&
+                   i + 1 < length) {
+          i++;
+        }
+        token.text.push_back(text[i]);
+      }
+      i++;
+      if (token.name) tokens.push_back(std::move(token));
+    } else if (is_ident_char(c)) {
+      Token token{std::string(), true};
+      while (i < length && is_ident_char(static_cast<unsigned char>(text[i])))
+        token.text.push_back(text[i++]);
+      tokens.push_back(std::move(token));
+    } else {
+      tokens.push_back({std::string(1, text[i++]), false});
+    }
+  }
+  return tokens;
+}
+
+static bool same_name(const std::string &a, const std::string &b) {
+  return my_strcasecmp(system_charset_info, a.c_str(), b.c_str()) == 0;
+}
+
+static bool mentions(const std::vector<Token> &tokens,
+                     const std::string &name) {
+  for (const Token &token : tokens)
+    if (token.name && same_name(token.text, name)) return true;
   return false;
 }
 
 /* Whether the statement names the table `db`.`table`: it has the name of
-   the table as a whole word, with the schema before it, or without a
-   schema when the schema of the session that ran the statement
-   (default_db) is the one of the table.  The names are compared without
-   case for ASCII letters.
-
-   Conservative as mentions() is, but not across schemas: a statement on a
-   table of the same name in another schema (CREATE TABLE lineorder ... in
-   a second copy of a schema) is not a statement on the table. */
-static bool mentions_table(const char *query, size_t length,
+   the table with the schema before it, or without a schema when the schema
+   of the session that ran the statement (default_db) is the one of the
+   table.  The names are compared without case.  An alias or a column of
+   the name counts too, but not a table of the same name in another schema
+   (CREATE TABLE lineorder ... in a second copy of a schema). */
+static bool mentions_table(const std::vector<Token> &tokens,
                            const std::string &db, const std::string &table,
                            const std::string &default_db) {
-  const size_t n = table.size();
-  if (n == 0 || n > length) return false;
-  const bool default_is_db =
-      default_db.empty() || strcasecmp(default_db.c_str(), db.c_str()) == 0;
-  for (size_t i = 0; i + n <= length; i++) {
-    if (strncasecmp(query + i, table.data(), n) != 0) continue;
-    if (i > 0 && is_ident_char(static_cast<unsigned char>(query[i - 1])))
-      continue;
-    if (i + n < length &&
-        is_ident_char(static_cast<unsigned char>(query[i + n])))
-      continue;
-    /* what is before the name: [`]schema[`] [.] [`] */
-    size_t at = i;
-    if (at > 0 && query[at - 1] == '`') at--;
-    while (at > 0 && (query[at - 1] == ' ' || query[at - 1] == '\t')) at--;
-    if (at == 0 || query[at - 1] != '.') {
+  const bool default_is_db = default_db.empty() || same_name(default_db, db);
+  for (size_t i = 0; i < tokens.size(); i++) {
+    if (!tokens[i].name || !same_name(tokens[i].text, table)) continue;
+    if (i == 0 || tokens[i - 1].name || tokens[i - 1].text != ".") {
       if (default_is_db) return true;  // no schema: the one of the session
-      continue;
-    }
-    at--;  // the dot
-    while (at > 0 && (query[at - 1] == ' ' || query[at - 1] == '\t')) at--;
-    size_t end = at;
-    if (end > 0 && query[end - 1] == '`') {
-      end--;
-      size_t begin = end;
-      while (begin > 0 && query[begin - 1] != '`') begin--;
-      if (end - begin == db.size() &&
-          strncasecmp(query + begin, db.data(), db.size()) == 0)
-        return true;
-    } else {
-      size_t begin = end;
-      while (begin > 0 &&
-             is_ident_char(static_cast<unsigned char>(query[begin - 1])))
-        begin--;
-      if (end - begin == db.size() &&
-          strncasecmp(query + begin, db.data(), db.size()) == 0)
-        return true;
-      /* nothing that is a name before the dot: not understood, the
-         statement is taken for one on the table */
-      if (end == begin) return true;
+    } else if (i == 1 || !tokens[i - 2].name ||
+               same_name(tokens[i - 2].text, db)) {
+      return true;
     }
   }
   return false;
@@ -821,6 +847,9 @@ struct Changes {
   /// the last one in the binary log.  A view that was filled after it does
   /// not have to be refreshed (Daemon::filled_after).
   std::map<std::string, std::pair<std::string, my_off_t>> statement_ends;
+  /// Counts the calls of refresh_table(): a table that a second statement
+  /// changes is a new request.
+  size_t refresh_requests{0};
   /// Changes that cannot be attributed to tables: refresh every view.
   bool refresh_all{false};
   size_t rows{0};
@@ -834,18 +863,21 @@ struct Changes {
     tables.clear();
     refresh_tables.clear();
     statement_ends.clear();
+    refresh_requests = 0;
     refresh_all = false;
     rows = 0;
     bytes = 0;
   }
   /// The views of the table are refreshed, whenever they were filled.
   void refresh_table(const std::string &key) {
+    refresh_requests++;
     refresh_tables.insert(key);
     statement_ends.erase(key);
   }
   /// A statement that ends at a position changed the table.
   void refresh_table(const std::string &key, const std::string &file,
                      my_off_t pos) {
+    refresh_requests++;
     if (refresh_tables.insert(key).second || statement_ends.count(key))
       statement_ends[key] = {file, pos};
   }
@@ -1183,6 +1215,7 @@ class Daemon {
   void process_event(Log_event *ev);
   void process_table_map(Table_map_log_event *ev);
   void process_rows(Rows_log_event *ev);
+  bool may_change_others(const std::vector<Token> &tokens);
   void process_query(Query_log_event *ev);
   void add_transaction(Changes *changes, long long when);
   void commit_transaction(long long when);
@@ -3021,6 +3054,41 @@ void Daemon::decoder_main() {
 }
 
 /**
+  Can a statement that was logged as a statement change tables that it does
+  not name: through a view, a trigger or a stored function?
+*/
+bool Daemon::may_change_others(const std::vector<Token> &tokens) {
+  std::set<std::string> names;
+  for (const Token &token : tokens) {
+    if (!token.name || token.text.size() > NAME_LEN) continue;
+    names.insert(token.text);
+    /* names are stored so if lower_case_table_names is not 0 */
+    std::string lower = token.text;
+    for (char &c : lower)
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    names.insert(lower);
+  }
+  if (names.empty() || names.size() > 1000) return true;
+  std::string list;
+  for (const std::string &name : names)
+    list += (list.empty() ? "_utf8mb4 X'" : ", _utf8mb4 X'") + to_hex(name) +
+            "'";
+  std::vector<Result_row> rows;
+  Sql_error error;
+  const bool failed = exec_rows_on(
+      lock_thd,
+      "(SELECT 'view' FROM information_schema.tables WHERE table_type = "
+      "'VIEW' AND table_name IN (" + list + ") LIMIT 1) UNION ALL "
+      "(SELECT 'trigger' FROM information_schema.triggers WHERE "
+      "event_object_table IN (" + list + ") LIMIT 1) UNION ALL "
+      "(SELECT 'routine' FROM information_schema.routines WHERE "
+      "routine_name IN (" + list + ") AND routine_schema <> 'sys' LIMIT 1)",
+      &error, &rows);
+  thd->store_globals();
+  return failed || !rows.empty();
+}
+
+/**
   Statements in the binary log: the transaction boundaries, and statements
   that change tables without row events (DDL; DML of a session that logs in
   statement format).  The views of a tracked table that such a statement
@@ -3049,7 +3117,26 @@ void Daemon::process_query(Query_log_event *ev) {
     return;
   }
   if (w0 == "ROLLBACK") {
-    if (w1 != "TO") discard_transaction();
+    /* The binary log has the rows of a transaction that was rolled back,
+       or of a part of it, when it changed tables of an engine without
+       transactions: these keep the changes.  The views of all its tables
+       are refreshed. */
+    finish_jobs(0);
+    std::set<std::string> changed = trx.refresh_tables;
+    for (const auto &entry : trx.tables) changed.insert(entry.first);
+    if (w1 == "TO") {
+      for (const std::string &key : changed) trx.refresh_table(key);
+      return;
+    }
+    discard_transaction();
+    for (const std::string &key : changed) {
+      if (reader == nullptr)
+        batch.changes.refresh_table(key);
+      else
+        batch.changes.refresh_table(key, linfo.log_file_name,
+                                    reader->position());
+      batch.close = true;
+    }
     return;
   }
   if (w0 == "SAVEPOINT" || w0 == "RELEASE") return;
@@ -3126,10 +3213,22 @@ void Daemon::process_query(Query_log_event *ev) {
      statement names without a schema is of it */
   const std::string default_db =
       ev->db != nullptr ? std::string(ev->db, ev->db_len) : std::string();
+  const std::vector<Token> tokens = tokens_of(ev);
+  std::set<std::string> named;
   for (const auto &entry : tracked) {
     const Tracked_table &table = entry.second;
-    if (mentions_table(query, length, table.db, table.table, default_db) ||
-        (drop_schema && mentions(query, length, table.db))) {
+    if (mentions_table(tokens, table.db, table.table, default_db) ||
+        (drop_schema && mentions(tokens, table.db)))
+      named.insert(entry.first);
+  }
+  /* DML that names a view, a table with triggers or a stored function can
+     change every table */
+  const bool dml = w0 == "INSERT" || w0 == "UPDATE" || w0 == "DELETE" ||
+                   w0 == "REPLACE" || w0 == "LOAD" || w0 == "WITH" ||
+                   w0 == "SELECT" || w0 == "DO" || w0 == "CALL";
+  const bool unknown = dml && !tracked.empty() && may_change_others(tokens);
+  for (const auto &entry : tracked) {
+    if (unknown || named.count(entry.first)) {
       if (in_trx || reader == nullptr)
         target.refresh_table(entry.first);
       else
@@ -5314,7 +5413,7 @@ void Daemon::note_consumed(size_t view) {
 
 std::string Daemon::depends_mark() const {
   return std::to_string(batch.id) + ":" +
-         std::to_string(batch.changes.refresh_tables.size()) +
+         std::to_string(batch.changes.refresh_requests) +
          (batch.changes.refresh_all ? ":all" : "");
 }
 
