@@ -12,7 +12,7 @@ SET SESSION warp_lock_wait_timeout=1;
 BEGIN;
 SELECT id FROM t1 LOCK IN SHARE MODE;
 --disable_result_log
---error 0,ER_GET_ERRNO
+--error 0,ER_LOCK_WAIT_TIMEOUT
 SELECT id FROM t1 FOR UPDATE;
 --let $err = $mysql_errno
 --enable_result_log

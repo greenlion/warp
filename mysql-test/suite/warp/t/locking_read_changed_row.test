@@ -1,0 +1,46 @@
+--echo #
+--echo # A locking read that waits for a transaction that changes the row: the
+--echo # row is not returned as it was before.
+--echo #
+call mtr.add_suppression("WARP LOCKWAIT");
+--source include/count_sessions.inc
+CREATE TABLE t1 (id INT NOT NULL PRIMARY KEY, v INT) ENGINE=WARP;
+INSERT INTO t1 VALUES (1, 100), (2, 200);
+--connect (con1, localhost, root)
+--connection default
+--let $level = 2
+while ($level)
+{
+  --let $isolation = `SELECT ELT($level, 'READ COMMITTED', 'REPEATABLE READ')`
+  --echo # $isolation
+  --connection con1
+  eval SET SESSION TRANSACTION ISOLATION LEVEL $isolation;
+  BEGIN;
+  --connection default
+  BEGIN;
+  UPDATE t1 SET v = v + 10 WHERE id = 1;
+  --connection con1
+  --let $id = `SELECT CONNECTION_ID()`
+  --send SELECT v FROM t1 WHERE id = 1 FOR UPDATE
+  --connection default
+  --let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE id = $id AND info LIKE 'SELECT v FROM t1%'
+  --source include/wait_condition.inc
+  --sleep 0.5
+  COMMIT;
+  --connection con1
+  --error ER_LOCK_DEADLOCK
+  --reap
+  --echo # the transaction starts again
+  BEGIN;
+  SELECT v FROM t1 WHERE id = 1 FOR UPDATE;
+  UPDATE t1 SET v = v + 1 WHERE id = 1;
+  COMMIT;
+  --connection default
+  SELECT * FROM t1 ORDER BY id;
+  --dec $level
+}
+--connection con1
+--disconnect con1
+--connection default
+DROP TABLE t1;
+--source include/wait_until_count_sessions.inc

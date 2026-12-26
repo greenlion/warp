@@ -22,11 +22,11 @@ connection default;
 --disable_query_log
 SET SESSION warp_lock_wait_timeout=1;
 --disable_result_log
---error 0,ER_GET_ERRNO,ER_LOCK_WAIT_TIMEOUT
+--error 0,ER_LOCK_WAIT_TIMEOUT
 UPDATE t1 SET v=12 WHERE id=1;
 --enable_result_log
 --disable_result_log
---error 0,ER_GET_ERRNO,ER_LOCK_WAIT_TIMEOUT
+--error 0,ER_LOCK_WAIT_TIMEOUT
 DELETE FROM t1 WHERE id=2;
 --enable_result_log
 XA COMMIT 'review';

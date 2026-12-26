@@ -82,7 +82,7 @@ XA END 'l';
 XA PREPARE 'l';
 SET SESSION warp_lock_wait_timeout = 1;
 UPDATE t1 SET v = 31 WHERE id = 101;
-ERROR HY000: Got error 1205 - 'Unknown error 1205' from storage engine
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
 XA COMMIT 'l';
 UPDATE t1 SET v = 32 WHERE id = 101;
 SELECT id, v FROM t1 WHERE id = 101;

@@ -71,9 +71,9 @@ id	v
 SET SESSION warp_lock_wait_timeout = 1;
 # a row that is locked by the first transaction
 SELECT * FROM t1 WHERE id = 3 FOR UPDATE;
-ERROR HY000: Got error 1205 - 'Unknown error 1205' from storage engine
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
 SELECT * FROM t1 WHERE id = 3 LOCK IN SHARE MODE;
-ERROR HY000: Got error 1205 - 'Unknown error 1205' from storage engine
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
 # other rows are not locked
 SELECT * FROM t1 WHERE id = 4 FOR UPDATE;
 id	v

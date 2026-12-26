@@ -50,9 +50,9 @@ SELECT * FROM t1 WHERE id = 3 FOR UPDATE;
 connection other;
 SET SESSION warp_lock_wait_timeout = 1;
 --echo # a row that is locked by the first transaction
---error ER_GET_ERRNO
+--error ER_LOCK_WAIT_TIMEOUT
 SELECT * FROM t1 WHERE id = 3 FOR UPDATE;
---error ER_GET_ERRNO
+--error ER_LOCK_WAIT_TIMEOUT
 SELECT * FROM t1 WHERE id = 3 LOCK IN SHARE MODE;
 --echo # other rows are not locked
 SELECT * FROM t1 WHERE id = 4 FOR UPDATE;

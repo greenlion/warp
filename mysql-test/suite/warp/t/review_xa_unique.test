@@ -26,9 +26,9 @@ connection default;
 --disable_query_log
 SET SESSION warp_lock_wait_timeout=1;
 --disable_result_log
---error 0,ER_GET_ERRNO,ER_LOCK_WAIT_TIMEOUT,ER_DUP_ENTRY
+--error 0,ER_LOCK_WAIT_TIMEOUT,ER_DUP_ENTRY
 INSERT INTO t1 VALUES (5,51);
---error 0,ER_GET_ERRNO,ER_LOCK_WAIT_TIMEOUT,ER_DUP_ENTRY
+--error 0,ER_LOCK_WAIT_TIMEOUT,ER_DUP_ENTRY
 INSERT INTO t2 VALUES (7,71);
 --enable_result_log
 XA COMMIT 'commit_me';

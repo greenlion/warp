@@ -2157,6 +2157,18 @@ int ha_warp::write_row_impl(uchar *buf) {
    (a duplicate key, or a lost update without one).  WARP cannot find the
    new version for the server to check the WHERE clause against again, so
    the transaction is rolled back, as for a deadlock, and can be retried. */
+/* The error of the handler for a lock that create_lock did not give.  The
+   transaction of a deadlock is rolled back whole: the others wait until its
+   locks are gone. */
+static int warp_key_lock_error(int lock_taken) {
+  if(lock_taken == LOCK_DEADLOCK) {
+    if(current_thd != nullptr) thd_mark_transaction_to_rollback(current_thd, true);
+    return HA_ERR_LOCK_DEADLOCK;
+  }
+  if(lock_taken == ER_LOCK_ABORTED) return HA_ERR_QUERY_INTERRUPTED;
+  return HA_ERR_LOCK_WAIT_TIMEOUT;
+}
+
 bool ha_warp::row_replaced_while_locking(uint64_t rowid, warp_trx *trx) {
   bool replaced = warp_state->delete_bitmap->is_set(rowid);
   if(!replaced) {
@@ -2198,7 +2210,7 @@ int ha_warp::update_row(const uchar *old_data, uchar *new_data) {
   int lock_taken = warp_state->create_lock(current_rowid, current_trx, LOCK_EX);
   /* if deadlock or lock timeout return the error*/
   if(lock_taken != LOCK_EX) {
-    DBUG_RETURN(lock_taken);
+    DBUG_RETURN(warp_key_lock_error(lock_taken));
   }
   if(row_replaced_while_locking(current_rowid, current_trx)) {
     DBUG_RETURN(HA_ERR_LOCK_DEADLOCK);
@@ -2267,7 +2279,7 @@ int ha_warp::delete_row(const uchar *buf) {
   int lock_taken = warp_state->create_lock(current_rowid, current_trx, LOCK_EX);
   /* if deadlock or lock timeout return the error*/
   if(lock_taken != LOCK_EX) {
-    DBUG_RETURN(lock_taken);
+    DBUG_RETURN(warp_key_lock_error(lock_taken));
   }
   if(row_replaced_while_locking(current_rowid, current_trx)) {
     DBUG_RETURN(HA_ERR_LOCK_DEADLOCK);
@@ -4825,15 +4837,21 @@ fetch_again:
   
     if( lock_taken != LOCK_SH && lock_taken != WRITE_INTENTION ) {
         // some sort of error happened like DEADLOCK or LOCK_WAIT_TIMEOUt
-      DBUG_RETURN(lock_taken);
+      DBUG_RETURN(warp_key_lock_error(lock_taken));
     }
   } else {
     if( lock_for_update ) {
       lock_taken = warp_state->create_lock(current_rowid, current_trx, WRITE_INTENTION);
       if( lock_taken != WRITE_INTENTION ) {
-        DBUG_RETURN(lock_taken);
+        DBUG_RETURN(warp_key_lock_error(lock_taken));
       }
     }  
+  }
+  /* the transaction that had the lock may have replaced or deleted the row:
+     what was read is not the row that is locked now (see update_row) */
+  if((lock_in_share_mode || lock_for_update) &&
+     row_replaced_while_locking(current_rowid, current_trx)) {
+    DBUG_RETURN(HA_ERR_LOCK_DEADLOCK);
   }
   DBUG_RETURN(find_current_row(buf, cursor));
 }
@@ -5533,10 +5551,6 @@ uint64_t ha_warp::unique_key_lock(uint key_nr, const uchar *record) const {
   return (1ULL << 63) | h;
 }
 
-static int warp_key_lock_error(int lock_taken) {
-  if(lock_taken == LOCK_DEADLOCK) return HA_ERR_LOCK_DEADLOCK;
-  return HA_ERR_LOCK_WAIT_TIMEOUT;
-}
 
 int ha_warp::lock_unique_keys(const uchar *record) {
   auto current_trx = warp_get_trx(warp_hton, table->in_use);
