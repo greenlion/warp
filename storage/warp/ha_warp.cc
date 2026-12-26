@@ -7216,8 +7216,10 @@ static bool warp_quote_string_const(const Item *item, const CHARSET_INFO *cs,
    example) MySQL has to do it. */
 static bool warp_string_column_pushable(Item_func *func, const Field *fld) {
   const enum_field_types rt = fld->real_type();
+  /* the strings of an ENUM are compared with a string like those of a
+     VARCHAR, not by their position in the list */
   if(rt != MYSQL_TYPE_VARCHAR && rt != MYSQL_TYPE_STRING &&
-     rt != MYSQL_TYPE_VAR_STRING) {
+     rt != MYSQL_TYPE_VAR_STRING && rt != MYSQL_TYPE_ENUM) {
     return false;
   }
   if(!warp_string_column_supported(fld)) {
@@ -8406,17 +8408,23 @@ int ha_warp::append_column_filter(const Item *cond,
 
     /* An ENUM column is stored as a dictionary coded string.  MySQL compares
        it with a number by the position of the value in the list, so only
-       the equality with a string, which warp_string_eq_pushable checks,
-       is evaluated by FastBit. */
+       the comparisons with strings (=, <, <=, >, >=, BETWEEN and IN) are
+       evaluated by FastBit. */
     if(!is_is_null && !is_isnot_null) {
       for (uint i = 0; i < tmp->arg_count; ++i) {
         if(arg[i]->type() == Item::Type::FIELD_ITEM &&
            down_cast<Item_field *>(arg[i])->field->real_type() ==
-               MYSQL_TYPE_ENUM &&
-           !(is_eq && tmp->arg_count == 2 &&
-             (arg[0]->type() == Item::Type::STRING_ITEM ||
-              arg[1]->type() == Item::Type::STRING_ITEM))) {
-          return 0;
+               MYSQL_TYPE_ENUM) {
+          std::string enum_condition;
+          const bool pushed =
+              is_in ? warp_push_string_in(tmp, arg, enum_condition)
+                    : (is_between || is_eq || op == " < " || op == " <= " ||
+                       op == " > " || op == " >= ") &&
+                          warp_push_string_compare(tmp, arg, is_between, op,
+                                                   enum_condition);
+          if(!pushed) return 0;
+          where_clause += enum_condition;
+          return 1;
         }
       }
     }

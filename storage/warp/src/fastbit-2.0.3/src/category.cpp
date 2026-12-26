@@ -699,6 +699,14 @@ int ibis::category::setDictionary(const ibis::dictionary &sup) {
     return ierr;
 } // ibis::category::setDictionary
 
+// The spaces at the end of a string do not matter (see
+// ibis::util::padSpaceCompare), the strings of the dictionary have none.
+static std::string withoutPadding(const char* str) {
+    std::string ret(str != 0 ? str : "");
+    ret.erase(ret.find_last_not_of(' ') + 1);
+    return ret;
+} // withoutPadding
+
 /// Find rows with the exact string as the argument.
 long ibis::category::stringSearch(const char* str,
                                   ibis::bitvector& hits) const {
@@ -720,7 +728,7 @@ long ibis::category::stringSearch(const char* str,
     }
     ibis::util::timer mytimer(evt.c_str(), 4);
     prepareMembers();
-    uint32_t ind = dic[str];
+    uint32_t ind = dic[withoutPadding(str).c_str()];
     if (ind < dic.size()) { // found it in the dictionary
         indexLock lock(this, evt.c_str());
         if (idx != 0) {
@@ -755,7 +763,7 @@ long ibis::category::stringSearch(const char* str,
 long ibis::category::stringSearch(const char* str) const {
     long ret;
     prepareMembers();
-    uint32_t ind = dic[str];
+    uint32_t ind = dic[withoutPadding(str).c_str()];
     if (ind < dic.size()) { // found it
         indexLock lock(this, "category::stringSearch");
         if (idx != 0) {
@@ -837,7 +845,7 @@ double ibis::category::estimateCost(const ibis::qString& qstr) const {
         return static_cast<double>(thePart->nRows()) * sizeof(uint32_t);
     const char* str = (stricmp(qstr.leftString(), m_name.c_str()) == 0 ?
                        qstr.rightString() : qstr.leftString());
-    uint32_t ind = dic[str];
+    uint32_t ind = dic[withoutPadding(str).c_str()];
     if (ind < dic.size()) {
         indexLock lock(this, "category::estimateCost");
         if (idx != 0) {
@@ -864,7 +872,7 @@ double ibis::category::estimateCost(const ibis::qAnyString& qstr) const {
         std::vector<uint32_t> inds;
         inds.reserve(strs.size());
         for (unsigned j = 0; j < strs.size(); ++ j) {
-            uint32_t jnd = dic[strs[j].c_str()];
+            uint32_t jnd = dic[withoutPadding(strs[j].c_str()).c_str()];
             if (jnd < dic.size())
                 inds.push_back(jnd);
         }
@@ -900,7 +908,7 @@ long ibis::category::stringSearch(const std::vector<std::string>& strs,
     inds.reserve(strs.size());
     for (std::vector<std::string>::const_iterator it = strs.begin();
          it != strs.end(); ++ it) {
-        uint32_t ind = dic[(*it).c_str()];
+        uint32_t ind = dic[withoutPadding((*it).c_str()).c_str()];
         if (ind < dic.size())
             inds.push_back(ind);
     }
@@ -952,7 +960,7 @@ long ibis::category::stringSearch(const std::vector<std::string>& strs) const {
         inds.reserve(strs.size());
         for (std::vector<std::string>::const_iterator it = strs.begin();
              it != strs.end(); ++ it) {
-            uint32_t ind = dic[(*it).c_str()];
+            uint32_t ind = dic[withoutPadding((*it).c_str()).c_str()];
             if (ind < dic.size())
                 inds.push_back(ind);
         }

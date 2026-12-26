@@ -1,0 +1,95 @@
+--echo #
+--echo # Conditions on ENUM columns that FastBit evaluates with the dictionary
+--echo # and the bitmaps, and the parallel aggregation by ENUM columns.  The
+--echo # results are compared with InnoDB.  The lists are not in the order of
+--echo # the strings.
+--echo #
+SET NAMES utf8mb4;
+call mtr.add_suppression("MY-015655");
+SET SESSION warp_partition_max_rows = 64000;
+SET SESSION cte_max_recursion_depth = 1000000;
+SET SESSION warp_parallel_min_rows = 1000;
+CREATE TABLE w (
+  id INT NOT NULL,
+  a ENUM('EUROPE', 'ASIA', 'b', 'AMERICA', 'B', 'MIDDLE EAST', 'a', 'AFRICA') COLLATE utf8mb4_bin,
+  n ENUM('y', 'x', 'z') COLLATE utf8mb4_bin NOT NULL,
+  ci ENUM('Müller', 'strasse', 'Zug', 'apfel') COLLATE utf8mb4_0900_ai_ci,
+  g ENUM('zz', 'Yy', 'xx') COLLATE utf8mb4_general_ci,
+  e ENUM('q', '', 'p') COLLATE utf8mb4_bin,
+  v INT, s VARCHAR(10) COLLATE utf8mb4_bin
+) ENGINE=WARP;
+INSERT INTO w WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 150000)
+  SELECT i, IF(i % 11 = 0, NULL, 1 + i * 7 % 8), 1 + i % 3, IF(i % 13 = 0, NULL, 1 + i * 3 % 4), 1 + i % 3,
+    IF(i % 5 = 0, NULL, 1 + i % 3), i * 31 % 1000, CONCAT('s', i % 20) FROM n;
+CREATE TABLE i LIKE w;
+ALTER TABLE i ENGINE=InnoDB;
+INSERT INTO i SELECT * FROM w;
+CREATE TABLE conds (n INT AUTO_INCREMENT PRIMARY KEY, c VARCHAR(200)) COLLATE utf8mb4_bin;
+INSERT INTO conds (c) VALUES
+ ("a = 'ASIA'"),("a = 'ASIA  '"),("a = 'asia'"),("a = 'none'"),("a > 'ASIA'"),("a >= 'ASIA'"),("a < 'B'"),("a <= 'B'"),("'B' < a"),
+ ("a BETWEEN 'AMERICA' AND 'EUROPE'"),("a NOT BETWEEN 'AMERICA' AND 'EUROPE'"),("a BETWEEN 'a' AND 'b'"),("a IN ('ASIA', 'b', 'none')"),
+ ("a NOT IN ('ASIA', 'b')"),("a <> 'ASIA'"),("a LIKE 'A%'"),("a IS NULL"),("a IS NULL OR a = 'b'"),("a = 2"),("a > 3"),("a IN (1, 2)"),
+ ("a BETWEEN 2 AND 4"),("a + 0 = 2"),("NOT (a > 'ASIA')"),("a = 'ASIA' OR a = 'EUROPE'"),
+ ("n = 'x'"),("n > 'x'"),("n <> 'x'"),("n BETWEEN 'x' AND 'y'"),
+ ("ci = 'MULLER'"),("ci = 'STRASSE'"),("ci > 'b'"),("ci BETWEEN 'A' AND 'N'"),("ci IN ('ZUG', 'Apfel')"),("ci < 'M'"),
+ ("g = 'YY'"),("g > 'XX'"),("g IN ('ZZ', 'q')"),("e = ''"),("e > ''"),("e BETWEEN '' AND 'p'"),("e IN ('', 'q')"),
+ ("a > 'ASIA' AND n = 'x' AND v < 500"),("a = s"),("a = n");
+CREATE TABLE qs (n INT AUTO_INCREMENT PRIMARY KEY, c VARCHAR(300)) COLLATE utf8mb4_bin;
+INSERT INTO qs (c) VALUES
+ ("SELECT a, COUNT(*), SUM(v) FROM T GROUP BY a ORDER BY a"),("SELECT a, n, COUNT(*), SUM(v) FROM T WHERE a > 'ASIA' GROUP BY a, n ORDER BY a, n"),
+ ("SELECT n, a + 0, SUM(v) FROM T GROUP BY n, a ORDER BY n DESC, a DESC"),("SELECT ci, g, SUM(v), AVG(v) FROM T GROUP BY ci, g ORDER BY ci, g"),
+ ("SELECT e, COUNT(e), COUNT(*) FROM T GROUP BY e ORDER BY e"),("SELECT n, MIN(a), MAX(a) FROM T GROUP BY n ORDER BY n"),
+ ("SELECT MIN(a), MAX(a), MIN(ci), MAX(ci) FROM T"),("SELECT n, COUNT(DISTINCT a) FROM T GROUP BY n ORDER BY n"),
+ ("SELECT n, SUM(a) FROM T GROUP BY n ORDER BY n"),("SELECT a, SUM(v) s1 FROM T GROUP BY a HAVING s1 > 1000 ORDER BY a"),
+ ("SELECT a, s, SUM(v) FROM T WHERE a IN ('b', 'B') GROUP BY a, s ORDER BY a, s"),("SELECT COUNT(a), COUNT(n) FROM T"),
+ ("SELECT id % 3 * 200 + 100 k, COUNT(DISTINCT v) FROM T GROUP BY k ORDER BY k"),("SELECT v, COUNT(DISTINCT a) FROM T GROUP BY v ORDER BY v"),
+ ("SELECT v, COUNT(DISTINCT s) FROM T GROUP BY v ORDER BY v DESC"),("SELECT v, COUNT(DISTINCT s), SUM(id) FROM T GROUP BY v ORDER BY v DESC"),
+ ("SELECT s, COUNT(DISTINCT v) FROM T GROUP BY s ORDER BY s DESC"),("SELECT v, COUNT(DISTINCT s) c1 FROM T GROUP BY v ORDER BY c1, v"),
+ ("SELECT v, COUNT(DISTINCT a) c1, SUM(id) FROM T GROUP BY v ORDER BY c1 DESC, v"),("SELECT n, a, COUNT(DISTINCT v) c1 FROM T GROUP BY n, a ORDER BY c1, n, a"),
+ ("SELECT v, n, COUNT(DISTINCT s) c1 FROM T WHERE n = 'x' GROUP BY v, n ORDER BY c1, v"),("SELECT n, COUNT(DISTINCT s) c1 FROM T WHERE n = 'x' GROUP BY n ORDER BY c1"),
+ ("SELECT v, COUNT(DISTINCT s) c1 FROM T GROUP BY v HAVING c1 > 0 ORDER BY SUM(id), v"),("SELECT DISTINCT COUNT(DISTINCT s) c1 FROM T GROUP BY v ORDER BY c1"),
+ ("SELECT CONCAT(a, '-', n) c1, SUM(v) FROM T GROUP BY a, n ORDER BY c1 COLLATE utf8mb4_bin, SUM(v)");
+DELIMITER |;
+CREATE PROCEDURE check_all()
+BEGIN
+  DECLARE done INT DEFAULT 0; DECLARE v_c TEXT;
+  DECLARE wrong INT DEFAULT 0; DECLARE checked INT DEFAULT 0;
+  DECLARE cur CURSOR FOR SELECT CONCAT('SELECT COUNT(*), IFNULL(SUM(id), 0) FROM T WHERE ', c) FROM conds UNION ALL SELECT c FROM qs;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+  OPEN cur;
+  l: LOOP
+    FETCH cur INTO v_c;
+    IF done THEN LEAVE l; END IF;
+    SET @q = CONCAT('CREATE TEMPORARY TABLE rw ENGINE=InnoDB AS SELECT ROW_NUMBER() OVER () rn, x.* FROM (', REPLACE(v_c, ' FROM T', ' FROM w'), ' LIMIT 100000) x');
+    PREPARE p FROM @q; EXECUTE p;
+    SET @q = CONCAT('CREATE TEMPORARY TABLE ri ENGINE=InnoDB AS SELECT ROW_NUMBER() OVER () rn, x.* FROM (', REPLACE(v_c, ' FROM T', ' FROM i'), ' LIMIT 100000) x');
+    PREPARE p FROM @q; EXECUTE p;
+    SET @d = (SELECT COUNT(*) FROM (TABLE rw EXCEPT ALL TABLE ri) t);
+    SET @m = (SELECT COUNT(*) FROM rw);
+    SET @m2 = (SELECT COUNT(*) FROM ri);
+    SET checked = checked + 1;
+    IF @d <> 0 OR @m <> @m2 THEN SET wrong = wrong + 1; SELECT v_c, @d AS different, @m AS warp_rows, @m2 AS innodb_rows; END IF;
+    DROP TEMPORARY TABLE rw, ri;
+  END LOOP;
+  SELECT checked, wrong;
+END|
+DELIMITER ;|
+CALL check_all();
+CALL check_all();
+--echo # what the engine evaluates
+--replace_regex /cost=[^)]*/x/
+EXPLAIN FORMAT=TREE SELECT a, SUM(v) FROM w WHERE a BETWEEN 'AMERICA' AND 'EUROPE' GROUP BY a;
+--replace_regex /cost=[^)]*/x/
+EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM w WHERE ci IN ('ZUG', 'Apfel') AND n > 'x';
+--echo # changed data
+INSERT INTO w SELECT id + 200000, 'b', 'z', 'Zug', 'xx', '', 1, 'new' FROM w WHERE id <= 5000;
+INSERT INTO i SELECT id + 200000, 'b', 'z', 'Zug', 'xx', '', 1, 'new' FROM i WHERE id <= 5000;
+UPDATE w SET a = 'AFRICA' WHERE a = 'EUROPE' AND v < 100;
+UPDATE i SET a = 'AFRICA' WHERE a = 'EUROPE' AND v < 100;
+DELETE FROM w WHERE a = 'ASIA' AND n = 'x';
+DELETE FROM i WHERE a = 'ASIA' AND n = 'x';
+CALL check_all();
+OPTIMIZE TABLE w;
+CALL check_all();
+DROP PROCEDURE check_all;
+DROP TABLE w, i, conds, qs;
