@@ -667,6 +667,9 @@ public:
   enum_field_types fact_column_type;
   enum_field_types dim_column_type;
   std::mutex mtx;
+  /* the row numbers of the dimension table that have the same key as an
+     earlier row, by the number of the earlier row */
+  std::unordered_map<uint64_t, std::vector<uint64_t>> same_key;
 
   warp_filter_info(std::string fact_column, std::string dim_alias, std::string dim_column) {
     this->fact_column = fact_column;
@@ -679,7 +682,9 @@ public:
   */
   
   void add_matching_rownum(uint64_t rownum) {
-    dim_rownums.insert(rownum);
+    if(!dim_rownums.insert(rownum).second) return;
+    const auto it = same_key.find(rownum);
+    if(it != same_key.end()) dim_rownums.insert(it->second.begin(), it->second.end());
   }
 
   std::set<uint64_t>* get_rownums() {

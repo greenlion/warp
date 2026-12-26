@@ -481,29 +481,37 @@ struct warp_star_agg {
   /* the next row of the result, a nil pointer after the last one */
   const warp_star_result_row *next_row();
   bool computed = false;
+  const warp_star_result_row *current = nullptr;   // the row that MySQL is aggregating
+  void set_current(const warp_star_result_row *row);
 
   ~warp_star_agg();
 };
 
-/* The row of the engine that MySQL is aggregating, for warp_star_count. */
-static thread_local warp_star_agg *warp_star_now_plan = nullptr;
-static thread_local const warp_star_result_row *warp_star_now_row = nullptr;
+/* The aggregations that have a row that MySQL is aggregating, for
+   warp_star_count: more than one if a subquery is evaluated between the rows of
+   the outer query. */
+static thread_local std::vector<warp_star_agg *> warp_star_now;
 
-inline warp_star_agg::~warp_star_agg() {
-  if(warp_star_now_plan == this) {
-    warp_star_now_plan = nullptr;
-    warp_star_now_row = nullptr;
+inline void warp_star_agg::set_current(const warp_star_result_row *row) {
+  if((current == nullptr) != (row == nullptr)) {
+    if(row != nullptr) {
+      warp_star_now.push_back(this);
+    } else {
+      warp_star_now.erase(std::remove(warp_star_now.begin(), warp_star_now.end(), this), warp_star_now.end());
+    }
   }
+  current = row;
 }
 
+inline warp_star_agg::~warp_star_agg() { set_current(nullptr); }
+
 static bool warp_star_count_of(const Item *item, longlong *count) {
-  if(warp_star_now_plan == nullptr || warp_star_now_row == nullptr) {
-    return false;
-  }
-  for(size_t m = 0; m < warp_star_now_plan->sums.size(); ++m) {
-    if(warp_star_now_plan->sums[m].item == item) {
-      *count = (longlong)warp_star_now_row->counts[m];
-      return true;
+  for(const warp_star_agg *plan : warp_star_now) {
+    for(size_t m = 0; m < plan->sums.size(); ++m) {
+      if(plan->sums[m].item == item) {
+        *count = (longlong)plan->current->counts[m];
+        return true;
+      }
     }
   }
   return false;
@@ -532,7 +540,9 @@ class warp_star_count final : public Item_sum_count {
  protected:
   bool add() override {
     longlong n;
+    /* a prepared statement that is executed again, without the engine */
     if(!warp_star_count_of(this, &n)) {
+      if(aggr->arg_is_null(false)) return false;
       n = 1;
     }
     this->*warp_star_count_member(warp_star_count_tag()) += n;
@@ -2457,6 +2467,7 @@ static void warp_star_number_dcols(warp_star_agg &plan, const std::vector<ibis::
 /* Computes the groups.  Returns false and sets *error if it can not. */
 static bool warp_star_execute(warp_star_agg &plan, std::string *error) {
   THD *thd = plan.thd;
+  plan.set_current(nullptr);
   plan.rows.clear();
   plan.pos = 0;
 
@@ -2747,8 +2758,7 @@ int ha_warp::star_agg_next(uchar *) {
   }
   const warp_star_result_row *next = plan.next_row();
   if(next == nullptr) {
-    warp_star_now_plan = nullptr;
-    warp_star_now_row = nullptr;
+    plan.set_current(nullptr);
     return HA_ERR_END_OF_FILE;
   }
   const warp_star_result_row &row = *next;
@@ -2809,8 +2819,7 @@ int ha_warp::star_agg_next(uchar *) {
         break;  // warp_star_count adds the count of the row
     }
   }
-  warp_star_now_plan = &plan;
-  warp_star_now_row = &row;
+  plan.set_current(&row);
   return 0;
 }
 

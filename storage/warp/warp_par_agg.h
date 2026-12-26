@@ -91,7 +91,8 @@ struct warp_pa_op {
 /* An operation of a general program (warp_pa_expr.h): the values may be NULL, and
    integers, decimals and floating point numbers are mixed */
 static const int WARP_PA_STACK = 32;
-enum { WARP_PA_BIGINT_OVERFLOW = 1, WARP_PA_DOUBLE_OVERFLOW = 2, WARP_PA_DIVIDED_BY_ZERO = 4 };
+enum { WARP_PA_BIGINT_OVERFLOW = 1, WARP_PA_DOUBLE_OVERFLOW = 2, WARP_PA_DIVIDED_BY_ZERO = 4,
+       WARP_PA_DECIMAL_OVERFLOW = 8 };
 struct warp_pa_gop {
   enum Kind { EQ, NE, LT, LE, GT, GE, ADD, SUB, MUL, DIV, MOD, COLUMN, CONSTANT, CALC, STRING, TRUTH, NOT, ISNULL,
               AND, OR, SELECT, COALESCE } kind = CONSTANT;
@@ -173,6 +174,7 @@ struct warp_pa_prog {
   std::vector<warp_pa_gop> gops;
   std::vector<int> calcs;      // calculated values the program reads
   bool wide = false;           // the sum of the values is kept in two parts
+  bool checked = false;        // a value may not fit in 128 bits
   int scale = 0;               // integer program: the scale of the result
   std::vector<warp_pa_op> ops;
   std::vector<int> cols;       // columns the program reads (positions in warp_pa_plan::cols)
@@ -187,6 +189,20 @@ class warp_pa_string : public Item_string {
     str_value.copy(value.data(), value.size(), str_value.charset());
     null_value = is_null;
   }
+};
+
+/* A constant that holds a decimal of the engine.  The value of Item_decimal is
+   never NULL: MIN and MAX read their argument with val_decimal and took the
+   value of a group without values as 0. */
+class warp_pa_decimal : public Item_decimal {
+ public:
+  warp_pa_decimal() : Item_decimal((longlong)0, false) { set_nullable(true); }
+  my_decimal *val_decimal(my_decimal *value) override {
+    return null_value ? nullptr : Item_decimal::val_decimal(value);
+  }
+  String *val_str(String *str) override { return null_value ? nullptr : Item_decimal::val_str(str); }
+  double val_real() override { return null_value ? 0.0 : Item_decimal::val_real(); }
+  longlong val_int() override { return null_value ? 0 : Item_decimal::val_int(); }
 };
 
 /* one aggregate of the query */
@@ -205,7 +221,7 @@ struct warp_pa_agg {
   Item_field *temporal_holder = nullptr;   // MIN, MAX of dates and times
   Field *temporal_field = nullptr;
   /* the constants that replace the argument */
-  Item_decimal *dec_holder = nullptr;
+  warp_pa_decimal *dec_holder = nullptr;
   Item_int *int_holder = nullptr;
   Item_float *real_holder = nullptr;
   warp_pa_string *str_holder = nullptr;
@@ -222,6 +238,7 @@ struct warp_pa_state {
   warp_i128 fval = 0;          // MIN, MAX of a split decimal: the fraction
   double dval = 0;
   std::string sval;            // MIN, MAX of a string: the string
+  bool overflow = false;       // the sum of a decimal does not fit
 };
 
 /* a value of a column of the group (or of the DISTINCT columns) */
@@ -285,7 +302,6 @@ struct warp_pa_plan {
   bool adjacent = false;
   std::string where;                    // the conditions that were pushed down
   std::vector<uint> where_fields;
-  std::atomic<bool> overflow{false};
 
   /* The keys of another table (see warp_try_semi_keys): only the rows whose
      column has one of them are grouped.  A bit per value from semi_min. */
@@ -307,32 +323,39 @@ struct warp_pa_plan {
   std::vector<warp_pa_out> outs;       // the columns of the tables of the join that the groups write
   size_t pos = 0;
   bool computed = false;
+  const warp_pa_group *current = nullptr;   // the group that MySQL is aggregating
+  /* makes the group the current one, or none */
+  void set_current(const warp_pa_group *group);
   /* NULL when the rows of the group have no value: the aggregates of the row being returned */
   ~warp_pa_plan();
 };
 
-/* The row of the engine that MySQL is aggregating, for the classes of COUNT and
-   AVG */
-static thread_local warp_pa_plan *warp_pa_now_plan = nullptr;
-static thread_local const warp_pa_group *warp_pa_now_group = nullptr;
+/* The plans that have a row that MySQL is aggregating, for the classes of COUNT
+   and AVG.  There is more than one if a subquery is evaluated between the rows
+   of the outer query. */
+static thread_local std::vector<warp_pa_plan *> warp_pa_now;
 
-inline warp_pa_plan::~warp_pa_plan() {
-  if(warp_pa_now_plan == this) {
-    warp_pa_now_plan = nullptr;
-    warp_pa_now_group = nullptr;
+inline void warp_pa_plan::set_current(const warp_pa_group *group) {
+  if((current == nullptr) != (group == nullptr)) {
+    if(group != nullptr) {
+      warp_pa_now.push_back(this);
+    } else {
+      warp_pa_now.erase(std::remove(warp_pa_now.begin(), warp_pa_now.end(), this), warp_pa_now.end());
+    }
   }
+  current = group;
 }
 
+inline warp_pa_plan::~warp_pa_plan() { set_current(nullptr); }
+
 static bool warp_pa_count_of(const Item *item, longlong *count) {
-  if(warp_pa_now_plan == nullptr || warp_pa_now_group == nullptr) {
-    return false;
-  }
-  for(size_t m = 0; m < warp_pa_now_plan->aggs.size(); ++m) {
-    if(warp_pa_now_plan->aggs[m].item == item) {
-      const warp_pa_agg &agg = warp_pa_now_plan->aggs[m];
-      const warp_pa_state &st = warp_pa_now_group->states[m];
-      *count = (longlong)(agg.kind == warp_pa_agg::COUNT_ALL ? warp_pa_now_group->rows : st.count);
-      return true;
+  for(const warp_pa_plan *plan : warp_pa_now) {
+    for(size_t m = 0; m < plan->aggs.size(); ++m) {
+      const warp_pa_agg &agg = plan->aggs[m];
+      if(agg.item == item) {
+        *count = (longlong)(agg.kind == warp_pa_agg::COUNT_ALL ? plan->current->rows : plan->current->states[m].count);
+        return true;
+      }
     }
   }
   return false;
@@ -357,7 +380,9 @@ class warp_pa_count final : public Item_sum_count {
  protected:
   bool add() override {
     longlong n;
+    /* a prepared statement that is executed again, without the engine */
     if(!warp_pa_count_of(this, &n)) {
+      if(aggr->arg_is_null(false)) return false;
       n = 1;
     }
     this->*warp_pa_count_member(warp_pa_count_tag()) += n;
@@ -600,9 +625,30 @@ static bool warp_pa_is_real(Item *item) {
   return false;
 }
 
+/* The largest absolute value of a column, as an integer with its scale */
+static long double warp_pa_column_bound(const Field *field) {
+  switch(field->real_type()) {
+    case MYSQL_TYPE_NEWDECIMAL:
+      return powl(10.0L, down_cast<const Field_new_decimal *>(field)->precision);
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
+    case MYSQL_TYPE_LONG:
+    case MYSQL_TYPE_LONGLONG:
+      return ldexpl(1.0L, 8 * field->pack_length() - (field->is_flag_set(UNSIGNED_FLAG) ? 0 : 1));
+    default:
+      return 0x1p63L;
+  }
+}
+static const long double WARP_PA_VALUE_BOUND = 1e38L;   // of a value in a warp_i128
+static const long double WARP_PA_SUM_BOUND = 1e28L;     // the sum of 10^10 of them fits too
+static const long double WARP_PA_DECIMAL_BOUND = 1e65L; // of a decimal of MySQL: up to it the values are checked
+
 /* The program of a numeric expression: columns of the table, constants, + - *.
-   Returns the scale of the integer program or the kind of the real one. */
-static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, int *scale) {
+   Returns the scale of the integer program or the kind of the real one, and a
+   bound of the absolute values.  An expression that may be out of range, for
+   MySQL (BIGINT) or in 128 bits, is left to the general program. */
+static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, int *scale, long double *bound) {
   if(item->type() == Item::FIELD_ITEM) {
     Field *field = down_cast<Item_field *>(item)->field;
     if(field == nullptr || field->table != plan->table) {
@@ -623,6 +669,7 @@ static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, 
       prog->cols.push_back(slot);
     }
     *scale = plan->cols[slot].kind == PA_DEC ? plan->cols[slot].scale : 0;
+    *bound = warp_pa_column_bound(field);
     return true;
   }
   if(item->type() == Item::INT_ITEM || item->type() == Item::DECIMAL_ITEM || item->type() == Item::REAL_ITEM) {
@@ -657,6 +704,7 @@ static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, 
     } else {
       return warp_pa_no(__LINE__);
     }
+    *bound = fabsl((long double)op.value);
     prog->ops.push_back(op);
     return true;
   }
@@ -674,7 +722,9 @@ static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, 
         return warp_pa_no(__LINE__);
       }
       int sa = 0, sb = 0;
-      if(!warp_pa_compile(func->arguments()[0], plan, prog, &sa) || !warp_pa_compile(divisor, plan, prog, &sb)) {
+      long double ba = 0, bb = 0;
+      if(!warp_pa_compile(func->arguments()[0], plan, prog, &sa, &ba) ||
+         !warp_pa_compile(divisor, plan, prog, &sb, &bb)) {
         return false;
       }
       warp_pa_op &constant = prog->ops.back();
@@ -689,6 +739,9 @@ static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, 
         return warp_pa_no(__LINE__);
       }
       constant.value = power / constant.value;
+      *bound = ba * fabsl((long double)constant.value);
+      if(*bound > WARP_PA_VALUE_BOUND) prog->checked = true;
+      if(*bound > WARP_PA_DECIMAL_BOUND) return warp_pa_no(__LINE__);
       warp_pa_op op;
       op.kind = warp_pa_op::MUL;
       prog->ops.push_back(op);
@@ -709,8 +762,9 @@ static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, 
       return warp_pa_no(__LINE__);   // a negative result is an error: a general program checks it
     }
     int sa = 0, sb = 0;
-    if(!warp_pa_compile(func->arguments()[0], plan, prog, &sa) ||
-       !warp_pa_compile(func->arguments()[1], plan, prog, &sb)) {
+    long double ba = 0, bb = 0;
+    if(!warp_pa_compile(func->arguments()[0], plan, prog, &sa, &ba) ||
+       !warp_pa_compile(func->arguments()[1], plan, prog, &sb, &bb)) {
       return false;
     }
     warp_pa_op op;
@@ -718,12 +772,16 @@ static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, 
     if(!prog->real) {
       if(kind == warp_pa_op::MUL) {
         *scale = sa + sb;
+        *bound = ba * bb;
       } else {
         *scale = std::max(sa, sb);
         op.shift_a = *scale - sa;
         op.shift_b = *scale - sb;
+        *bound = ba * powl(10.0L, op.shift_a) + bb * powl(10.0L, op.shift_b);
       }
       if(*scale > 30) return warp_pa_no(__LINE__);
+      if(*bound > WARP_PA_VALUE_BOUND) prog->checked = true;
+      if(*bound > (func->result_type() == INT_RESULT ? 0x1p63L - 1 : WARP_PA_DECIMAL_BOUND)) return warp_pa_no(__LINE__);
     }
     prog->ops.push_back(op);
     return true;
@@ -733,6 +791,10 @@ static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, 
 
 static std::string warp_pa_decimal_text(warp_i128 value, int scale);
 struct warp_pa_loaded;
+
+/* the digits of the integer part of a decimal: the sum of many of them has to fit
+   in 128 bits too */
+static const int WARP_PA_WHOLE_DIGITS = 27;
 
 /* the integer part and the fraction of a decimal */
 static bool warp_pa_split_decimal(const my_decimal *dec, warp_i128 *whole, warp_i128 *part) {
@@ -753,7 +815,7 @@ static bool warp_pa_split_decimal(const my_decimal *dec, warp_i128 *whole, warp_
     else if(ch < '0' || ch > '9') continue;
     else if(digits < 0) {
       w = w * 10 + (ch - '0');
-      if(w != 0 && ++before > 27) return false;   // the sum of many of them has to fit too
+      if(w != 0 && ++before > WARP_PA_WHOLE_DIGITS) return false;
     } else if(digits < WARP_PA_PART_SCALE) {
       f = f * 10 + (ch - '0');
       ++digits;
@@ -770,10 +832,12 @@ static bool warp_pa_split_decimal(const my_decimal *dec, warp_i128 *whole, warp_
 static bool warp_pa_simple_program(Item *arg, warp_pa_plan *plan, warp_pa_prog *prog) {
   prog->real = warp_pa_is_real(arg);
   int scale = 0;
-  if(!warp_pa_compile(arg, plan, prog, &scale)) {
+  long double bound = 0;
+  if(!warp_pa_compile(arg, plan, prog, &scale, &bound)) {
     return false;
   }
   prog->scale = scale;
+  prog->wide = !prog->real && bound > WARP_PA_SUM_BOUND;
   if(prog->real) {
     if(arg->result_type() != REAL_RESULT) {
       return warp_pa_no(__LINE__);
@@ -944,7 +1008,7 @@ static void warp_pa_add_having(warp_pa_plan *plan, Item *having) {
     h.op = op;
     if(agg.kind == warp_pa_agg::COUNT_ALL || agg.kind == warp_pa_agg::COUNT_COL || agg.result_kind == PA_INT) {
       if(constant->type() != Item::INT_ITEM) continue;
-      h.ivalue = constant->val_int();
+      h.ivalue = constant->unsigned_flag ? (warp_i128)(ulonglong)constant->val_int() : (warp_i128)constant->val_int();
       h.iscale = 0;
     } else if(agg.result_kind == PA_DEC) {
       if(constant->type() == Item::REAL_ITEM) continue;
@@ -963,6 +1027,9 @@ static void warp_pa_add_having(warp_pa_plan *plan, Item *having) {
       h.ivalue = negative ? -v : v;
       h.iscale = constant->decimals;
     } else if(agg.result_kind == PA_REAL) {
+      /* numbers with a fixed number of decimals are equal if they differ by
+         less than their last digit (Arg_comparator::compare_real_fixed) */
+      if(aggregate->decimals < DECIMAL_NOT_SPECIFIED) continue;
       h.dvalue = constant->val_real();
     } else {
       continue;
@@ -1004,6 +1071,12 @@ static bool warp_pa_plan_extreme(Item *arg, Item_sum *sum, warp_pa_plan *plan, w
   }
   agg->calc = warp_pa_add_calc(plan, arg, agg->result_kind);
   return agg->calc >= 0;
+}
+
+/* Is the argument of a COUNT a constant that is not NULL: the rows are counted */
+static bool warp_pa_counts_rows(Item *arg) {
+  if(arg->type() == Item::INT_ITEM) return true;
+  return arg->const_item() && !arg->has_subquery() && !arg->has_stored_program() && !arg->is_null();
 }
 
 /* The plan for the aggregation agg_path of a query block, or none.  scan is the
@@ -1106,7 +1179,7 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
     switch(type) {
       case Item_sum::COUNT_FUNC: {
         /* COUNT(*) has a constant, COUNT(x) counts the values that are not NULL */
-        if(arg->type() == Item::INT_ITEM || arg->const_item()) {
+        if(warp_pa_counts_rows(arg)) {
           agg.kind = warp_pa_agg::COUNT_ALL;
           break;
         }
@@ -1159,6 +1232,10 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
           if(plan->cols[slot].kind == PA_STR) {
             /* MySQL finds the smallest and largest value of an ENUM */
             if(field->real_type() == MYSQL_TYPE_ENUM) return (warp_pa_no(__LINE__), none);
+            /* the engine has the value of a CHAR without the spaces */
+            if(field->real_type() == MYSQL_TYPE_STRING && (thd->variables.sql_mode & MODE_PAD_CHAR_TO_FULL_LENGTH)) {
+              return (warp_pa_no(__LINE__), none);
+            }
             agg.str_col = slot;
             agg.str_cs = plan->cols[slot].cs;
             agg.result_kind = PA_STR;
@@ -1599,15 +1676,14 @@ static inline void warp_pa_init_group(const warp_pa_plan &plan, warp_pa_group *g
 
 /* Evaluates a program for a row.  Returns false if a value is NULL.  A
    BIGINT overflow sets *overflow. */
-static inline bool warp_pa_eval_int(const warp_pa_prog &prog, const std::vector<warp_pa_col> &cols,
-                                    const std::vector<warp_pa_loaded> &loaded, size_t i, size_t row,
-                                    warp_i128 *result, bool *overflow) {
+/* The value of an integer program.  CHECKED: returns false if it does not fit in
+   128 bits. */
+template <bool CHECKED>
+static inline bool warp_pa_eval_ops(const warp_pa_prog &prog, const std::vector<warp_pa_col> &cols,
+                                    const std::vector<warp_pa_loaded> &loaded, size_t i, size_t row, warp_i128 *result) {
   warp_i128 stack[16];
   int top = 0;
-  for(int c : prog.cols) {
-    if(loaded[c].has_nulls && loaded[c].nulls.get(row) != 0) return false;
-  }
-  bool all_int = true;
+  bool fits = true;
   for(const warp_pa_op &op : prog.ops) {
     switch(op.kind) {
       case warp_pa_op::COLUMN:
@@ -1624,29 +1700,53 @@ static inline bool warp_pa_eval_int(const warp_pa_prog &prog, const std::vector<
         warp_i128 b = stack[--top];
         warp_i128 a = stack[--top];
         warp_i128 r;
-        if(op.kind == warp_pa_op::MUL) {
-          r = a * b;
+        if constexpr(CHECKED) {
+          if(op.kind == warp_pa_op::MUL) {
+            fits &= !__builtin_mul_overflow(a, b, &r);
+          } else {
+            if(op.shift_a) fits &= !__builtin_mul_overflow(a, warp_pa_pow10(op.shift_a), &a);
+            if(op.shift_b) fits &= !__builtin_mul_overflow(b, warp_pa_pow10(op.shift_b), &b);
+            fits &= op.kind == warp_pa_op::ADD ? !__builtin_add_overflow(a, b, &r) : !__builtin_sub_overflow(a, b, &r);
+          }
         } else {
-          if(op.shift_a) a *= warp_pa_pow10(op.shift_a);
-          if(op.shift_b) b *= warp_pa_pow10(op.shift_b);
-          r = op.kind == warp_pa_op::ADD ? a + b : a - b;
+          if(op.kind == warp_pa_op::MUL) {
+            r = a * b;
+          } else {
+            if(op.shift_a) a *= warp_pa_pow10(op.shift_a);
+            if(op.shift_b) b *= warp_pa_pow10(op.shift_b);
+            if(op.kind == warp_pa_op::ADD) r = a + b;
+            else r = a - b;
+          }
         }
         stack[top++] = r;
       }
     }
   }
-  (void)all_int;
   *result = stack[0];
-  /* MySQL computes an integer expression in BIGINT */
-  if(prog.scale == 0 && (*result > INT64_MAX || *result < INT64_MIN)) {
-    *overflow = true;
+  static const warp_i128 limit = (warp_i128)10000000000000000000ULL * 10000000000000000000ULL;
+  if constexpr(CHECKED) fits = fits && *result < limit && *result > -limit;
+  return fits;
+}
+
+/* Returns false if the value is NULL.  fits is set to false if it does not fit in
+   128 bits (only the programs that are checked), result is not set then. */
+static inline bool warp_pa_eval_int(const warp_pa_prog &prog, const std::vector<warp_pa_col> &cols,
+                                    const std::vector<warp_pa_loaded> &loaded, size_t i, size_t row,
+                                    warp_i128 *result, bool *fits) {
+  for(int c : prog.cols) {
+    if(loaded[c].has_nulls && loaded[c].nulls.get(row) != 0) return false;
+  }
+  if(!prog.checked) {
+    warp_pa_eval_ops<false>(prog, cols, loaded, i, row, result);
+  } else if(!warp_pa_eval_ops<true>(prog, cols, loaded, i, row, result)) {
+    *fits = false;
   }
   return true;
 }
 
 static inline bool warp_pa_eval_real(const warp_pa_prog &prog, const std::vector<warp_pa_col> &cols,
                                      const std::vector<warp_pa_loaded> &loaded, size_t i, size_t row,
-                                     double *result) {
+                                     double *result, bool *overflow) {
   double stack[16];
   int top = 0;
   for(int c : prog.cols) {
@@ -1676,7 +1776,19 @@ static inline bool warp_pa_eval_real(const warp_pa_prog &prog, const std::vector
     }
   }
   *result = stack[0];
+  /* a value that is out of range stays infinite or not a number */
+  if(!std::isfinite(stack[0])) *overflow = true;
   return true;
+}
+
+/* moves the integer part of the second part of a split sum to the first one
+   before the second part is too large for more values */
+static inline void warp_pa_carry(warp_pa_state *st, warp_i128 unit) {
+  static const warp_i128 limit = (warp_i128)1000000000000000000 * 1000000000000000000;   // 10^36
+  if(st->fsum > limit || st->fsum < -limit) {
+    if(__builtin_add_overflow(st->isum, st->fsum / unit, &st->isum)) st->overflow = true;
+    st->fsum %= unit;
+  }
 }
 
 /* adds a value of a general program or a calculated value to an aggregate */
@@ -1818,6 +1930,7 @@ static void warp_pa_slice(warp_pa_plan &plan, const std::vector<warp_pa_loaded> 
         }
         continue;
       }
+      bool overflow = false;   // DOUBLE, the integer programs can not overflow
       switch(agg.kind) {
         case warp_pa_agg::COUNT_ALL:
           break;
@@ -1827,11 +1940,11 @@ static void warp_pa_slice(warp_pa_plan &plan, const std::vector<warp_pa_loaded> 
             if(!(ld.has_nulls && ld.nulls.get(row) != 0)) ++st.count;
           } else if(agg.prog.real) {
             double d;
-            if(warp_pa_eval_real(agg.prog, plan.cols, loaded, i, row, &d)) ++st.count;
+            if(warp_pa_eval_real(agg.prog, plan.cols, loaded, i, row, &d, &overflow)) ++st.count;
           } else {
             warp_i128 v;
-            bool overflow = false;
-            if(warp_pa_eval_int(agg.prog, plan.cols, loaded, i, row, &v, &overflow)) ++st.count;
+            bool fits = true;
+            if(warp_pa_eval_int(agg.prog, plan.cols, loaded, i, row, &v, &fits)) ++st.count;
           }
           break;
         }
@@ -1839,20 +1952,22 @@ static void warp_pa_slice(warp_pa_plan &plan, const std::vector<warp_pa_loaded> 
         case warp_pa_agg::AVG: {
           if(agg.prog.real) {
             double d;
-            if(warp_pa_eval_real(agg.prog, plan.cols, loaded, i, row, &d)) {
+            if(warp_pa_eval_real(agg.prog, plan.cols, loaded, i, row, &d, &overflow)) {
               st.dsum += d;
               ++st.count;
             }
           } else {
             warp_i128 v;
-            bool overflow = false;
-            if(warp_pa_eval_int(agg.prog, plan.cols, loaded, i, row, &v, &overflow)) {
-              if(overflow) {
-                plan.overflowed = (int)m;
-                plan.overflow = true;
-                return;
+            bool fits = true;
+            if(warp_pa_eval_int(agg.prog, plan.cols, loaded, i, row, &v, &fits)) {
+              if(!fits) {
+                st.overflow = true;
+              } else if(agg.split) {
+                st.fsum += v;
+                warp_pa_carry(&st, units[m]);
+              } else {
+                st.isum += v;
               }
-              st.isum += v;
               ++st.count;
             }
           }
@@ -1875,7 +1990,7 @@ static void warp_pa_slice(warp_pa_plan &plan, const std::vector<warp_pa_loaded> 
             }
           } else if(agg.result_kind == PA_REAL) {
             double d;
-            if(!warp_pa_eval_real(agg.prog, plan.cols, loaded, i, row, &d)) break;
+            if(!warp_pa_eval_real(agg.prog, plan.cols, loaded, i, row, &d, &overflow)) break;
             ++st.count;
             if(!st.have || (is_min ? d < st.dval : d > st.dval)) {
               st.have = true;
@@ -1883,8 +1998,12 @@ static void warp_pa_slice(warp_pa_plan &plan, const std::vector<warp_pa_loaded> 
             }
           } else {
             warp_i128 v;
-            bool overflow = false;
-            if(!warp_pa_eval_int(agg.prog, plan.cols, loaded, i, row, &v, &overflow)) break;
+            bool fits = true;
+            if(!warp_pa_eval_int(agg.prog, plan.cols, loaded, i, row, &v, &fits)) break;
+            if(!fits) {
+              st.overflow = true;
+              break;
+            }
             ++st.count;
             if(!st.have || (is_min ? v < st.ival : v > st.ival)) {
               st.have = true;
@@ -1893,6 +2012,14 @@ static void warp_pa_slice(warp_pa_plan &plan, const std::vector<warp_pa_loaded> 
           }
           break;
         }
+      }
+      if(overflow) {
+        reported |= WARP_PA_DOUBLE_OVERFLOW;
+        plan.overflowed = (int)m;
+      }
+      if(st.overflow) {
+        reported |= WARP_PA_DECIMAL_OVERFLOW;
+        plan.overflowed = (int)m;
       }
     }
   }
@@ -2083,8 +2210,10 @@ static void warp_pa_merge_group(const warp_pa_plan &plan, warp_pa_group *dst, wa
     const warp_pa_agg &agg = plan.aggs[m];
     warp_pa_state &d = dst->states[m];
     warp_pa_state &s = src.states[m];
-    d.isum += s.isum;
+    if(__builtin_add_overflow(d.isum, s.isum, &d.isum)) d.overflow = true;
+    d.overflow |= s.overflow;
     d.fsum += s.fsum;
+    if(agg.split) warp_pa_carry(&d, warp_pa_pow10(agg.calc >= 0 ? WARP_PA_PART_SCALE : agg.prog.scale));
     d.dsum += s.dsum;
     d.count += s.count;
     if(agg.kind == warp_pa_agg::MIN || agg.kind == warp_pa_agg::MAX) {
@@ -2331,9 +2460,9 @@ static bool warp_pja_execute(warp_pa_plan &plan, std::string *error) {
   warp_pa_sink_base *sink = static_cast<warp_pa_sink_base *>(plan.pj->sink.get());
   sink->shared.reset(new warp_pa_shared);
   sink->failed = false;
+  plan.set_current(nullptr);
   plan.groups.clear();
   plan.pos = 0;
-  plan.overflow = false;
   if(!warp_pj_execute(*plan.pj, error)) {
     return false;
   }
@@ -2357,9 +2486,9 @@ static bool warp_pa_execute(warp_pa_plan &plan, std::string *error) {
     return warp_pja_execute(plan, error);
   }
   THD *thd = plan.thd;
+  plan.set_current(nullptr);
   plan.groups.clear();
   plan.pos = 0;
-  plan.overflow = false;
   plan.overflowed = -1;
   plan.reported = 0;
   warp_star_snapshot snap;
@@ -2417,7 +2546,7 @@ static bool warp_pa_execute(warp_pa_plan &plan, std::string *error) {
           failed = true;
           break;
         }
-        if(plan.overflow) {
+        if(plan.reported & (WARP_PA_BIGINT_OVERFLOW | WARP_PA_DOUBLE_OVERFLOW | WARP_PA_DECIMAL_OVERFLOW)) {
           failed = true;
           break;
         }
@@ -2479,13 +2608,30 @@ static bool warp_pa_execute(warp_pa_plan &plan, std::string *error) {
     *error = "reported";   // by the evaluation of an expression
     return false;
   }
-  if(plan.overflow || (plan.reported & WARP_PA_BIGINT_OVERFLOW)) {
+  if(plan.reported & WARP_PA_BIGINT_OVERFLOW) {
     my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "BIGINT", warp_pa_argument_text(plan).c_str());
     *error = "reported";
     return false;
   }
   if(plan.reported & WARP_PA_DOUBLE_OVERFLOW) {
     my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "DOUBLE", warp_pa_argument_text(plan).c_str());
+    *error = "reported";
+    return false;
+  }
+  /* the sums of the partitions were added */
+  for(size_t m = 0; m < plan.aggs.size(); ++m) {
+    if(!plan.aggs[m].split) continue;
+    for(const auto &table : shared.table) {
+      for(const warp_pa_group &group : table.groups) {
+        if(group.states[m].overflow) {
+          plan.reported |= WARP_PA_DECIMAL_OVERFLOW;
+          plan.overflowed = (int)m;
+        }
+      }
+    }
+  }
+  if(plan.reported & WARP_PA_DECIMAL_OVERFLOW) {
+    my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "DECIMAL", warp_pa_argument_text(plan).c_str());
     *error = "reported";
     return false;
   }
@@ -2572,9 +2718,10 @@ static void warp_pa_to_decimal(my_decimal *out, warp_i128 value, int scale) {
 
 /* the decimal of the integer part and the fraction */
 static void warp_pa_split_result(my_decimal *out, const warp_pa_agg &agg, warp_i128 whole, warp_i128 part) {
+  const int scale = agg.calc >= 0 ? WARP_PA_PART_SCALE : agg.prog.scale;
   my_decimal a, b;
   warp_pa_to_decimal(&a, whole, 0);
-  warp_pa_to_decimal(&b, part, agg.calc >= 0 ? WARP_PA_PART_SCALE : agg.prog.scale);
+  warp_pa_to_decimal(&b, part, scale);
   my_decimal_add(E_DEC_FATAL_ERROR, out, &a, &b);
 }
 
@@ -2685,8 +2832,7 @@ int ha_warp::pa_next(uchar *) {
     ++plan.pos;
   }
   if(plan.pos >= plan.groups.size()) {
-    warp_pa_now_plan = nullptr;
-    warp_pa_now_group = nullptr;
+    plan.set_current(nullptr);
     return HA_ERR_END_OF_FILE;
   }
   const warp_pa_group &group = plan.groups[plan.pos++];
@@ -2815,8 +2961,7 @@ int ha_warp::pa_next(uchar *) {
         break;
     }
   }
-  warp_pa_now_plan = &plan;
-  warp_pa_now_group = &group;
+  plan.set_current(&group);
   return 0;
 }
 
@@ -2914,7 +3059,7 @@ static bool warp_pa_install(THD *thd, std::shared_ptr<warp_pa_plan> plan, Access
           a.real_holder = new (thd->mem_root) Item_float(0.0, 0);
           a.item->set_arg(thd, 0, a.real_holder);
         } else {
-          a.dec_holder = new (thd->mem_root) Item_decimal((longlong)0, false);
+          a.dec_holder = new (thd->mem_root) warp_pa_decimal();
           a.item->set_arg(thd, 0, a.dec_holder);
         }
         if(a.kind == warp_pa_agg::AVG) {
@@ -2942,7 +3087,7 @@ static bool warp_pa_install(THD *thd, std::shared_ptr<warp_pa_plan> plan, Access
           a.real_holder = new (thd->mem_root) Item_float(0.0, argument->decimals);
           a.item->set_arg(thd, 0, a.real_holder);
         } else if(a.result_kind == PA_DEC) {
-          a.dec_holder = new (thd->mem_root) Item_decimal((longlong)0, false);
+          a.dec_holder = new (thd->mem_root) warp_pa_decimal();
           a.item->set_arg(thd, 0, a.dec_holder);
         } else {
           a.int_holder = new (thd->mem_root) Item_int((longlong)0);
@@ -3085,7 +3230,7 @@ static std::shared_ptr<warp_pa_plan> warp_pja_make_plan(THD *thd, AccessPath *ag
     }
     Item *arg = sum->get_arg(0);
     const Item_sum::Sumfunctype type = sum->sum_func();
-    if(type == Item_sum::COUNT_FUNC && (arg->type() == Item::INT_ITEM || arg->const_item())) {
+    if(type == Item_sum::COUNT_FUNC && warp_pa_counts_rows(arg)) {
       agg.kind = warp_pa_agg::COUNT_ALL;
     } else {
       Item *real = arg->real_item();

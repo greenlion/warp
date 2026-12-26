@@ -1075,7 +1075,7 @@ static std::shared_ptr<warp_pa_plan> warp_gja_make_plan(THD *thd, AccessPath *ag
     }
     Item *arg = sum->get_arg(0);
     const Item_sum::Sumfunctype type = sum->sum_func();
-    if(type == Item_sum::COUNT_FUNC && (arg->type() == Item::INT_ITEM || arg->const_item())) {
+    if(type == Item_sum::COUNT_FUNC && warp_pa_counts_rows(arg)) {
       agg.kind = warp_pa_agg::COUNT_ALL;
     } else {
       g.node = compiler.compile(arg);

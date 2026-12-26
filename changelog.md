@@ -146,6 +146,10 @@
 
 ### Bug fixes
 
+- A join whose condition is pushed down lost rows if a key of the smaller table was not unique, and compared signed with unsigned keys wrongly.
+- A row that a rolled back transaction had changed could be seen twice, or be reported as a duplicate key, when it was changed again while another transaction was open.
+- Parallel aggregation: MIN and MAX of a DECIMAL without values returned 0 instead of NULL, COUNT(NULL) counted the rows, and COUNT and AVG were wrong with a subquery in the select list. HAVING with DOUBLE(M,D) and with large unsigned constants, div_precision_increment above 27 and PAD_CHAR_TO_FULL_LENGTH are handled.
+- Parallel aggregation: products of large decimals could wrap around. They are calculated in 128 bits (38 digits), a value that does not fit is an error (ER_DATA_OUT_OF_RANGE), and so are DOUBLE and BIGINT values that are out of range.
 - A query that uses the parallel hash join no longer fails with "Out of memory"
   (error 1041, "could not read the rows of the parallel hash join" in the error
   log) when another connection inserts rows into the table that is probed: the

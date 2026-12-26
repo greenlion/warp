@@ -203,6 +203,9 @@ static int warp_pa_add_calc(warp_pa_plan *plan, Item *item, int kind) {
     if(plan->calcs[i].item == item && plan->calcs[i].kind == kind) return (int)i;
   }
   if(!warp_pa_can_calculate(item, plan->table)) return -1;
+  /* the fraction of a decimal has WARP_PA_PART_SCALE digits (a quotient has
+     more with a large div_precision_increment) */
+  if(kind == PA_DEC && item->decimals > WARP_PA_PART_SCALE) return warp_pa_no(__LINE__), -1;
   warp_pa_calc calc;
   calc.item = item;
   calc.kind = kind;
