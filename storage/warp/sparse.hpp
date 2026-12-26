@@ -368,14 +368,18 @@ public:
     if(log) fsync(fileno(log));
     if(unlink_log) unlink(lname.c_str());
     
-    if(fp) fclose(fp);
     if(log) fclose(log);
-    unlock();
+    if(fp) {
+      /* what is buffered is written while the lock is held, and the lock is
+         released while the file is open: unlock uses its descriptor */
+      fflush(fp);
+      unlock();
+      fclose(fp);
+    }
+    have_lock = LOCK_UN;
     log = NULL;
     fp = NULL;
     file_changed();
-
-    /* release the lock held on the index*/
 
     return 0;
   } 
