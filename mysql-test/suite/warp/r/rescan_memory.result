@@ -1,0 +1,19 @@
+CREATE TABLE a (i INT, d DECIMAL(10,2), v VARCHAR(20)) ENGINE=WARP;
+CREATE TABLE b (i INT, d DECIMAL(10,2), v VARCHAR(20)) ENGINE=WARP;
+SET cte_max_recursion_depth = 10000;
+INSERT INTO a WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2000) SELECT i, i % 50, CONCAT('v', i) FROM s;
+INSERT INTO b WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) SELECT i, i, CONCAT('v', i) FROM s;
+SET cte_max_recursion_depth = DEFAULT;
+# a nested loop join: about 23 MB for each execution before the fix
+SET optimizer_switch = 'block_nested_loop=off';
+SELECT COUNT(*), SUM(b.i) FROM a STRAIGHT_JOIN b ON a.d = b.d;
+COUNT(*)	SUM(b.i)
+1960	49000
+the memory did not grow
+SET optimizer_switch = DEFAULT;
+# a derived table that is computed for every outer row
+SELECT COUNT(*), SUM(m) FROM a LEFT JOIN LATERAL (SELECT MAX(b.i) AS m FROM b WHERE b.d < a.d) l ON 1 = 1;
+COUNT(*)	SUM(m)
+2000	47040
+the memory did not grow
+DROP TABLE a, b;

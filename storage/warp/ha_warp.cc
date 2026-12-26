@@ -3813,8 +3813,11 @@ int ha_warp::rnd_init_impl(bool) {
     pj_follower_pending = true;
     DBUG_RETURN(0);
   }
-  if(!index_scan_mode && index_scan_open) {
-    /* the scan of an index lookup that the statement left open */
+  if(!index_scan_mode && (index_scan_open || partitions != NULL || base_table != NULL ||
+                          filtered_table != NULL || cursor != NULL)) {
+    /* The scan of an index lookup that the statement left open, or the scan
+       before this one: MySQL starts the inner table of a nested loop again
+       for every outer row without ending the scan (no rnd_end). */
     end_scan(false);
   }
   discard_prefetched();

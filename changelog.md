@@ -158,6 +158,10 @@
 
 ### Bug fixes
 
+- **Memory that was never released**: the inner table of a nested loop join, and
+  a table of a derived table or subquery that is computed for every outer row,
+  lost the partition list of every scan but the last. A join of tables of 2000
+  and 50 rows lost 23 MB for each execution, until the server ended.
 - Rows of WARP tables: an UPDATE or DELETE that read the rows through an index
   could change the wrong row, a condition that was pushed down could lose rows,
   a failed statement in a transaction could leave some of its changes, and
