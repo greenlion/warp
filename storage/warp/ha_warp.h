@@ -1515,17 +1515,35 @@ class ha_warp : public handler {
      its order (index_init with sorted). */
   struct warp_sorted_rows {
     bool active = false;
-    size_t row_size = 0;          // the row id and the record
-    std::vector<uchar> rows;
-    std::vector<uint32_t> order;
+    /* the columns that the statement reads, the ones of the key first */
+    std::vector<Field *> fields;
+    size_t key_fields = 0;
+    /* a row: the row id, the NULL bits, and the values without unused bytes */
+    std::vector<uchar *> rows;
     size_t pos = 0;
-    std::deque<std::string> blobs;   // the values that the records point to
+    std::vector<std::unique_ptr<uchar[]>> blocks;
+    size_t block_left = 0;
+    uchar *block_pos = nullptr;
+    uchar *alloc(size_t n) {
+      if(n > block_left) {
+        const size_t size = std::max<size_t>(n, blocks.empty() ? 16384 : 1048576);
+        blocks.emplace_back(new uchar[size]);
+        block_pos = blocks.back().get();
+        block_left = size;
+      }
+      uchar *p = block_pos;
+      block_pos += n;
+      block_left -= n;
+      return p;
+    }
     void clear() {
       active = false;
       pos = 0;
-      std::vector<uchar>().swap(rows);
-      std::vector<uint32_t>().swap(order);
-      std::deque<std::string>().swap(blobs);
+      fields.clear();
+      std::vector<uchar *>().swap(rows);
+      std::vector<std::unique_ptr<uchar[]>>().swap(blocks);
+      block_left = 0;
+      block_pos = nullptr;
     }
   };
   warp_sorted_rows sorted_rows;
