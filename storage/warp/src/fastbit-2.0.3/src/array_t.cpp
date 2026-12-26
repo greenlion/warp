@@ -454,7 +454,6 @@ void ibis::array_t<T>::nosharing() {
 template<class T>
 void ibis::array_t<T>::freeMemory() {
     if (actual != 0) {
-        actual->endUse();
         LOGGER(ibis::gVerbose > 9)
             << "array_t<" << typeid(T).name()
             << ">::freeMemory this=" << static_cast<void*>(this)
@@ -463,7 +462,10 @@ void ibis::array_t<T>::freeMemory() {
             << " (active references: " << actual->inUse()
             << ", past references: " << actual->pastUse() << ')';
 
-        if (0 == actual->filename() && 0 == actual->inUse()) {
+        // A file belongs to the file manager, which may delete it in another
+        // thread as soon as the reference is given back.
+        const bool ownedHere = (0 == actual->filename());
+        if (actual->endUse() == 0 && ownedHere) {
             delete actual;
         }
         actual = 0;

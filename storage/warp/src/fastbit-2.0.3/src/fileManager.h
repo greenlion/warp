@@ -325,7 +325,7 @@ public:
     char operator[](size_t i) const {return m_begin[i];}
 
     virtual void beginUse();
-    virtual void endUse();
+    virtual uint32_t endUse();
     /// Number of current accesses to this object.
     unsigned inUse() const {return nref();}
     /// Number of past accesses to this object.
@@ -377,7 +377,7 @@ public:
 
     // functions for recording access statistics
     virtual void beginUse();
-    virtual void endUse();
+    virtual uint32_t endUse();
     // is the read-only file mapped ?
     virtual bool isFileMap() const {return (mapped != 0);}
     int disconnectFile();

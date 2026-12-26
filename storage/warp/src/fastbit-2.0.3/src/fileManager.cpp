@@ -2649,17 +2649,13 @@ void ibis::fileManager::storage::beginUse() {
 #endif
 }
 
-/// Record the termination of an active reference.
-void ibis::fileManager::storage::endUse() {
-    -- nref;
+/// Record the termination of an active reference.  Returns the number of the
+/// references that are left.  The object may be deleted by another thread as
+/// soon as the number is 0: it must not be used after this function, except
+/// by the caller that was told 0 for an object that is not a file (it owns it).
+uint32_t ibis::fileManager::storage::endUse() {
     ++ nacc;
-#if defined(DEBUG) || defined(_DEBUG)
-    LOGGER(ibis::gVerbose > 9)
-        << "DEBUG -- fileManager::storage(" << static_cast<const void*>(this)
-        << ", " << static_cast<const void*>(m_begin)
-        << ") decreased nref to " << nref()
-        << " (nacc = " << nacc << ')';
-#endif
+    return -- nref;
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -2701,24 +2697,21 @@ void ibis::fileManager::roFile::beginUse() {
 } // ibis::fileManager::roFile::beginUse
 
 /// Stop using a file.  Decrement the active reference count.
-void ibis::fileManager::roFile::endUse() {
-    const uint32_t nr0 = -- nref; // number of current references
+uint32_t ibis::fileManager::roFile::endUse() {
+    // everything that is needed is read before the reference is given back,
+    // see fileManager::storage::endUse
+    const bool isFile = (name != 0);
     ++ nacc; // number of past accesses
-#if defined(DEBUG) || defined(_DEBUG)
-    LOGGER(ibis::gVerbose > 9)
-        << "DEBUG -- fileManager::roFile(" << static_cast<const void*>(this)
-        << ", " << static_cast<const void*>(m_begin) << ", "
-        << (name ? name : "") << ") decreased nref to " << nref()
-        << " (nacc = " << nacc << ')';
-#endif
+    const uint32_t nr0 = -- nref; // number of current references
 
     // relinquish the read lock
-    if (name != 0) {
+    if (isFile) {
         //ibis::fileManager::instance().releaseAccess(name);
         // signal to ibis::fileManager that this file is ready for deletion
         if (nr0 == 0)
             pthread_cond_signal(&(ibis::fileManager::instance().cond));
     }
+    return nr0;
 } // ibis::fileManager::roFile::endUse
 
 /// Freeing the storage allocated.  It will only proceed if there is no
