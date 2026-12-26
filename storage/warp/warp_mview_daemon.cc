@@ -3360,6 +3360,13 @@ Daemon::Read_result Daemon::read_batch(std::string *why) {
          is the active one. */
       const my_off_t end = mysql_bin_log.get_binlog_end_pos();
       const bool active = mysql_bin_log.is_active(linfo.log_file_name);
+      if (active && pos > end) {
+        /* RESET BINARY LOGS AND GTIDS: another file of the same name */
+        *why = std::string("the binary log ") + linfo.log_file_name +
+               " ends before the position " + std::to_string(pos);
+        pause(100);
+        return Read_result::FAILED;
+      }
       if (active && pos >= end) {
         if (target_set) {
           /* written and not yet readable: a moment */

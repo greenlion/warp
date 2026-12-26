@@ -127,6 +127,18 @@
 
 ### Upgrade notes
 
+- Materialized views: some corrections are part of the definition that is stored
+  when a view is created. Create views again that have an outer join whose
+  columns another `ON` condition reads, `GROUP BY` or `MIN` or `MAX` of `FLOAT`,
+  `SUM` or `AVG` of `FLOAT` or `DOUBLE`, `JSON_ARRAYAGG`, or, in WARP, strings of
+  `utf16`, `ucs2`, `utf32` or a case-insensitive collation of a character set
+  with one byte per character.
+- A `SYNCHRONOUS` materialized view in WARP cannot group by a string of a
+  case-insensitive collation of a character set other than `utf8mb3`, `utf8mb4`, `utf16`, `ucs2`
+  and `utf32` (`latin1_swedish_ci`): the groups were wrong. Use `ENGINE=InnoDB`,
+  `REFRESH MANUAL` or `CONVERT(... USING utf8mb4)`.
+- Views are computed with `div_precision_increment = 4` and
+  `lc_time_names = 'en_US'`, whatever the session that creates them has set.
 - **`warp_partition_max_rows` is 128,000 by default** (was 1,000,000). The
   partitions that exist keep their size; the background purge merges and fills
   small partitions up to the new size only.
@@ -172,6 +184,17 @@
   snapshot has. Privileges are those of the statement that is rewritten.
 - Materialized views: `TIMESTAMP'...'` in the query crashed the server, and
   `DROP` or `ALTER TABLE` during `CREATE MATERIALIZED VIEW` could wait for ever.
+- The maintenance of `SYNCHRONOUS` materialized views: missing or extra rows
+  when an `ON` condition reads the columns of an outer joined table that has no
+  match (these views are refreshed completely when that table changes), wrong
+  groups of `FLOAT` values, wrong sums of `DOUBLE` values after a large value was
+  deleted, errors and full refreshes for `SUM` and `AVG` of `UNSIGNED` values
+  and `JSON_ARRAYAGG`, wrong strings in WARP views of `utf16`, `ucs2` and
+  `utf32` columns. A `TRUNCATE` was missed if the name was written in an unusual
+  way or if it was the second one, and so were changes in statement format
+  through a view, a trigger or a stored function, and changes of tables without
+  transactions in a transaction that was rolled back. The daemon notices
+  `RESET BINARY LOGS AND GTIDS`.
 - A join whose condition is pushed down lost rows if a key of the smaller table was not unique, and compared signed with unsigned keys wrongly.
 - A row that a rolled back transaction had changed could be seen twice, or be reported as a duplicate key, when it was changed again while another transaction was open.
 - Parallel aggregation: MIN and MAX of a DECIMAL without values returned 0 instead of NULL, COUNT(NULL) counted the rows, and COUNT and AVG were wrong with a subquery in the select list. HAVING with DOUBLE(M,D) and with large unsigned constants, div_precision_increment above 27 and PAD_CHAR_TO_FULL_LENGTH are handled.
