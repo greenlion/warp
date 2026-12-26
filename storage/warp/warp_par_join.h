@@ -1480,8 +1480,7 @@ static bool warp_pj_build_parallel(warp_pj_table &t, const warp_star_snapshot &s
           hits = &everything;
         } else {
           query.reset(new ibis::query((const char *)0, part, (const char *)0));
-          query->addConditions(where.c_str());
-          if(query->evaluate() < 0) {
+          if(query->addConditions(where.c_str()) < 0 || query->evaluate() < 0) {
             std::lock_guard<std::mutex> guard(error_mutex);
             if(first_error.empty()) first_error = std::string("could not evaluate the condition on ") + dir;
             failed = true;
@@ -1982,8 +1981,7 @@ static bool warp_pj_partition(warp_pj_plan &plan, ibis::part *part, const warp_s
     hits = &everything;
   } else {
     query.reset(new ibis::query((const char *)0, part, (const char *)0));
-    query->addConditions(where.c_str());
-    if(query->evaluate() < 0) {
+    if(query->addConditions(where.c_str()) < 0 || query->evaluate() < 0) {
       *error = std::string("could not evaluate the condition on ") + dir;
       plan.out_of_cache = true;
       return false;
