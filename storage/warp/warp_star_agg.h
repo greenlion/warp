@@ -983,6 +983,18 @@ static std::vector<Field *> warp_star_fields_read(const JOIN *join) {
    aggregation and to the parallel hash join. */
 static const uint64_t WARP_STAR_MAX_FACT_GROUPS = 1ULL << 20;
 
+/* The GROUP BY columns of an aggregation of sorted rows.  MySQL empties the
+   list of the join when the sort for it is made and the result is sorted
+   again (GROUP BY a ORDER BY COUNT(DISTINCT b)); the aggregation still has
+   the values that it compares.  The list of the query has all columns then,
+   the constant ones too, which no plan is made for. */
+static ORDER *warp_star_group_list(const JOIN *join) {
+  if(join->group_list.order != nullptr || join->group_fields.is_empty()) {
+    return join->group_list.order;
+  }
+  return join->query_block->group_list.first;
+}
+
 /* agg_path is the aggregation, child_slot points to the join below it; stream
    is the STREAM path between them if there is one, sorted tells that a SORT is
    above the stream (the groups arrive sorted from it). */
@@ -1092,7 +1104,7 @@ static std::shared_ptr<warp_star_agg> warp_star_make_plan(THD *thd, AccessPath *
     if(agg_path->aggregate().olap != UNSPECIFIED_OLAP_TYPE) {
       return (warp_star_no(__LINE__), none);
     }
-    group = join->group_list.order;
+    group = warp_star_group_list(join);
     if(group != nullptr && !sorted) {
       return (warp_star_no(__LINE__), none);
     }

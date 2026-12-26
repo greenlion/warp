@@ -1031,7 +1031,7 @@ static std::shared_ptr<warp_pa_plan> warp_gja_make_plan(THD *thd, AccessPath *ag
     if(agg_path->aggregate().olap != UNSPECIFIED_OLAP_TYPE) {
       return (warp_pa_no(__LINE__), none);
     }
-    group = join->group_list.order;
+    group = warp_star_group_list(join);
     if(group != nullptr && !sorted) {
       return (warp_pa_no(__LINE__), none);
     }
