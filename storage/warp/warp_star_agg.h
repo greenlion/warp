@@ -2923,6 +2923,21 @@ static void warp_try_star_aggregation(THD *thd, AccessPath *root, JOIN *join) {
     return;
   }
 
+  /* the server computes a virtual column of the fact table again after a row
+     is read, from columns that are not in the row of a group */
+  for(uint f : plan->dcols) {
+    if(plan->fact_table->field[f]->is_virtual_gcol()) {
+      warp_star_no(__LINE__);
+      return;
+    }
+  }
+  for(const auto &column : plan->const_cols) {
+    if(plan->fact_table->field[column.first]->is_virtual_gcol()) {
+      warp_star_no(__LINE__);
+      return;
+    }
+  }
+
   /* the fields the engine reads and sets must be in the read set */
   for(auto &dim : plan->dims) {
     bitmap_set_bit(dim.table->read_set, dim.dim_key);

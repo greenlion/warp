@@ -1538,6 +1538,11 @@ static bool warp_pa_replace_distinct(THD *thd, AccessPath *materialize) {
     return false;
   }
   for(int slot_index : plan->key_cols) {
+    if(plan->table->field[plan->cols[slot_index].field]->is_virtual_gcol()) {
+      return warp_pa_no(__LINE__);      // see warp_pa_returns_virtual
+    }
+  }
+  for(int slot_index : plan->key_cols) {
     bitmap_set_bit(plan->table->read_set, plan->cols[slot_index].field);
   }
   AccessPath *scan = NewTableScanAccessPath(thd, plan->table, false);
@@ -3141,10 +3146,28 @@ static bool warp_pa_replace(THD *thd, AccessPath *agg, const JOIN *join) {
   return warp_pa_install(thd, plan, slot, top_slot, stream);
 }
 
+/* Does a row that the engine returns have a virtual generated column of the
+   table that is scanned?  The server computes it again after the row is read,
+   from columns that are not in the row of a group: MySQL aggregates. */
+static bool warp_pa_returns_virtual(const warp_pa_plan &plan) {
+  for(const std::vector<int> *cols : {&plan.key_cols, &plan.carry_cols}) {
+    for(int c : *cols) {
+      if(plan.table->field[plan.cols[c].field]->is_virtual_gcol()) return true;
+    }
+  }
+  for(const warp_pa_out &o : plan.outs) {
+    if(o.table == plan.table && o.f != nullptr && o.f->is_virtual_gcol()) return true;
+  }
+  return false;
+}
+
 /* The scan of the table of the plan replaces the tree below the aggregation:
    the aggregates get the constants of the groups. */
 static bool warp_pa_install(THD *thd, std::shared_ptr<warp_pa_plan> plan, AccessPath **slot, AccessPath **top_slot,
                             AccessPath *stream) {
+  if(warp_pa_returns_virtual(*plan)) {
+    return warp_pa_no(__LINE__);
+  }
   /* the fields that the engine sets must be in the read set */
   for(int slot_index : plan->key_cols) {
     bitmap_set_bit(plan->table->read_set, plan->cols[slot_index].field);
@@ -3397,6 +3420,11 @@ static std::shared_ptr<warp_pa_plan> warp_pja_make_plan(THD *thd, AccessPath *ag
   if(join->having_cond != nullptr) check(join->having_cond);
   if(other_columns || join->having_cond != nullptr) {
     return (warp_pa_no(__LINE__), none);
+  }
+
+  /* see warp_pa_returns_virtual; the join is not changed yet */
+  for(const Field *field : group_fields) {
+    if(field->is_virtual_gcol()) return (warp_pa_no(__LINE__), none);
   }
 
   /* the columns that the join reads for the aggregation */

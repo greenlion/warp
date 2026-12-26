@@ -1202,6 +1202,10 @@ static std::shared_ptr<warp_pa_plan> warp_gja_make_plan(THD *thd, AccessPath *ag
   for(Item *item : group_items) collect(item);
   /* the select list of the block, not the one that points to the temporary table */
   for(Item *item : join->query_block->fields) collect(item);
+  /* see warp_pa_returns_virtual; the join is not changed yet */
+  for(const Field *field : out_fields) {
+    if(field->table == plan->table && field->is_virtual_gcol()) bad = true;
+  }
   if(bad) {
     undo();
     return (warp_pa_no(__LINE__), none);
