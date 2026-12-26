@@ -1,0 +1,4 @@
+--plugin-load-add=WARP_MVIEW=$MVIEW_REFRESH
+--warp-mview-pin-duty-percent=100
+--gtid-mode=OFF
+--enforce-gtid-consistency=OFF
