@@ -3286,7 +3286,10 @@ void Daemon::process_event(Log_event *ev) {
       } else {
         /* applied when XA COMMIT is read */
         finish_jobs(0);
-        if (!trx.empty()) xa_prepared[xa_xid].merge(&trx, 0);
+        /* also if it changed no table of a view: XA COMMIT refreshes all of
+           them for a transaction that is not known */
+        Changes &prepared = xa_prepared[xa_xid];
+        if (!trx.empty()) prepared.merge(&trx, 0);
         discard_transaction();
       }
       break;
