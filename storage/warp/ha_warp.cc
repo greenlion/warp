@@ -9354,10 +9354,11 @@ static int warp_start_consistent_snapshot(handlerton *hton, THD *thd) {
 
 /* The log of the transaction: its inserts, its deletes and the savepoints
    of its statements.  It is read only by the transaction itself, when a
-   statement is rolled back and when the deletes are applied at commit; the
-   logs are removed when the server starts (remove_stale_trx_logs), they are
-   never read after a crash.  So the log is not synced: what makes a commit
-   durable are the delete bitmap and the commit bitmap. */
+   statement is rolled back and when the deletes are applied at commit, and
+   after a crash if the transaction had committed but its deletes were not
+   applied (redo_committed_deletes).  So the log of a transaction with deletes
+   is synced before it is marked committed.  The other logs are removed when
+   the server starts (remove_stale_trx_logs). */
 void warp_trx::open_log() {
   if(log == NULL) {
     log_filename = std::to_string(trx_id) + std::string(".txlog");
@@ -9581,13 +9582,6 @@ static void warp_commit_group(const std::vector<warp_trx *> &group) {
       sql_print_error("Open transaction is not registered as open");
       assert(false);
     }
-    trx->apply_log_deletes();
-  }
-
-  // commit the deletes of all the transactions, one sync for the group
-  if(warp_state->delete_bitmap->commit() != 0) {
-    sql_print_error("Failed to commit delete bitmap %s", warp_state->delete_bitmap->get_fname().c_str());
-    assert(false);
   }
 
   // mark the transactions committed: set their bits in the commit bitmap and
@@ -9600,6 +9594,19 @@ static void warp_commit_group(const std::vector<warp_trx *> &group) {
   }
   if(warp_state->commit_bitmap->sync_direct() != 0) {
     sql_print_error("Failed to sync the commit bitmap");
+    assert(false);
+  }
+
+  /* The deletes after the commit: a crash in between is repaired when the
+     server starts, the logs of the transactions have the deletes
+     (redo_committed_deletes).  A snapshot is made under commit_mtx, no reader
+     has one between the two. */
+  for(warp_trx *trx : group) {
+    trx->apply_log_deletes();
+  }
+  // commit the deletes of all the transactions, one sync for the group
+  if(warp_state->delete_bitmap->commit() != 0) {
+    sql_print_error("Failed to commit delete bitmap %s", warp_state->delete_bitmap->get_fname().c_str());
     assert(false);
   }
 
@@ -9644,7 +9651,7 @@ void warp_trx::commit() {
      durable first: the transactions are durable in the order of their
      commits.  A transaction that deletes rows commits this way, the delete
      bitmap does not know the transactions of its bits. */
-  if(warp_state->has_pending()) {
+  if(wrote_relaxed || warp_state->has_pending()) {
     warp_state->sync_round();
   }
 
@@ -9655,6 +9662,10 @@ void warp_trx::commit() {
     sql_print_error("failed to write commit marker into transaction log");
   }
   fflush(log);
+  /* the deletes are applied after the transaction is marked committed */
+  if(has_deletes && fdatasync(fileno(log)) != 0) {
+    sql_print_error("could not sync transaction log %s", log_filename.c_str());
+  }
 
   std::unique_lock<std::mutex> lock(warp_group_mtx);
   commit_done = false;
@@ -10468,6 +10479,50 @@ static void remove_stale_trx_logs() {
   closedir(dir);
 }
 
+/* The commit of a transaction sets its bit in the commit bitmap, and then the
+   bits of the rows that it deleted.  The server stopped before the second was
+   on disk if the log of a committed transaction is still there.  To set the
+   bits again does no harm. */
+void warp_global_data::redo_committed_deletes() {
+  DIR *dir = opendir(".");
+  if(dir == NULL) return;
+  std::vector<std::string> logs;
+  struct dirent *ent;
+  while((ent = readdir(dir)) != NULL) {
+    if(is_trx_log_name(ent->d_name)) logs.push_back(ent->d_name);
+  }
+  closedir(dir);
+  bool changed = false;
+  for(const std::string &name : logs) {
+    const uint64_t trx_id = strtoull(name.c_str(), NULL, 10);
+    if(trx_id == 0 || !commit_bitmap->is_set(trx_id)) continue;
+    FILE *log = fopen(name.c_str(), "rb");
+    if(log == NULL) continue;
+    char marker;
+    uint64_t rowid = 0;
+    uint64_t rows = 0;
+    while(fread(&marker, sizeof(marker), 1, log) == 1) {
+      if(marker != insert_marker && marker != delete_marker) continue;
+      if(fread(&rowid, sizeof(rowid), 1, log) != 1) break;
+      if(marker == delete_marker) {
+        delete_bitmap->set_bit(rowid);
+        ++rows;
+      }
+    }
+    fclose(log);
+    if(rows != 0) {
+      changed = true;
+      sql_print_information("WARP: the deletes of the committed transaction %llu are "
+                            "applied (%llu rows)", (unsigned long long)trx_id,
+                            (unsigned long long)rows);
+    }
+  }
+  if(changed && delete_bitmap->commit() != 0) {
+    sql_print_error("WARP: could not write the delete bitmap");
+    assert(false);
+  }
+}
+
 warp_global_data::warp_global_data() {
   uint64_t on_disk_version = 0;
   bool shutdown_ok = false;
@@ -10501,7 +10556,6 @@ warp_global_data::warp_global_data() {
      other names and are used for that). */
   /* the transactions that were prepared keep their logs */
   warp_xa_read();
-  remove_stale_trx_logs();
   /* the DDL statements that did not end are finished or undone */
   warp_ddl_recover();
 
@@ -10542,6 +10596,9 @@ warp_global_data::warp_global_data() {
     assert(false);
   }
   
+  redo_committed_deletes();
+  remove_stale_trx_logs();
+
   /* the transactions that were prepared and did not end are in doubt, the
      server commits them or rolls them back (warp_xa.h) */
   warp_xa_recover(this);

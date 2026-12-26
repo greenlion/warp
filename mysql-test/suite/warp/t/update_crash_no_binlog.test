@@ -1,0 +1,37 @@
+--echo #
+--echo # The server is killed while UPDATE statements that are not in the
+--echo # binary log are committed: every row is there once, and all rows are of
+--echo # the same statement.
+--echo #
+--source include/not_valgrind.inc
+call mtr.add_suppression("WARP");
+CREATE TABLE c1 (id INT, v INT) ENGINE=WARP;
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO c1 WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 2000) SELECT n, 0 FROM r;
+DELIMITER |;
+CREATE PROCEDURE p() WHILE TRUE DO UPDATE c1 SET v = v + 1; END WHILE|
+DELIMITER ;|
+--let $round = 6
+while ($round)
+{
+  --disable_query_log
+  --connect (con1, localhost, root)
+  SET SESSION sql_log_bin = 0;
+  --send CALL p()
+  --connection default
+  --let $before = `SELECT MAX(v) FROM c1`
+  --let $wait_condition = SELECT MAX(v) > $before + 3 FROM c1
+  --source include/wait_condition.inc
+  --source include/kill_mysqld.inc
+  --connection con1
+  --error 2013,2006,CR_SERVER_LOST
+  --reap
+  --disconnect con1
+  --connection default
+  --source include/start_mysqld.inc
+  --enable_query_log
+  SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT v) FROM c1;
+  --dec $round
+}
+DROP PROCEDURE p;
+DROP TABLE c1;

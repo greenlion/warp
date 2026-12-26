@@ -1,0 +1,48 @@
+#
+# The server is killed while UPDATE statements that are not in the
+# binary log are committed: every row is there once, and all rows are of
+# the same statement.
+#
+call mtr.add_suppression("WARP");
+CREATE TABLE c1 (id INT, v INT) ENGINE=WARP;
+SET SESSION cte_max_recursion_depth = 100000;
+INSERT INTO c1 WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 2000) SELECT n, 0 FROM r;
+CREATE PROCEDURE p() WHILE TRUE DO UPDATE c1 SET v = v + 1; END WHILE|
+# Kill the server
+Got one of the listed errors
+# restart
+SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT v) FROM c1;
+COUNT(*)	COUNT(DISTINCT id)	COUNT(DISTINCT v)
+2000	2000	1
+# Kill the server
+Got one of the listed errors
+# restart
+SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT v) FROM c1;
+COUNT(*)	COUNT(DISTINCT id)	COUNT(DISTINCT v)
+2000	2000	1
+# Kill the server
+Got one of the listed errors
+# restart
+SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT v) FROM c1;
+COUNT(*)	COUNT(DISTINCT id)	COUNT(DISTINCT v)
+2000	2000	1
+# Kill the server
+Got one of the listed errors
+# restart
+SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT v) FROM c1;
+COUNT(*)	COUNT(DISTINCT id)	COUNT(DISTINCT v)
+2000	2000	1
+# Kill the server
+Got one of the listed errors
+# restart
+SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT v) FROM c1;
+COUNT(*)	COUNT(DISTINCT id)	COUNT(DISTINCT v)
+2000	2000	1
+# Kill the server
+Got one of the listed errors
+# restart
+SELECT COUNT(*), COUNT(DISTINCT id), COUNT(DISTINCT v) FROM c1;
+COUNT(*)	COUNT(DISTINCT id)	COUNT(DISTINCT v)
+2000	2000	1
+DROP PROCEDURE p;
+DROP TABLE c1;
