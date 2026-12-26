@@ -1,0 +1,54 @@
+--source include/count_sessions.inc
+--disable_query_log
+call mtr.add_suppression("WARP LOCKWAIT");
+--enable_query_log
+--echo # The same statements with InnoDB, and with WARP with the default settings
+--let $engine = InnoDB
+--source suite/warp/include/index_merge_bugs.inc
+--let $engine = WARP
+--source suite/warp/include/index_merge_bugs.inc
+--echo # and with the indexes for small tables
+SET @save = @@GLOBAL.warp_index_min_rows;
+SET GLOBAL warp_index_min_rows = 1;
+connect (con1, localhost, root);
+--source suite/warp/include/index_merge_bugs.inc
+disconnect con1;
+connection default;
+SET GLOBAL warp_index_min_rows = @save;
+
+--echo # foreign keys with the same name in two databases do not wait for each other
+CREATE DATABASE d1;
+CREATE DATABASE d2;
+--let $n= 2
+while ($n)
+{
+  eval CREATE TABLE d$n.p (id INT PRIMARY KEY) ENGINE = WARP;
+  eval CREATE TABLE d$n.c (id INT PRIMARY KEY, pid INT, CONSTRAINT f1 FOREIGN KEY (pid) REFERENCES p (id)) ENGINE = WARP;
+  eval INSERT INTO d$n.p VALUES (1), (2), (3);
+  --dec $n
+}
+connect (con1, localhost, root);
+SET warp_lock_wait_timeout = 1;
+connection default;
+BEGIN;
+DELETE FROM d1.p WHERE id = 3;
+connection con1;
+INSERT INTO d2.c VALUES (1, 3);
+--echo # but the ones of one database do
+--error ER_LOCK_WAIT_TIMEOUT
+INSERT INTO d1.c VALUES (1, 3);
+connection default;
+ROLLBACK;
+BEGIN;
+INSERT INTO d1.c VALUES (1, 2);
+connection con1;
+DELETE FROM d2.p WHERE id = 2;
+--error ER_LOCK_WAIT_TIMEOUT
+DELETE FROM d1.p WHERE id = 2;
+disconnect con1;
+connection default;
+COMMIT;
+SELECT * FROM d1.c;
+DROP DATABASE d1;
+DROP DATABASE d2;
+--source include/wait_until_count_sessions.inc

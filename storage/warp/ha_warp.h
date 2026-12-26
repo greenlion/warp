@@ -1889,7 +1889,10 @@ class ha_warp : public handler {
     if(per_cost == 0) {
       return handler::read_time(index, ranges, rows);
     }
-    return (double)THDVAR(table->in_use, index_cost_factor) * scan_time();
+    const double cost = (double)THDVAR(table->in_use, index_cost_factor) * scan_time();
+    /* The server adds a cost of about 2 to every scan of a table.  A range that
+       has all the rows of a small table must not be cheaper because of it. */
+    return rows >= stats.records ? cost + 3.0 / table->cost_model()->page_read_cost(1.0) : cost;
   }
   /* A lookup through an index (the optimizer asks for the cost of a number of
      separate accesses, and for the most that a lookup can cost) costs two
@@ -2078,8 +2081,10 @@ class ha_warp : public handler {
   void get_status();
   void update_status();
   /* the rows of an index lookup are not in the order of the key */
+  /* The rows of a key are in the order of the files, which is not the one of the
+     row ids after an UPDATE or a purge: an index merge must sort the row ids */
   ulong index_flags(uint, uint, bool) const {
-    return HA_READ_NEXT | HA_READ_RANGE;
+    return HA_READ_NEXT | HA_READ_RANGE | HA_KEY_SCAN_NOT_ROR;
   }
   
   // Functions to support indexing

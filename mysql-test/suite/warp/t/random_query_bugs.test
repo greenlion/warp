@@ -16,7 +16,7 @@ SET SESSION warp_parallel_hash_join = DEFAULT, warp_star_aggregation = DEFAULT, 
 CREATE TABLE t (pk INT PRIMARY KEY, i INT NOT NULL, x INT, KEY (i)) ENGINE = WARP;
 INSERT INTO t VALUES (1,5,1),(2,7,1),(3,5,1),(4,7,1),(5,5,1),(6,9,1),(7,7,1),(8,9,1);
 SET optimizer_switch = 'materialization=off,firstmatch=off,duplicateweedout=off,loosescan=on';
---let $plan= `EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM t a WHERE a.i IN (SELECT b.i FROM t b WHERE b.x = 1) AND a.i > 1`
+--let $plan= `EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM t a WHERE a.i IN (SELECT b.i FROM t b FORCE INDEX (i) WHERE b.x = 1) AND a.i > 1`
 --let $used= `SELECT INSTR("$plan", 'Remove duplicates from input sorted on i') > 0`
 --echo used: $used
 SET optimizer_switch = DEFAULT;
