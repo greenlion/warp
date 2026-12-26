@@ -14,7 +14,7 @@ INSERT INTO big1 VALUES (1, 4611686018427387904, 18446744073709551615, 100000000
                         (1, 2, 1, 2, -1, 1), (2, 4611686018427387900, 9223372036854775808, 999999999999999999, 9999999999999999.99, -1e200);
 CREATE TABLE big2 ENGINE=InnoDB AS SELECT * FROM big1;
 
-let $n = 25;
+let $n = 29;
 while ($n)
 {
   let $q = `SELECT ELT($n,
@@ -28,6 +28,10 @@ while ($n)
     'SELECT g, COUNT(*), MAX(id) FROM t1 GROUP BY g HAVING COUNT(*) < 18446744073709551615 ORDER BY g',
     'SELECT g, SUM(v) FROM t1 GROUP BY g HAVING SUM(v) IS NULL',
     'SELECT SUM(k * k), MAX(k * k), MIN(k * k) FROM big1',
+    'SELECT MAX(k * k * k), SUM(k * k * k), MIN(k * k * k), AVG(k * k * k) FROM big1',
+    'SELECT g, SUM(k * k * k), MIN(-k * k * k), COUNT(k * k * k) FROM big1 GROUP BY g ORDER BY g',
+    'SELECT SUM(k * k * k), MAX(k * k * k) FROM big1 WHERE k = 2',
+    'SELECT SUM(ABS(k * k * e)), MAX(ABS(k * k * e)), MIN(ABS(k * k * e)) FROM big1',
     'SELECT SUM(e * e), AVG(e * e), MAX(e * e) FROM big1',
     'SELECT g, SUM(e * e) FROM big1 GROUP BY g ORDER BY g',
     'SELECT SUM(f * f), 1 FROM big1',
@@ -45,11 +49,11 @@ while ($n)
     'SELECT MAX(d), MIN(b), COUNT(*) FROM t1 WHERE id > 100')`;
   let $i = `SELECT REPLACE(REPLACE("$q", 't1', 't2'), 'big1', 'big2')`;
   --echo $q
-  if ($n == 23)
+  if ($n == 27)
   {
     SET SESSION div_precision_increment = 30;
   }
-  if ($n == 24)
+  if ($n == 28)
   {
     SET SESSION sql_mode = 'PAD_CHAR_TO_FULL_LENGTH';
   }
@@ -66,15 +70,6 @@ while ($n)
   SET SESSION div_precision_increment = DEFAULT, sql_mode = DEFAULT;
   dec $n;
 }
-
---echo # WARP calculates decimals in 128 bits (38 digits): a value that does not fit is an error
---error ER_DATA_OUT_OF_RANGE
-SELECT SUM(k * k * k) FROM big1;
---error ER_DATA_OUT_OF_RANGE
-SELECT MAX(k * k * k) FROM big1;
-SELECT COUNT(k * k * k) FROM big1;
---echo # a value that fits, although the types allow larger ones
-SELECT SUM(k * k * k), MAX(k * k * k) FROM big1 WHERE k = 2;
 
 --echo # a prepared statement that is executed again without the aggregation of the engine
 PREPARE s FROM 'SELECT COUNT(v), COUNT(*), AVG(id) FROM t1';

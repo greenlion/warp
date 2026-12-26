@@ -258,7 +258,10 @@ static void warp_pa_calculate(const warp_pa_calc &calc, warp_pa_value *v) {
       const my_decimal *value = item->val_decimal(&buffer);
       v->null = item->null_value || value == nullptr;
       if(!v->null && !warp_pa_split_decimal(value, &v->i, &v->part)) {
-        my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "DECIMAL", "an aggregate");
+        /* more digits than the two parts have */
+        String text;
+        my_decimal2string(E_DEC_FATAL_ERROR, value, 0, 0, &text);
+        v->s.assign(text.ptr(), text.length());
       }
       break;
     }

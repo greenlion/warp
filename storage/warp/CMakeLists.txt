@@ -95,7 +95,7 @@ add_dependencies(warp fastbit-2.0.3)
 #add_dependencies(libSIMDCompressionAndIntersection libSIMDCompressionAndIntersection-external)
 #add_dependencies(warp fastbit libSIMDCompressionAndIntersection)
 #target_link_libraries(warp fastbit libSIMDCompressionAndIntersection)
-target_link_libraries(warp fastbit)
+target_link_libraries(warp fastbit extra::boost)
 
 #MYSQL_ADD_PLUGIN(warp_udf udf.cc
 #  MODULE_ONLY MODULE_OUTPUT_NAME "warp_udf")
