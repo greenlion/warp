@@ -1,0 +1,370 @@
+--echo #
+--echo # Edge cases of the maintenance of SYNCHRONOUS materialized views
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("cannot be updated from the binary log");
+call mtr.add_suppression("Unsafe statement written to the binary log");
+call mtr.add_suppression("ends before the position");
+call mtr.add_suppression("the saved binary log position");
+SET NAMES utf8mb4;
+--let $check = suite/warp/include/mview_cte_check.inc
+--let $mview_column_names =
+
+--echo # an ON condition that reads the columns of an outer joined table
+CREATE TABLE a (id INT PRIMARY KEY, x INT);
+CREATE TABLE c (id INT PRIMARY KEY, a INT, k INT);
+CREATE TABLE d (id INT PRIMARY KEY, k INT);
+INSERT INTO a VALUES (1, 1), (2, 2);
+INSERT INTO d VALUES (1, 0), (2, 5);
+--let $q1 = SELECT a.id AS aid, c.id AS cid, d.id AS did FROM a LEFT JOIN c ON c.a = a.id JOIN d ON d.k = COALESCE(c.k, 0)
+--let $q2 = SELECT a.id AS aid, c.id AS cid, d.id AS did FROM a LEFT JOIN (d LEFT JOIN c ON c.k = d.k) ON a.x = COALESCE(c.a, 1)
+--let $q3 = SELECT a.id AS aid, c.id AS cid, d.id AS did FROM a LEFT JOIN c ON c.a = a.id LEFT JOIN d ON d.k = c.k
+eval CREATE MATERIALIZED VIEW o1 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q1;
+eval CREATE MATERIALIZED VIEW o2 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q2;
+eval CREATE MATERIALIZED VIEW o3 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q3;
+--let $mview_columns = aid, cid, did
+--let $step = 1
+while ($step < 6)
+{
+  if ($step == 1)
+  {
+    INSERT INTO c VALUES (1, 1, 7);
+  }
+  if ($step == 2)
+  {
+    UPDATE c SET k = 5;
+  }
+  if ($step == 3)
+  {
+    INSERT INTO c VALUES (2, 2, 0), (3, 2, 5);
+  }
+  if ($step == 4)
+  {
+    UPDATE c SET a = 3 - a;
+  }
+  if ($step == 5)
+  {
+    DELETE FROM c;
+  }
+  --let $mview = o1
+  --let $mview_select = $q1
+  --source $check
+  --let $mview = o2
+  --let $mview_select = $q2
+  --source $check
+  --let $mview = o3
+  --let $mview_select = $q3
+  --source $check
+  --inc $step
+}
+--echo # only the views whose rows cannot be found otherwise are refreshed
+SELECT VARIABLE_VALUE > 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+DROP MATERIALIZED VIEW o1, o2, o3;
+DROP TABLE a, c, d;
+
+--echo # FLOAT values that need more than 6 digits
+CREATE TABLE f (id INT PRIMARY KEY, f FLOAT, x INT);
+INSERT INTO f VALUES (1, 1.2345678, 1), (2, 1.2345678, 5);
+--let $q1 = SELECT f, COUNT(*) AS n, MAX(x) AS m FROM f GROUP BY f
+--let $q2 = SELECT f, COUNT(DISTINCT x) AS n, 0 AS m FROM f GROUP BY f
+--let $q3 = SELECT x AS f, MIN(f) AS n, MAX(f) AS m FROM f GROUP BY x
+eval CREATE MATERIALIZED VIEW f1 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q1;
+eval CREATE MATERIALIZED VIEW f2 ENGINE=WARP REFRESH SYNCHRONOUS AS $q2;
+eval CREATE MATERIALIZED VIEW f3 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q3;
+--let $mview_columns = f + 0e0, n + 0e0, m + 0e0
+--let $step = 1
+while ($step < 4)
+{
+  if ($step == 1)
+  {
+    DELETE FROM f WHERE id = 2;
+  }
+  if ($step == 2)
+  {
+    INSERT INTO f VALUES (4, 1.2345678, 9), (5, 7.6543218, 9);
+  }
+  if ($step == 3)
+  {
+    DELETE FROM f WHERE id = 5;
+  }
+  --let $mview = f1
+  --let $mview_select = $q1
+  --source $check
+  --let $mview = f2
+  --let $mview_select = $q2
+  --source $check
+  --let $mview = f3
+  --let $mview_select = $q3
+  --source $check
+  --inc $step
+}
+DROP MATERIALIZED VIEW f1, f2, f3;
+DROP TABLE f;
+
+--echo # variables of the session that creates the view
+CREATE TABLE b (id INT PRIMARY KEY, a INT, b INT, d DATE);
+INSERT INTO b VALUES (1, 1, 3, '2024-01-01'), (2, 2, 3, '2024-05-01');
+SET div_precision_increment = 8, lc_time_names = 'de_DE', default_week_format = 3;
+--let $q1 = SELECT a / b AS r, COUNT(*) AS n FROM b GROUP BY a / b
+--let $q2 = SELECT id, a / b AS r, MONTHNAME(d) AS m, WEEK(d) AS w FROM b
+--let $q3 = SELECT id, a / b AS r, MONTHNAME(d) AS m, WEEK(d, 3) AS w FROM b
+eval CREATE MATERIALIZED VIEW s1 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q1;
+eval CREATE MATERIALIZED VIEW s2 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q2;
+SET div_precision_increment = DEFAULT, lc_time_names = DEFAULT, default_week_format = DEFAULT;
+UPDATE b SET a = a + 3, d = d + INTERVAL 1 YEAR;
+--let $mview = s1
+--let $mview_select = $q1
+--let $mview_columns = r, n
+--source $check
+--echo # WEEK() has the mode of the session that created the view
+--let $mview = s2
+--let $mview_select = $q3
+--let $mview_columns = id, r, m, w
+--source $check
+SELECT * FROM s2 ORDER BY id;
+DROP MATERIALIZED VIEW s1, s2;
+DROP TABLE b;
+
+--echo # views in WARP of tables with other character sets
+CREATE TABLE l (id INT PRIMARY KEY, s VARCHAR(10), k INT) CHARSET latin1 COLLATE latin1_swedish_ci;
+INSERT INTO l VALUES (1, 'a', 1), (2, 'b', 2);
+CREATE TABLE ln (s VARCHAR(10), k INT) CHARSET latin1 COLLATE latin1_swedish_ci;
+CREATE TABLE u (id INT PRIMARY KEY, s VARCHAR(10), k INT) CHARSET utf16;
+INSERT INTO u VALUES (1, 'ab', 1), (2, 'b', 1);
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+CREATE MATERIALIZED VIEW x ENGINE=WARP REFRESH SYNCHRONOUS AS SELECT s, COUNT(*) AS n FROM l GROUP BY s;
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+CREATE MATERIALIZED VIEW x ENGINE=WARP REFRESH SYNCHRONOUS AS SELECT DISTINCT s FROM l;
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+CREATE MATERIALIZED VIEW x ENGINE=WARP REFRESH SYNCHRONOUS AS SELECT s, k FROM ln;
+--echo # REFRESH MANUAL computes them from the table
+CREATE MATERIALIZED VIEW x ENGINE=WARP REFRESH MANUAL AS SELECT s, COUNT(*) AS n FROM l GROUP BY s;
+CREATE MATERIALIZED VIEW x2 ENGINE=WARP REFRESH MANUAL AS WITH y AS (SELECT s, COUNT(*) AS n FROM l GROUP BY s) SELECT y.n FROM y;
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+ALTER MATERIALIZED VIEW x REFRESH SYNCHRONOUS;
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+ALTER MATERIALIZED VIEW x2 REFRESH SYNCHRONOUS;
+DROP MATERIALIZED VIEW x, x2;
+--let $q1 = SELECT k, MAX(s) AS m, MIN(s) AS n FROM l GROUP BY k
+--let $q2 = SELECT s AS k, COUNT(DISTINCT id) AS m, COUNT(*) AS n FROM u GROUP BY s
+--let $q3 = SELECT k, MAX(s) AS m, 0 AS n FROM u GROUP BY k
+--let $q4 = SELECT s AS k, COUNT(DISTINCT id) AS m, MAX(s) AS n FROM l GROUP BY s
+eval CREATE MATERIALIZED VIEW l1 ENGINE=WARP REFRESH SYNCHRONOUS AS $q1;
+eval CREATE MATERIALIZED VIEW l2 ENGINE=WARP REFRESH SYNCHRONOUS AS $q2;
+eval CREATE MATERIALIZED VIEW l3 ENGINE=WARP REFRESH SYNCHRONOUS AS $q3;
+eval CREATE MATERIALIZED VIEW l4 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q4;
+--let $mview_columns = LOWER(CONVERT(k USING utf8mb4)), LOWER(CONVERT(m USING utf8mb4)), LOWER(CONVERT(n USING utf8mb4))
+--let $step = 1
+while ($step < 3)
+{
+  if ($step == 1)
+  {
+    INSERT INTO l VALUES (3, 'A', 1), (4, 'a', 1), (5, 'B', 1), (6, 'é', 2);
+    INSERT INTO u VALUES (4, 'AB', 1), (5, 'ü', 2), (6, '😀', 3);
+  }
+  if ($step == 2)
+  {
+    DELETE FROM l WHERE id IN (5, 6);
+    DELETE FROM u WHERE id = 2;
+  }
+  --let $mview = l1
+  --let $mview_select = $q1
+  --source $check
+  --let $mview = l2
+  --let $mview_select = $q2
+  --source $check
+  --let $mview = l3
+  --let $mview_select = $q3
+  --source $check
+  --let $mview = l4
+  --let $mview_select = $q4
+  --source $check
+  --inc $step
+}
+DROP MATERIALIZED VIEW l1, l2, l3, l4;
+DROP TABLE l, ln, u;
+
+--echo # sums of DOUBLE, of UNSIGNED, and JSON_ARRAYAGG
+CREATE TABLE s (id INT PRIMARY KEY, g INT, a DOUBLE, u BIGINT UNSIGNED);
+INSERT INTO s VALUES (1, 1, 1.5, 15), (2, 1, 2.5, 18446744073709551615), (3, 2, 7, 1);
+--let $q1 = SELECT g, SUM(a) AS s, AVG(a) AS av FROM s GROUP BY g
+--let $q2 = SELECT g, SUM(u) AS s, AVG(u) AS av FROM s GROUP BY g
+--let $q3 = SELECT id AS g, JSON_ARRAYAGG(u) AS s, 0 AS av FROM s GROUP BY id
+eval CREATE MATERIALIZED VIEW n1 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q1;
+eval CREATE MATERIALIZED VIEW n2 ENGINE=WARP REFRESH SYNCHRONOUS AS $q2;
+eval CREATE MATERIALIZED VIEW n3 ENGINE=InnoDB REFRESH SYNCHRONOUS AS $q3;
+--let $refreshes = `SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes'`
+--let $errors = `SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_apply_errors'`
+--let $mview_columns = g, s, av
+--let $step = 1
+while ($step < 4)
+{
+  if ($step == 1)
+  {
+    INSERT INTO s VALUES (4, 1, 1e20, 18446744073709551615);
+  }
+  if ($step == 2)
+  {
+    DELETE FROM s WHERE id = 4;
+  }
+  if ($step == 3)
+  {
+    UPDATE s SET a = NULL, u = 5 WHERE id = 2;
+  }
+  --let $mview = n1
+  --let $mview_select = $q1
+  --source $check
+  --let $mview = n2
+  --let $mview_select = $q2
+  --source $check
+  --let $mview = n3
+  --let $mview_select = $q3
+  --source $check
+  --inc $step
+}
+--echo # without errors and without a refresh
+--disable_query_log
+eval SELECT VARIABLE_VALUE - $refreshes AS refreshes FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+eval SELECT VARIABLE_VALUE - $errors AS errors FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_apply_errors';
+--enable_query_log
+DROP MATERIALIZED VIEW n1, n2, n3;
+DROP TABLE s;
+
+--echo # TRUNCATE of tables whose names are written in unusual ways
+CREATE TABLE `t``b` (id INT PRIMARY KEY, x INT);
+CREATE TABLE tn (id INT PRIMARY KEY, x INT);
+CREATE TABLE `tä` (id INT PRIMARY KEY, x INT);
+INSERT INTO `t``b` VALUES (1, 1);
+INSERT INTO tn VALUES (1, 1);
+INSERT INTO `tä` VALUES (1, 1);
+CREATE MATERIALIZED VIEW t1 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT id, x FROM `t``b`;
+CREATE MATERIALIZED VIEW t2 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT id, x FROM tn;
+CREATE MATERIALIZED VIEW t3 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT id, x FROM `tä`;
+--source suite/warp/include/mview_sync_wait.inc
+TRUNCATE TABLE `t``b`;
+USE mysql;
+TRUNCATE TABLE test.
+tn;
+USE test;
+SET character_set_client = latin1;
+SET @s = CONCAT('TRUNCATE TABLE `t', _latin1 X'E4', '`');
+SET character_set_client = utf8mb4;
+PREPARE s FROM @s;
+EXECUTE s;
+--let $mview_columns = id, x
+--let $mview = t1
+--let $mview_select = SELECT id, x FROM `t``b`
+--source $check
+--let $mview = t2
+--let $mview_select = SELECT id, x FROM tn
+--source $check
+--let $mview = t3
+--let $mview_select = SELECT id, x FROM `tä`
+--source $check
+DROP MATERIALIZED VIEW t1, t2, t3;
+DROP TABLE `t``b`, tn, `tä`;
+
+--echo # statements that change a table that they do not name
+CREATE TABLE b (id INT PRIMARY KEY, x INT);
+CREATE TABLE o (id INT PRIMARY KEY);
+INSERT INTO b VALUES (1, 1);
+CREATE VIEW bv AS SELECT * FROM b;
+CREATE TRIGGER tr AFTER INSERT ON o FOR EACH ROW UPDATE b SET x = NEW.id;
+CREATE MATERIALIZED VIEW v ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT id, x FROM b;
+--source suite/warp/include/mview_sync_wait.inc
+--disable_warnings
+SET binlog_format = STATEMENT;
+UPDATE bv SET x = 5;
+--let $mview = v
+--let $mview_select = SELECT id, x FROM b
+--source $check
+SELECT * FROM v;
+INSERT INTO o VALUES (6);
+--source $check
+SELECT * FROM v;
+SET binlog_format = ROW;
+--enable_warnings
+
+--echo # a transaction that is rolled back after it changed a MyISAM table
+CREATE TABLE my (id INT PRIMARY KEY, x INT) ENGINE=MyISAM;
+CREATE MATERIALIZED VIEW vm ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT id, x FROM my;
+CREATE MATERIALIZED VIEW vm2 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT x, COUNT(*) AS id FROM my GROUP BY x;
+--source suite/warp/include/mview_sync_wait.inc
+--disable_warnings
+SET binlog_format = STATEMENT;
+BEGIN;
+UPDATE b SET x = 70;
+INSERT INTO my SELECT id, x FROM b;
+ROLLBACK;
+BEGIN;
+UPDATE b SET x = 80;
+SAVEPOINT s1;
+INSERT INTO b VALUES (8, 8);
+INSERT INTO my SELECT id + 100, x FROM b;
+ROLLBACK TO SAVEPOINT s1;
+COMMIT;
+SET binlog_format = ROW;
+--enable_warnings
+--source $check
+--let $mview = vm
+--let $mview_select = SELECT id, x FROM my
+--source $check
+--let $mview = vm2
+--let $mview_select = SELECT x, COUNT(*) AS id FROM my GROUP BY x
+--source $check
+DROP MATERIALIZED VIEW vm, vm2;
+DROP TABLE my;
+--let $mview = v
+--let $mview_select = SELECT id, x FROM b
+
+--echo # RESET BINARY LOGS AND GTIDS while the daemon follows the binary log
+INSERT INTO b WITH RECURSIVE r AS (SELECT 10 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 900) SELECT n, n FROM r;
+--source $check
+RESET BINARY LOGS AND GTIDS;
+INSERT INTO b VALUES (5000, 1);
+--source $check
+DROP MATERIALIZED VIEW v;
+DROP VIEW bv;
+DROP TABLE b, o;
+
+--echo # a second TRUNCATE while the batch waits for a lock
+CREATE TABLE t1 (id INT PRIMARY KEY, x INT);
+CREATE TABLE t2 (id INT PRIMARY KEY, g INT);
+CREATE TABLE t3 LIKE t2;
+INSERT INTO t2 VALUES (1, 1);
+INSERT INTO t3 VALUES (1, 1);
+CREATE MATERIALIZED VIEW v1 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT id, x FROM t1;
+CREATE MATERIALIZED VIEW v2 ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT t2.g, COUNT(*) AS n FROM t2 JOIN t3 ON t2.g = t3.g GROUP BY t2.g;
+--source suite/warp/include/mview_sync_wait.inc
+--connect (con1, localhost, root)
+BEGIN;
+INSERT INTO t2 VALUES (100, 1);
+--connection default
+INSERT INTO t3 VALUES (5, 2);
+TRUNCATE TABLE t1;
+--sleep 1
+INSERT INTO t1 VALUES (7, 7);
+--let $mview = v1
+--let $mview_select = SELECT id, x FROM t1
+--source $check
+TRUNCATE TABLE t1;
+--source $check
+--connection con1
+COMMIT;
+--disconnect con1
+--connection default
+--source $check
+SELECT COUNT(*) FROM v1;
+--let $mview = v2
+--let $mview_select = SELECT t2.g, COUNT(*) AS n FROM t2 JOIN t3 ON t2.g = t3.g GROUP BY t2.g
+--let $mview_columns = g, n
+--source $check
+DROP MATERIALIZED VIEW v1, v2;
+DROP TABLE t1, t2, t3;
+
+--echo # a TIMESTAMP literal in the query of a view
+CREATE TABLE t (a INT, tm DATETIME);
+CREATE MATERIALIZED VIEW v REFRESH MANUAL AS SELECT a, COUNT(*) FROM t WHERE tm < TIMESTAMP'2024-02-29 12:30:00' GROUP BY a;
+DROP MATERIALIZED VIEW v;
+DROP TABLE t;
