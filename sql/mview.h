@@ -221,6 +221,9 @@ struct Mview_def {
   /// derived tables to a view table by table).
   std::string query_text;
   std::string query_db;
+  /// Not empty: why the view cannot be REFRESH SYNCHRONOUS.  A REFRESH
+  /// computes it from the base tables, but it cannot be maintained.
+  std::string manual_only;
   /// The view was made and is not filled yet: a view with hidden views and
   /// its hidden views are made first and then filled by one REFRESH.  The
   /// view is not maintained and not used for queries until then.
