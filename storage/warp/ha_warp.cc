@@ -1809,6 +1809,7 @@ int ha_warp::write_buffered_rows_to_disk() {
   bool written_ok = false;
   uint64_t part_number = 0;
   const uint64_t rows = writer->mRows();
+  ibis::fileManager::exceedLimitScope exceed_scope(true);
 
   mysql_mutex_lock(&share->mutex);
   try {
@@ -1886,6 +1887,8 @@ int ha_warp::write_buffered_rows_to_disk() {
    function or of a trigger).  The rows of such a statement stayed in the
    buffer of the handler: they were not read by the next statement, and they
    were lost when the handler was closed. */
+static uint64_t warp_cache_reserve();
+
 int ha_warp::flush_statement_rows() {
   int rc = 0;
   if(writer != NULL && writer->mRows() > 0) {
@@ -1896,6 +1899,13 @@ int ha_warp::flush_statement_rows() {
        fails for the files that other queries use). */
     ibis::fileManager::instance().flushFile(
         (std::string(share->data_dir_name) + "/-part.txt").c_str());
+  }
+  /* The writer keeps the memory of its buffers for the next statement.  It
+     may have more than warp_cache_size, which nobody else could use. */
+  if(writer != NULL && writer->mRows() == 0 &&
+     ibis::fileManager::bytesFree() < warp_cache_reserve()) {
+    delete writer;
+    writer = NULL;
   }
   return rc;
 }
@@ -1908,6 +1918,7 @@ int ha_warp::flush_statement_rows() {
 */
 int ha_warp::write_row(uchar *buf) {
   DBUG_ENTER("ha_warp::write_row");
+  ibis::fileManager::exceedLimitScope exceed_scope(true);
   try {
     DBUG_RETURN(write_row_impl(buf));
   } catch(...) {
@@ -3638,7 +3649,16 @@ static bool warp_partition_may_contain(const std::string &dir, const std::string
   return value >= lo && value <= hi;
 }
 
-int ha_warp::rnd_init(bool) {
+int ha_warp::rnd_init(bool scan) {
+  try {
+    return rnd_init_impl(scan);
+  } catch(const std::bad_alloc &) {
+    sql_print_error("WARP: out of memory reading the partitions of %s", share->data_dir_name);
+  }
+  return HA_ERR_OUT_OF_MEM;
+}
+
+int ha_warp::rnd_init_impl(bool) {
   DBUG_ENTER("ha_warp::rnd_init");
   const bool warp_pj_suspended = pj_suspended();
   if(star_agg && !warp_pj_suspended) {
@@ -9052,6 +9072,7 @@ warp_trx* ha_warp::trx_for_write() {
    the server calls external_lock for LOCK TABLES and for UNLOCK TABLES only,
    and start_stmt for every statement in between. */
 int ha_warp::start_stmt(THD *thd, thr_lock_type lock_type) {
+  ibis::fileManager::setExceedLimit(warp_may_exceed_cache(thd));
   if(begin_statement(thd, lock_type >= TL_WRITE_ALLOW_WRITE) == NULL) {
     return HA_ERR_OUT_OF_MEM;
   }
@@ -9075,11 +9096,13 @@ int ha_warp::register_trx_with_mysql(THD* thd, warp_trx* trx) {
 int ha_warp::external_lock(THD *thd, int lock_type){ 
     
   if (lock_type != F_UNLCK)  {
+    ibis::fileManager::setExceedLimit(warp_may_exceed_cache(thd));
     auto current_trx = begin_statement(thd, lock_type == F_WRLCK);
     if(current_trx == NULL) return HA_ERR_OUT_OF_MEM;
     current_trx->lock_count++;
   } else {
     // unlock the table
+    ibis::fileManager::setExceedLimit(false);
     cleanup_pushdown_info();
   }
 

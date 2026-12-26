@@ -589,6 +589,15 @@ static MYSQL_THDVAR_ULONG(max_degree_of_parallelism, PLUGIN_VAR_RQCMDARG,
    that it is not created again for every row.  The setting belongs to the
    calling thread and is restored afterward.  A value of 1 does everything
    one step after another. */
+/* Does the statement change data, or does a session of the server run it that
+   keeps a view up to date?  Such a statement does not fail because
+   warp_cache_size is small: when the files that nobody uses are removed from
+   the FastBit cache and that is not enough, it uses more memory. */
+static inline bool warp_may_exceed_cache(THD *thd) {
+  return thd != nullptr &&
+         (thd_sql_command(thd) != SQLCOM_SELECT || thd->system_thread != NON_SYSTEM_THREAD);
+}
+
 class warp_index_build_scope {
  public:
   warp_index_build_scope(THD *thd,
@@ -604,6 +613,7 @@ class warp_index_build_scope {
     if (!budget || budget->capacity() + 1 != dop) {
       budget = std::make_shared<ibis::util::ThreadBudget>(dop);
     }
+    budget->setExceedsCache(warp_may_exceed_cache(thd));
     return budget;
   }
   ibis::util::ThreadBudgetScope scope_;
@@ -1863,6 +1873,7 @@ class ha_warp : public handler {
   int update_row(const uchar *old_data, uchar *new_data);
   int delete_row(const uchar *buf);
   int rnd_init(bool scan = 1);
+  int rnd_init_impl(bool scan);
   /* aggregation inside the engine, see warp_star_agg.h.  The plan is made in
      push_to_engine, the result is computed by rnd_init and returned one
      group per row by rnd_next. */

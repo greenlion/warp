@@ -20999,6 +20999,8 @@ static void findParts(std::vector<ibis::part*> &found, const char *dir1,
     LOGGER(ibis::gVerbose > 1)
         << "util::gatherParts -- examining " << dir1;
 
+    // the metadata is small and has to be read, whatever is in the cache
+    ibis::fileManager::exceedLimitScope exceed(true);
     try {
         std::unique_ptr<ibis::part> tmp(new ibis::part(dir1, ro));
         if (tmp->name() != 0 && tmp->nColumns() > 0) {
@@ -21011,6 +21013,10 @@ static void findParts(std::vector<ibis::part*> &found, const char *dir1,
                 << "does not contain a valid \"-part.txt\" file "
                 "or contains an empty partition";
         }
+    }
+    catch (const std::bad_alloc&) {
+        // the rows of the partition must not be missing without an error
+        throw;
     }
     catch (const std::exception &e) {
         ibis::util::logMessage("gatherParts",

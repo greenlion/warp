@@ -98,6 +98,31 @@ public:
     /// an array for example).  Memory that is not made with the file manager
     /// is not made room for, it fails if the cache is full.
     void makeRoom(uint64_t nbytes);
+
+    /// Is there room for n more bytes in memory?  Files that nobody uses are
+    /// removed if needed.  It is also true if the calling thread may exceed
+    /// the limit.  It does not wait for other threads.
+    static bool haveRoom(size_t n);
+    /// The limit of the file manager is a limit for the files that are kept.
+    /// The work of some threads must not fail because of it, for example the
+    /// writing of rows: they remove the files that nobody uses, and when that
+    /// is not enough they use more memory than the limit.
+    static bool mayExceedLimit();
+    static void setExceedLimit(bool on);
+    static bool getExceedLimit();
+    /// The calling thread may exceed the limit during the lifetime of the
+    /// object, if on is true.  Otherwise nothing changes.
+    class exceedLimitScope {
+    public:
+	explicit exceedLimitScope(bool on) : saved_(getExceedLimit()) {
+	    if (on) setExceedLimit(true);
+	}
+	~exceedLimitScope() {setExceedLimit(saved_);}
+    private:
+	bool saved_;
+	exceedLimitScope(const exceedLimitScope&);
+	exceedLimitScope& operator=(const exceedLimitScope&);
+    };
     static storage* getFileSegment(const char* name, const int fdes,
 				   const off_t b, const off_t e);
 
@@ -231,6 +256,8 @@ private:
     static uint32_t pagesize;
 
     int unload(size_t size);	// try to unload size bytes
+    struct readGuard;
+    void evictIdle(size_t size);	// unload unused files without waiting
     /// Reads (and decompresses) a file into the storage object while the
     /// mutex of the file manager is released, so that the threads that need
     /// other files do not wait for the read.  The file is on the list of
