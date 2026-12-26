@@ -5397,6 +5397,14 @@ static std::string delta_column(size_t state) {
 static std::string lost_column(size_t state) {
   return "`mvd_l" + std::to_string(state) + "`";
 }
+/* The state has a second column in the change of a group, whether it has to
+   be computed again: a MIN or MAX that may be gone, a sum of FLOAT or
+   DOUBLE values that loses values. */
+static bool has_lost_column(const Mview_agg_state &state) {
+  return state.kind == Mview_agg_state::MIN ||
+         state.kind == Mview_agg_state::MAX ||
+         (state.kind == Mview_agg_state::SUM && state.approximate);
+}
 
 /**
   One term of the change of the groups: per group, the weighted row count
@@ -5426,8 +5434,12 @@ std::string Daemon::agg_term(size_t view, const std::string &from,
                " IS NOT NULL)), 0) AS " + delta_column(i);
         break;
       case Mview_agg_state::SUM:
-        sql += ", COALESCE(SUM(" + weight + " * " + arg + "), 0) AS " +
-               delta_column(i);
+        /* the weight as DECIMAL: -1 * UNSIGNED is out of range */
+        sql += ", COALESCE(SUM(CAST(" + weight + " AS DECIMAL(2,0)) * " + arg +
+               "), 0) AS " + delta_column(i);
+        if (has_lost_column(state))
+          sql += ", COALESCE(SUM(" + weight + " < 0 AND " + arg +
+                 " IS NOT NULL), 0) AS " + lost_column(i);
         break;
       case Mview_agg_state::MIN:
       case Mview_agg_state::MAX: {
@@ -5853,10 +5865,7 @@ bool Daemon::recompute_groups(size_t view, Sql_error *error) {
 size_t Daemon::agg_term_columns(const Mview_def &def) const {
   size_t columns = def.group_exprs.size() + 1;
   for (const Mview_agg_state &state : def.states)
-    columns += state.kind == Mview_agg_state::MIN ||
-                       state.kind == Mview_agg_state::MAX
-                   ? 2
-                   : 1;
+    columns += has_lost_column(state) ? 2 : 1;
   return columns;
 }
 
@@ -6264,10 +6273,7 @@ bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
       /* base tables are read: by a plain SELECT (see copy_rows) */
       size_t columns = def.group_exprs.size() + 1;
       for (const Mview_agg_state &state : def.states)
-        columns += state.kind == Mview_agg_state::MIN ||
-                           state.kind == Mview_agg_state::MAX
-                       ? 2
-                       : 1;
+        columns += has_lost_column(state) ? 2 : 1;
       if (copy_rows(term, columns, "INSERT INTO " + gd + " VALUES ", error))
         return true;
     } else if (exec("INSERT INTO " + gd + " " + term, error)) {
@@ -6280,8 +6286,11 @@ bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
   std::string lost;
   for (size_t i = 0; i < def.states.size(); i++) {
     const Mview_agg_state::Kind kind = def.states[i].kind;
-    if (kind == Mview_agg_state::MIN || kind == Mview_agg_state::MAX) {
-      sum += std::string(", ") + (kind == Mview_agg_state::MIN ? "MIN" : "MAX") +
+    if (has_lost_column(def.states[i])) {
+      sum += std::string(", ") +
+             (kind == Mview_agg_state::MIN   ? "MIN"
+              : kind == Mview_agg_state::MAX ? "MAX"
+                                             : "SUM") +
              "(" + delta_column(i) + "), SUM(" + lost_column(i) + ")";
       lost += std::string(lost.empty() ? "" : " OR ") + "`mvd`." +
               lost_column(i) + " > 0";
