@@ -1,0 +1,163 @@
+--echo #
+--echo # FOREIGN KEY of WARP tables with concurrent transactions
+--echo #
+--source include/count_sessions.inc
+
+call mtr.add_suppression("WARP LOCKWAIT");
+SET default_storage_engine = WARP;
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, g INT);
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT NOT NULL, v INT,
+  CONSTRAINT c_p FOREIGN KEY (pid) REFERENCES p (id));
+INSERT INTO p VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0);
+INSERT INTO c VALUES (30, 3, 0), (40, 4, 0), (50, 5, 0);
+connect (a, localhost, root,,);
+connect (b, localhost, root,,);
+
+--echo # A child is inserted: the delete of its parent waits, and fails
+connection a;
+BEGIN;
+INSERT INTO c VALUES (10, 1, 0);
+connection b;
+--send DELETE FROM p WHERE id = 1
+connection a;
+--sleep 0.3
+COMMIT;
+connection b;
+--error ER_ROW_IS_REFERENCED_2
+--reap
+
+--echo # The insert is rolled back: the parent is deleted
+connection a;
+BEGIN;
+INSERT INTO c VALUES (20, 2, 0);
+connection b;
+--send DELETE FROM p WHERE id = 2
+connection a;
+--sleep 0.3
+ROLLBACK;
+connection b;
+--reap
+
+--echo # The parent is deleted: the insert of a child waits, and fails
+connection a;
+BEGIN;
+DELETE FROM p WHERE id = 6;
+connection b;
+--send INSERT INTO c VALUES (60, 6, 0)
+connection a;
+--sleep 0.3
+COMMIT;
+connection b;
+--error ER_NO_REFERENCED_ROW_2
+--reap
+
+--echo # The child gets a new version while the parent is deleted: it is found
+connection a;
+BEGIN;
+UPDATE c SET v = 1 WHERE id = 30;
+connection b;
+--send DELETE FROM p WHERE id = 3
+connection a;
+--sleep 0.3
+COMMIT;
+connection b;
+--error ER_ROW_IS_REFERENCED_2
+--reap
+
+--echo # The child is deleted while the parent is deleted
+connection a;
+BEGIN;
+DELETE FROM c WHERE id = 40;
+connection b;
+--send DELETE FROM p WHERE id = 4
+connection a;
+--sleep 0.3
+COMMIT;
+connection b;
+--reap
+
+--echo # REPEATABLE READ: a child that is newer than the snapshot counts, and
+--echo # so does a parent, or a parent that was deleted
+connection a;
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+BEGIN;
+SELECT * FROM c ORDER BY id;
+SELECT COUNT(*) FROM p;
+connection b;
+INSERT INTO p VALUES (7, 0), (8, 0);
+INSERT INTO c VALUES (11, 1, 0);
+DELETE FROM c WHERE id IN (10, 50);
+DELETE FROM p WHERE id = 5;
+connection a;
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM p WHERE id = 1;
+INSERT INTO c VALUES (70, 7, 0);
+--error ER_NO_REFERENCED_ROW_2
+INSERT INTO c VALUES (51, 5, 0);
+COMMIT;
+SELECT * FROM p ORDER BY id;
+SELECT * FROM c ORDER BY id;
+DROP TABLE c, p;
+
+--echo # Sessions that insert, update and delete parents and children
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, g INT);
+CREATE TABLE c (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, pid INT NOT NULL, v INT,
+  FOREIGN KEY (pid) REFERENCES p (id));
+CREATE TABLE cc (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, pid INT NOT NULL, v INT,
+  FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE);
+CREATE TABLE done (what VARCHAR(10), n INT) ENGINE = InnoDB;
+DELIMITER |;
+CREATE PROCEDURE work(kind INT, seconds INT)
+BEGIN
+  DECLARE k INT;
+  DECLARE ok INT DEFAULT 0;
+  DECLARE until_time DATETIME(6) DEFAULT SYSDATE(6) + INTERVAL seconds SECOND;
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET ok = ok - 1;
+  WHILE SYSDATE(6) < until_time DO
+    SET k = 1 + FLOOR(RAND() * 8);
+    SET ok = ok + 1;
+    CASE kind
+      WHEN 0 THEN INSERT INTO p VALUES (k, 0);
+      WHEN 1 THEN DELETE FROM p WHERE id = k;
+      WHEN 2 THEN INSERT INTO c (pid, v) VALUES (k, 0);
+      WHEN 3 THEN DELETE FROM c WHERE pid = k;
+      WHEN 4 THEN UPDATE c SET v = v + 1 WHERE pid = k;
+      WHEN 5 THEN INSERT INTO cc (pid, v) VALUES (k, 0);
+      ELSE UPDATE cc SET v = v + 1 WHERE pid = k;
+    END CASE;
+  END WHILE;
+  INSERT INTO done VALUES (kind, ok);
+END|
+DELIMITER ;|
+--let $i = 0
+while ($i < 14)
+{
+  connect (w$i, localhost, root,,);
+  SET SESSION warp_lock_wait_timeout = 2;
+  --disable_query_log
+  --let $kind = `SELECT $i % 7`
+  --send_eval CALL work($kind, 8)
+  --enable_query_log
+  --inc $i
+}
+--let $i = 0
+while ($i < 14)
+{
+  connection w$i;
+  --disable_result_log
+  --reap
+  --enable_result_log
+  disconnect w$i;
+  --inc $i
+}
+connection default;
+SELECT COUNT(*) FROM c LEFT JOIN p ON p.id = c.pid WHERE p.id IS NULL;
+SELECT COUNT(*) FROM cc LEFT JOIN p ON p.id = cc.pid WHERE p.id IS NULL;
+--echo # every kind of work was done
+SELECT COUNT(DISTINCT what) FROM done WHERE n > 0;
+SELECT COUNT(*) - COUNT(DISTINCT id) FROM p;
+DROP PROCEDURE work;
+DROP TABLE done, cc, c, p;
+disconnect a;
+disconnect b;
+--source include/wait_until_count_sessions.inc

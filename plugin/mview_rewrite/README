@@ -32,6 +32,8 @@ with inner joins (views with outer joins are not used):
   NOT NULL foreign keys to unique keys (or the query rejects the NULLs):
   the foreign key join graph (section 3.2).  mview_rewrite_use_foreign_keys
   turns this off (foreign keys may be violated with foreign_key_checks=0).
+  InnoDB and WARP tables have foreign keys; those of WARP tables are not used
+  with innodb_native_foreign_keys=ON, nobody checks them then.
 - Aggregate views (section 3.3): the same groups (the stored states are
   read), or coarser groups (COUNT, SUM, MIN, MAX and AVG are rolled up from
   the states; MIN, MAX, BIT_AND, BIT_OR and DISTINCT aggregates of group

@@ -929,6 +929,8 @@ class warp_trx {
      transaction that deletes commits durably, see warp_trx::commit */
   bool wrote_relaxed = false;
   bool has_deletes = false;
+  /* the number of rows that the transaction deleted or updated */
+  uint64_t deletes_written = 0;
 
   /* the transaction is prepared (warp_xa.h), and its prepare is on disk */
   bool xa_prepared = false;
@@ -1211,6 +1213,10 @@ class warp_global_data {
   void register_open_trx(uint64_t trx);
 
   int create_lock(uint64_t lock_id, warp_trx* trx, int lock_type);
+
+  /* counts the commits of transactions that deleted rows, before their
+     deletes are in the delete bitmap (see warp_fk.h) */
+  std::atomic<uint64_t> delete_commits{0};
   int unlock(uint64_t rowid, warp_trx* trx);
   int downgrade_to_history_lock(uint64_t rowid, warp_trx* trx);
   int free_locks(warp_trx* trx);
@@ -1715,6 +1721,32 @@ class ha_warp : public handler {
   bool unique_keys_are_generated(const uchar *record);
   bool build_unique_cache();
   bool unique_row_exists(uint64_t rowid, uint64_t trx_id);
+
+  /* FOREIGN KEY, see warp_fk.h */
+  bool fk_check_handler() const;
+  bool fk_lookup_is_unique(key_part_map keypart_map) const;
+  int fk_unique_lookup(uchar *buf, const uchar *key, key_part_map keypart_map);
+  bool fk_looks_for_children() const;
+  int fk_lock(const uchar *record, key_part_map keypart_map, int lock_type);
+  int fk_lookup(uchar *buf, const uchar *key, key_part_map keypart_map);
+  int fk_flush_other_handlers();
+  int fk_scan_first(uchar *buf, const std::string &condition);
+  int fk_scan_start();
+  int fk_scan_next(uchar *buf);
+  int fk_scan_row(uint64_t rowid, uint64_t trx_id, bool *exists);
+  /* the keys that this statement has found and locked */
+  std::unordered_set<std::string> fk_found;
+  uint64_t fk_found_trx = 0;
+  uint64_t fk_found_query = 0;
+  uint64_t fk_found_deletes = 0;
+  uint fk_found_index = 0;
+  /* the open index scan looks for the rows of a foreign key */
+  bool fk_scan = false;
+  std::string fk_condition;
+  bool fk_scan_again = false;
+  bool fk_saw_deleted = false;
+  uint64_t fk_scan_delete_commits = 0;
+  std::unordered_set<uint64_t> fk_open_writers;
   /* the columns that find_current_row reads instead of the ones of the
      statement, when it is set */
   const MY_BITMAP *decode_only = nullptr;

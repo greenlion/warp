@@ -28,6 +28,7 @@
 #include "sql/dd/types/column.h"
 #include "sql/dd/types/foreign_key.h"
 #include "sql/dd/types/foreign_key_element.h"
+#include "sql/mysqld.h"
 #include "sql/dd/types/index.h"
 #include "sql/dd/types/index_element.h"
 #include "sql/dd/types/table.h"
@@ -136,6 +137,11 @@ void read_table(const dd::Abstract_table &abstract, Table_info *info) {
     if (usable && !key.empty()) info->unique_keys.push_back(std::move(key));
   }
 
+  /* The server checks the foreign keys of WARP tables, not the engine: with
+     innodb_native_foreign_keys nobody does, they can not be relied on. */
+  if (innodb_native_foreign_keys &&
+      my_strcasecmp(system_charset_info, info->engine.c_str(), "WARP") == 0)
+    return;
   for (const dd::Foreign_key *fk : table.foreign_keys()) {
     Table_info::Foreign_key key;
     key.ref_db = fk->referenced_table_schema_name().c_str();

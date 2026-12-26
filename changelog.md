@@ -48,6 +48,25 @@
   partition once after the server starts, and again only if its files changed
   or rows of it were deleted. A shutdown waits for one partition instead of
   the whole table.
+- **Foreign keys**: `FOREIGN KEY` clauses of WARP tables were ignored without a
+  warning. They are now stored and checked, with `ON DELETE` and `ON UPDATE`
+  (`CASCADE`, `SET NULL`, `RESTRICT`), by the foreign key checks of the server.
+  - The parent of a row is looked for in memory: loading 1.5 million rows into a
+    table with 4 foreign keys takes 7.2 s instead of 4.5 s. Deleting a parent or
+    changing its key scans the child table.
+  - Both tables must be WARP tables, neither partitioned, and the columns must
+    have the same type.
+  - `ALTER TABLE ... ADD FOREIGN KEY` copies the table to check its rows. With
+    `foreign_key_checks = OFF` it does not copy or check them. `DROP FOREIGN
+    KEY` does not copy the table.
+  - The keys are not checked with `innodb_native_foreign_keys = ON`, and are
+    ignored in new tables with `warp_atomic_ddl = OFF`.
+- **Query rewrite uses the foreign keys of WARP tables**: a view that joins a
+  large table to all its dimensions answers the queries that join some of them,
+  or none, if the columns of the foreign keys are `NOT NULL` or the query does
+  not want the rows with a `NULL`. `mview_rewrite_use_foreign_keys` turns it
+  off. Turn it off if rows were written with `foreign_key_checks = OFF` and may
+  have no parent: the results can be different.
 - **`KILL` ends more statements early**: rows that a killed `INSERT ... SELECT`
   or `CREATE MATERIALIZED VIEW` has buffered are not written any more, and the
   aggregations stop while the groups of the threads are merged.
@@ -65,6 +84,9 @@
   values**: a `FLOAT` was rounded to 6 digits, a `DOUBLE` could differ in its
   last digits. New rows are exact. The lost digits can not be restored, also
   not by `OPTIMIZE TABLE`: load the data again to correct it.
+- **`FOREIGN KEY` clauses now take effect**: a `CREATE TABLE` whose parent does
+  not exist fails, and so does writing a row without a parent. Tables that were
+  created before have no foreign keys, add them with `ALTER TABLE`.
 - **Replace `mysqld` and the plugins together**: the fixes of the joins on a
   range and of `XA COMMIT` are in the server.
 
@@ -88,6 +110,9 @@
 - **The server crashed when the FastBit cache was full while the rows of a
   parallel hash join were read.** The statement now fails with "Out of memory"
   (error 1041).
+- **Query rewrite did not find a view through a foreign key that can be NULL**
+  when the query excludes the rows with a `NULL`, unless
+  `mview_rewrite_use_filter_tree` was `OFF`.
 - **Views were filled twice**: when a materialized view was created before the
   daemon had read the last DDL statement on one of its tables in the binary
   log, the daemon refreshed the view although it had the change. Views store

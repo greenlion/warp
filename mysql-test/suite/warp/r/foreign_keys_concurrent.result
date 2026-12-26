@@ -1,0 +1,129 @@
+#
+# FOREIGN KEY of WARP tables with concurrent transactions
+#
+call mtr.add_suppression("WARP LOCKWAIT");
+SET default_storage_engine = WARP;
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, g INT);
+CREATE TABLE c (id INT NOT NULL PRIMARY KEY, pid INT NOT NULL, v INT,
+CONSTRAINT c_p FOREIGN KEY (pid) REFERENCES p (id));
+INSERT INTO p VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0);
+INSERT INTO c VALUES (30, 3, 0), (40, 4, 0), (50, 5, 0);
+# A child is inserted: the delete of its parent waits, and fails
+BEGIN;
+INSERT INTO c VALUES (10, 1, 0);
+DELETE FROM p WHERE id = 1;
+COMMIT;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+# The insert is rolled back: the parent is deleted
+BEGIN;
+INSERT INTO c VALUES (20, 2, 0);
+DELETE FROM p WHERE id = 2;
+ROLLBACK;
+# The parent is deleted: the insert of a child waits, and fails
+BEGIN;
+DELETE FROM p WHERE id = 6;
+INSERT INTO c VALUES (60, 6, 0);
+COMMIT;
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+# The child gets a new version while the parent is deleted: it is found
+BEGIN;
+UPDATE c SET v = 1 WHERE id = 30;
+DELETE FROM p WHERE id = 3;
+COMMIT;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+# The child is deleted while the parent is deleted
+BEGIN;
+DELETE FROM c WHERE id = 40;
+DELETE FROM p WHERE id = 4;
+COMMIT;
+# REPEATABLE READ: a child that is newer than the snapshot counts, and
+# so does a parent, or a parent that was deleted
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+BEGIN;
+SELECT * FROM c ORDER BY id;
+id	pid	v
+10	1	0
+30	3	1
+50	5	0
+SELECT COUNT(*) FROM p;
+COUNT(*)
+3
+INSERT INTO p VALUES (7, 0), (8, 0);
+INSERT INTO c VALUES (11, 1, 0);
+DELETE FROM c WHERE id IN (10, 50);
+DELETE FROM p WHERE id = 5;
+DELETE FROM p WHERE id = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+INSERT INTO c VALUES (70, 7, 0);
+INSERT INTO c VALUES (51, 5, 0);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `c_p` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+COMMIT;
+SELECT * FROM p ORDER BY id;
+id	g
+1	0
+3	0
+7	0
+8	0
+SELECT * FROM c ORDER BY id;
+id	pid	v
+11	1	0
+30	3	1
+70	7	0
+DROP TABLE c, p;
+# Sessions that insert, update and delete parents and children
+CREATE TABLE p (id INT NOT NULL PRIMARY KEY, g INT);
+CREATE TABLE c (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, pid INT NOT NULL, v INT,
+FOREIGN KEY (pid) REFERENCES p (id));
+CREATE TABLE cc (id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, pid INT NOT NULL, v INT,
+FOREIGN KEY (pid) REFERENCES p (id) ON DELETE CASCADE);
+CREATE TABLE done (what VARCHAR(10), n INT) ENGINE = InnoDB;
+CREATE PROCEDURE work(kind INT, seconds INT)
+BEGIN
+DECLARE k INT;
+DECLARE ok INT DEFAULT 0;
+DECLARE until_time DATETIME(6) DEFAULT SYSDATE(6) + INTERVAL seconds SECOND;
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET ok = ok - 1;
+WHILE SYSDATE(6) < until_time DO
+SET k = 1 + FLOOR(RAND() * 8);
+SET ok = ok + 1;
+CASE kind
+WHEN 0 THEN INSERT INTO p VALUES (k, 0);
+WHEN 1 THEN DELETE FROM p WHERE id = k;
+WHEN 2 THEN INSERT INTO c (pid, v) VALUES (k, 0);
+WHEN 3 THEN DELETE FROM c WHERE pid = k;
+WHEN 4 THEN UPDATE c SET v = v + 1 WHERE pid = k;
+WHEN 5 THEN INSERT INTO cc (pid, v) VALUES (k, 0);
+ELSE UPDATE cc SET v = v + 1 WHERE pid = k;
+END CASE;
+END WHILE;
+INSERT INTO done VALUES (kind, ok);
+END|
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SET SESSION warp_lock_wait_timeout = 2;
+SELECT COUNT(*) FROM c LEFT JOIN p ON p.id = c.pid WHERE p.id IS NULL;
+COUNT(*)
+0
+SELECT COUNT(*) FROM cc LEFT JOIN p ON p.id = cc.pid WHERE p.id IS NULL;
+COUNT(*)
+0
+# every kind of work was done
+SELECT COUNT(DISTINCT what) FROM done WHERE n > 0;
+COUNT(DISTINCT what)
+7
+SELECT COUNT(*) - COUNT(DISTINCT id) FROM p;
+COUNT(*) - COUNT(DISTINCT id)
+0
+DROP PROCEDURE work;
+DROP TABLE done, cc, c, p;

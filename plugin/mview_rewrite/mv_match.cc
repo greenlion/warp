@@ -612,8 +612,9 @@ bool Matcher::eliminate_extra_tables() {
           /* the view joins them (directly or transitively) */
           if (!m_vc.same(fid, cid)) ok = false;
           /* every row has a non-NULL foreign key, or the query does not
-             want the rows with a NULL */
-          if (from->columns[f].nullable &&
+             want the rows with a NULL.  The hub is made without a query,
+             it must not have a table that some query can do without. */
+          if (from->columns[f].nullable && !m_hub_mode &&
               !(m_v2q[i] >= 0 && null_rejected(fid)))
             ok = false;
           edge.pairs.emplace_back(fid, cid);
