@@ -911,7 +911,7 @@ struct warp_gja_sink : warp_pa_sink_base {
         case warp_pa_agg::AVG:
           ++st.count;
           if(a.value_kind == WARP_GJ_REAL) st.dsum += v.d;
-          else st.isum += v.i;
+          else st.add_sum(v.i);
           break;
         default: {   // MIN, MAX
           const bool is_min = a.kind == warp_pa_agg::MIN;
