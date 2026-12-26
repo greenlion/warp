@@ -1,0 +1,22 @@
+--echo # The same statements with InnoDB, and with WARP with the default settings
+--let $engine = InnoDB
+--source suite/warp/include/random_query_bugs.inc
+--let $engine = WARP
+--source suite/warp/include/random_query_bugs.inc
+--echo # and with the parallel join and aggregation for small tables
+SET warp_parallel_join_min_rows = 0, warp_parallel_min_rows = 1;
+--source suite/warp/include/random_query_bugs.inc
+SET warp_star_aggregation = OFF;
+--source suite/warp/include/random_query_bugs.inc
+SET warp_parallel_hash_join = OFF;
+--source suite/warp/include/random_query_bugs.inc
+SET SESSION warp_parallel_hash_join = DEFAULT, warp_star_aggregation = DEFAULT, warp_parallel_join_min_rows = DEFAULT, warp_parallel_min_rows = DEFAULT;
+
+--echo # LooseScan is used
+CREATE TABLE t (pk INT PRIMARY KEY, i INT NOT NULL, x INT, KEY (i)) ENGINE = WARP;
+INSERT INTO t VALUES (1,5,1),(2,7,1),(3,5,1),(4,7,1),(5,5,1),(6,9,1),(7,7,1),(8,9,1);
+SET optimizer_switch = 'materialization=off,firstmatch=off,duplicateweedout=off,loosescan=on';
+--replace_regex /\(cost=[^)]*\)//
+EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM t a WHERE a.i IN (SELECT b.i FROM t b WHERE b.x = 1) AND a.i > 1;
+SET optimizer_switch = DEFAULT;
+DROP TABLE t;

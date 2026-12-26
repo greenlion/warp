@@ -1509,6 +1509,29 @@ class ha_warp : public handler {
     }
   };
   warp_lookup_cache lookup_cache;
+  /* The rows of a range or of a lookup, in the order of the key.  A scan
+     returns them in the order of the table.  The indexes do not claim
+     HA_READ_ORDER, but the LooseScan strategy for semijoins reads any index in
+     its order (index_init with sorted). */
+  struct warp_sorted_rows {
+    bool active = false;
+    size_t row_size = 0;          // the row id and the record
+    std::vector<uchar> rows;
+    std::vector<uint32_t> order;
+    size_t pos = 0;
+    std::deque<std::string> blobs;   // the values that the records point to
+    void clear() {
+      active = false;
+      pos = 0;
+      std::vector<uchar>().swap(rows);
+      std::vector<uint32_t>().swap(order);
+      std::deque<std::string>().swap(blobs);
+    }
+  };
+  warp_sorted_rows sorted_rows;
+  bool index_sorted = false;
+  int first_index_row(uchar *buf);
+  int next_sorted_row(uchar *buf);
   bool lookup_cache_usable(const uchar *key, key_part_map keypart_map,
                            enum ha_rkey_function find_flag);
   bool lookup_cache_build(uchar *buf);

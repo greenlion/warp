@@ -419,18 +419,23 @@ int ha_warp_part::rnd_pos(uchar *buf, uchar *pos) {
 
 /* Index reads.  An index of WARP is a condition on its columns (see
    ha_warp::make_key_condition), the rows of a partition are not returned in
-   the order of the key and the partitions are read one after the other. */
+   the order of the key and the partitions are read one after the other, unless
+   the order is asked for: then the partitions sort their rows and the rows of
+   the partitions are merged. */
 
-int ha_warp_part::index_init(uint idx, bool) {
-  /* the rows are not in the order of the index, there is nothing to merge */
-  const int rc = ph_index_init_setup(idx, false);
+int ha_warp_part::index_init(uint idx, bool sorted) {
+  const int rc = ph_index_init_setup(idx, sorted);
   if (rc != 0) {
     return rc;
+  }
+  if (sorted) {
+    const int queue_rc = init_record_priority_queue();
+    if (queue_rc != 0) return queue_rc;
   }
   active_index = idx;
   for (uint i = m_part_info->get_first_used_partition(); i < MY_BIT_NONE;
        i = m_part_info->get_next_used_partition(i)) {
-    const int part_rc = m_parts[i]->ha_index_init(idx, false);
+    const int part_rc = m_parts[i]->ha_index_init(idx, sorted);
     if (part_rc != 0) {
       index_end();
       return part_rc;
@@ -449,6 +454,7 @@ int ha_warp_part::index_end() {
       m_index_inited[i] = false;
     }
   }
+  if (m_ordered) destroy_record_priority_queue();
   active_index = MAX_KEY;
   return rc;
 }

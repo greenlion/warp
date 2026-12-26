@@ -158,10 +158,19 @@
 
 ### Bug fixes
 
+- **Queries that a random query generator found**: `IN` and `EXISTS` with an
+  index and the LooseScan strategy returned rows repeatedly (an index of WARP
+  returns its rows in the order of the key when the server needs that);
+  parallel aggregation made one group of all rows when it grouped by a virtual
+  generated column; the parallel hash join returned all rows, or an error, for
+  `IN` and `BETWEEN` with a zero date or a very early date together with a later
+  one; and `IN` with an invalid date string and an expression lost rows with a
+  zero date.
 - **Memory that was never released**: the inner table of a nested loop join, and
   a table of a derived table or subquery that is computed for every outer row,
   lost the partition list of every scan but the last. A join of tables of 2000
-  and 50 rows lost 23 MB for each execution, until the server ended.
+  and 50 rows lost 23 MB for each execution, until the server ended. A `LEFT
+  JOIN ... WHERE b.pk IS NULL` could also return rows that have a match.
 - Rows of WARP tables: an UPDATE or DELETE that read the rows through an index
   could change the wrong row, a condition that was pushed down could lose rows,
   a failed statement in a transaction could leave some of its changes, and
