@@ -177,6 +177,10 @@ struct Mview_agg_state {
   /// For SUM: index in Mview_def::states of the COUNT state of the same
   /// argument.
   int count_state{-1};
+  /// For SUM: the sum of FLOAT or DOUBLE values.  What was lost in the
+  /// digits of a larger sum does not come back when a value is subtracted:
+  /// the groups that lose rows are computed again.
+  bool approximate{false};
 };
 
 /**

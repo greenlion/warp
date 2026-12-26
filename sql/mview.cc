@@ -300,6 +300,10 @@ std::string mview_def_to_json(const Mview_def &def,
       put(&w, "full", state.full_sql);
       w.Key("count_state");
       w.Int(state.count_state);
+      if (state.approximate) {
+        w.Key("approximate");
+        w.Bool(true);
+      }
       w.EndObject();
     }
     w.EndArray();
@@ -465,6 +469,7 @@ bool mview_def_from_dd(const char *db, const dd::Abstract_table &table,
         return true;
       }
       state.count_state = s["count_state"].GetInt();
+      (void)get(s, "approximate", &state.approximate);
       bool known = false;
       for (int k = 0; k <= Mview_agg_state::RECOMPUTE; k++) {
         if (kind == state_kind_names[k]) {

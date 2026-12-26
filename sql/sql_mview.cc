@@ -1655,8 +1655,10 @@ class Aggregate_builder {
       type = "decimal(" + std::to_string(precision) + "," +
              std::to_string(scale) + ")";
     }
-    return state(Mview_agg_state::SUM, arg_sql, "sum(" + arg_sql + ")", type,
-                 count);
+    const int sum = state(Mview_agg_state::SUM, arg_sql,
+                          "sum(" + arg_sql + ")", type, count);
+    m_def->states[sum].approximate = type == "double";
+    return sum;
   }
 
   /** The value of an aggregate function from the columns of the view. */
