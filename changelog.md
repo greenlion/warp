@@ -4,6 +4,18 @@
 
 ### New features
 
+- **Parallel aggregation of any expression of the columns of one table**:
+  `SUM(a = 'x')`, `SUM(CASE ...)`, `SUM(a / b)`, `MIN(UPPER(s))`,
+  `MAX(d + INTERVAL i DAY)`, `COUNT(DISTINCT i % 5)`. Comparisons, `AND`, `OR`,
+  `NOT`, `IN`, `BETWEEN`, `IS NULL`, `CASE`, `IF`, `COALESCE` and `+ - * / %`
+  are evaluated by the worker threads; for any other built-in function MySQL
+  evaluates the expression once for the distinct values of its columns.
+  Subqueries, stored and loadable functions, functions that are not
+  deterministic, and `MIN` and `MAX` of `TIMESTAMP`, `ENUM`, `SET` and `JSON`
+  are left to MySQL, and so are some expressions above a join. A warning is
+  given once for a value, not for every row. Three sums of `column = 'value'`
+  over 28 million rows: 52 s to 2.5 s. Status variables:
+  `Warp_parallel_aggregations` and `Warp_calculated_expressions`.
 - **WARP returns free memory to the operating system**: the C library keeps the
   memory that the threads of WARP free. A background thread returns it when the
   memory outside of the FastBit cache has grown by more than a quarter of

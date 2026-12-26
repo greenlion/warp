@@ -45,6 +45,8 @@
 #include <deque>
 #include <string_view>
 #include <unordered_map>
+#include <condition_variable>
+#include <shared_mutex>
 
 #include "mysql/strings/m_ctype.h"
 
@@ -56,7 +58,10 @@ static inline bool warp_pa_no(int line) {
 }
 
 /* the kinds of values that the engine aggregates */
-enum warp_pa_kind { PA_INT, PA_DEC, PA_REAL, PA_STR };
+/* The kinds after PA_STR are not columns of the groups: columns of other types
+   that only the Items of MySQL read (as the integers and strings that are
+   stored), dates and times, and an expression of which only NULL matters */
+enum warp_pa_kind { PA_INT, PA_DEC, PA_REAL, PA_STR, PA_RAW_INT, PA_RAW_STR, PA_TEMPORAL, PA_NULL };
 
 /* a column of the table that is read: a measure, a column of the GROUP BY, or
    a column that a DISTINCT aggregate reads */
@@ -68,6 +73,7 @@ struct warp_pa_col {
   bool nullable = false;
   const CHARSET_INFO *cs = nullptr;    // PA_STR
   Field *f = nullptr;
+  bool exact = false;                  // PA_STR of a DISTINCT expression: the bytes are the key, not the collation
 };
 
 /* A number of an expression: the program is a postfix form evaluated in
@@ -82,8 +88,91 @@ struct warp_pa_op {
   int shift_b = 0;
 };
 
+/* An operation of a general program (warp_pa_expr.h): the values may be NULL, and
+   integers, decimals and floating point numbers are mixed */
+static const int WARP_PA_STACK = 32;
+enum { WARP_PA_BIGINT_OVERFLOW = 1, WARP_PA_DOUBLE_OVERFLOW = 2, WARP_PA_DIVIDED_BY_ZERO = 4 };
+struct warp_pa_gop {
+  enum Kind { EQ, NE, LT, LE, GT, GE, ADD, SUB, MUL, DIV, MOD, COLUMN, CONSTANT, CALC, STRING, TRUTH, NOT, ISNULL,
+              AND, OR, SELECT, COALESCE } kind = CONSTANT;
+  Kind compare = EQ;           // STRING: how the column is compared with the constant
+  int slot = 0;                // COLUMN, STRING: position in warp_pa_plan::cols, CALC: in calcs
+  bool null = false;           // CONSTANT
+  warp_i128 value = 0;
+  double dvalue = 0;
+  bool real = false;           // the operation is made in double
+  bool real_a = false;         // ... and the operand is a double already
+  bool real_b = false;
+  int scale_a = 0;             // ... or a decimal of this scale
+  int scale_b = 0;
+  warp_i128 shift_a = 1;       // the operands are multiplied by it
+  warp_i128 shift_b = 1;
+  bool bigint = false;         // MySQL computes in BIGINT
+  bool is_unsigned = false;
+  bool round = false;          // DIV: the quotient has one digit more than the result
+  std::string text;            // STRING
+  const CHARSET_INFO *cs = nullptr;
+};
+
+/* A decimal of MySQL that may have many digits after the point: the integer
+   part and the fraction, with this number of digits, both with the sign */
+static const int WARP_PA_PART_SCALE = 27;
+
+/* a value that MySQL calculated */
+struct warp_pa_value {
+  bool null = true;
+  warp_i128 i = 0;             // PA_INT, PA_TEMPORAL, PA_DEC (the integer part)
+  warp_i128 part = 0;          // PA_DEC: the fraction
+  double d = 0;
+  std::string s;
+};
+
+struct warp_pa_cache {
+  static const size_t LIMIT = 100000;
+  std::shared_mutex mutex;
+  std::unordered_map<std::string, warp_pa_value> values;   // by the values of the columns
+};
+
+/* an expression that MySQL calculates for the distinct values of its columns */
+struct warp_pa_calc {
+  Item *item = nullptr;
+  int kind = PA_INT;
+  std::vector<int> cols;       // positions in warp_pa_plan::cols
+  std::shared_ptr<warp_pa_cache> cache;
+};
+
+/* the calculated values of the rows of a partition that pass the conditions */
+struct warp_pa_calculated {
+  std::vector<uint32_t> id;
+  std::vector<warp_pa_value> values;
+  const warp_pa_value &of(size_t i) const { return values[id[i]]; }
+};
+
+struct warp_pa_loaded;
+struct warp_pa_request {
+  const warp_pa_calc *calc = nullptr;
+  const std::vector<warp_pa_loaded> *loaded = nullptr;
+  std::vector<std::pair<uint32_t, uint32_t>> rows;   // position among the rows that pass, and the row
+  std::vector<warp_pa_value> *values = nullptr;
+  bool done = false;
+  bool ok = false;
+};
+
+/* the requests of the workers to the thread of the statement */
+struct warp_pa_calculator {
+  std::mutex mutex;
+  std::condition_variable wake_service;
+  std::condition_variable wake_workers;
+  std::deque<warp_pa_request *> requests;
+  size_t workers = 0;
+};
+
 struct warp_pa_prog {
   bool real = false;           // evaluated in double
+  bool general = false;        // evaluated by warp_pa_eval_general
+  std::vector<warp_pa_gop> gops;
+  std::vector<int> calcs;      // calculated values the program reads
+  bool wide = false;           // the sum of the values is kept in two parts
   int scale = 0;               // integer program: the scale of the result
   std::vector<warp_pa_op> ops;
   std::vector<int> cols;       // columns the program reads (positions in warp_pa_plan::cols)
@@ -110,6 +199,11 @@ struct warp_pa_agg {
   const CHARSET_INFO *str_cs = nullptr;  // MIN, MAX of a string: the collation that orders the values
   int result_kind = PA_INT;    // PA_INT, PA_DEC, PA_REAL, PA_STR: the kind of the sum or of the extreme value
   int result_scale = 0;        // PA_DEC
+  int calc = -1;               // the argument is this calculated value (warp_pa_plan::calcs)
+  std::string text;            // the argument, for messages
+  bool split = false;          // SUM, AVG, MIN, MAX of a decimal with many digits: isum and fsum are its parts
+  Item_field *temporal_holder = nullptr;   // MIN, MAX of dates and times
+  Field *temporal_field = nullptr;
   /* the constants that replace the argument */
   Item_decimal *dec_holder = nullptr;
   Item_int *int_holder = nullptr;
@@ -120,10 +214,12 @@ struct warp_pa_agg {
 /* what has been added for one aggregate of one group */
 struct warp_pa_state {
   warp_i128 isum = 0;
+  warp_i128 fsum = 0;          // the fractions of a split decimal
   double dsum = 0;
   uint64_t count = 0;          // values that were not NULL
   bool have = false;           // MIN, MAX: a value was seen
   warp_i128 ival = 0;
+  warp_i128 fval = 0;          // MIN, MAX of a split decimal: the fraction
   double dval = 0;
   std::string sval;            // MIN, MAX of a string: the string
 };
@@ -179,6 +275,10 @@ struct warp_pa_plan {
      they are not part of the key of the group. */
   std::vector<int> carry_cols;
   std::vector<warp_pa_agg> aggs;
+  std::vector<warp_pa_calc> calcs;      // the expressions that MySQL calculates
+  warp_pa_calculator calculator;
+  std::atomic<int> overflowed{-1};      // the aggregate whose argument is out of range
+  std::atomic<int> reported{0};         // WARP_PA_BIGINT_OVERFLOW, ...: what the expressions reported
   std::vector<warp_pa_having> having;
   /* The groups with the same GROUP BY columns are next to each other: the
      aggregation of MySQL that reads them is not preceded by a sort */
@@ -469,7 +569,7 @@ static bool warp_pa_field_kind(Field *field, warp_pa_col *col) {
 
 static int warp_pa_add_col(warp_pa_plan *plan, Field *field) {
   for(size_t i = 0; i < plan->cols.size(); ++i) {
-    if(plan->cols[i].field == field->field_index()) return (int)i;
+    if(plan->cols[i].field == field->field_index()) return plan->cols[i].kind <= PA_STR ? (int)i : -1;
   }
   warp_pa_col col;
   if(!warp_pa_field_kind(field, &col)) {
@@ -605,6 +705,9 @@ static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, 
     if(func->argument_count() != 2) {
       return warp_pa_no(__LINE__);
     }
+    if(func->result_type() == INT_RESULT && func->unsigned_flag) {
+      return warp_pa_no(__LINE__);   // a negative result is an error: a general program checks it
+    }
     int sa = 0, sb = 0;
     if(!warp_pa_compile(func->arguments()[0], plan, prog, &sa) ||
        !warp_pa_compile(func->arguments()[1], plan, prog, &sb)) {
@@ -628,9 +731,43 @@ static bool warp_pa_compile(Item *item, warp_pa_plan *plan, warp_pa_prog *prog, 
   return warp_pa_no(__LINE__);
 }
 
+static std::string warp_pa_decimal_text(warp_i128 value, int scale);
+struct warp_pa_loaded;
+
+/* the integer part and the fraction of a decimal */
+static bool warp_pa_split_decimal(const my_decimal *dec, warp_i128 *whole, warp_i128 *part) {
+  my_decimal rounded;
+  if(dec->frac > WARP_PA_PART_SCALE) {
+    my_decimal_round(E_DEC_FATAL_ERROR, dec, WARP_PA_PART_SCALE, false, &rounded);
+    dec = &rounded;
+  }
+  String text;
+  my_decimal2string(E_DEC_FATAL_ERROR, dec, 0, 0, &text);
+  bool negative = false;
+  int digits = -1, before = 0;
+  warp_i128 w = 0, f = 0;
+  for(size_t i = 0; i < text.length(); ++i) {
+    const char ch = text.ptr()[i];
+    if(ch == '-') negative = true;
+    else if(ch == '.') digits = 0;
+    else if(ch < '0' || ch > '9') continue;
+    else if(digits < 0) {
+      w = w * 10 + (ch - '0');
+      if(w != 0 && ++before > 27) return false;   // the sum of many of them has to fit too
+    } else if(digits < WARP_PA_PART_SCALE) {
+      f = f * 10 + (ch - '0');
+      ++digits;
+    }
+  }
+  for(int k = std::max(digits, 0); k < WARP_PA_PART_SCALE; ++k) f *= 10;
+  *whole = negative ? -w : w;
+  *part = negative ? -f : f;
+  return true;
+}
+
 /* the program of an argument: the kind and the scale of the result must be the
    ones that MySQL gives the argument (its type) */
-static bool warp_pa_program(Item *arg, warp_pa_plan *plan, warp_pa_prog *prog) {
+static bool warp_pa_simple_program(Item *arg, warp_pa_plan *plan, warp_pa_prog *prog) {
   prog->real = warp_pa_is_real(arg);
   int scale = 0;
   if(!warp_pa_compile(arg, plan, prog, &scale)) {
@@ -654,6 +791,9 @@ static bool warp_pa_program(Item *arg, warp_pa_plan *plan, warp_pa_prog *prog) {
   return true;
 }
 
+static bool warp_pa_program(Item *arg, warp_pa_plan *plan, warp_pa_prog *prog);
+static bool warp_pa_can_calculate(Item *item, const TABLE *table);
+
 /* The fields of the table that the expression reads: for the DISTINCT
    aggregates, which are not replaced */
 static bool warp_pa_fields_of(Item *item, warp_pa_plan *plan, std::vector<int> *cols) {
@@ -671,23 +811,60 @@ static bool warp_pa_fields_of(Item *item, warp_pa_plan *plan, std::vector<int> *
      item->type() == Item::STRING_ITEM) {
     return true;
   }
-  if(item->type() == Item::FUNC_ITEM) {
-    Item_func *func = down_cast<Item_func *>(item);
-    switch(func->functype()) {
-      case Item_func::PLUS_FUNC:
-      case Item_func::MINUS_FUNC:
-      case Item_func::MUL_FUNC:
-      case Item_func::DIV_FUNC:
-        break;
-      default:
-        return warp_pa_no(__LINE__);
+  /* Any other expression: MySQL evaluates it for every group.  The strings of a
+     group are not only equal in their collation but the same (LENGTH(s)). */
+  if(!warp_pa_can_calculate(item, plan->table)) return false;
+  bool ok = true;
+  WalkItem(item, enum_walk::PREFIX, [&](Item *i) {
+    if(i->type() == Item::FIELD_ITEM) {
+      const int slot = warp_pa_add_col(plan, down_cast<Item_field *>(i)->field);
+      if(slot < 0) {
+        ok = false;
+      } else {
+        if(plan->cols[slot].kind == PA_STR) {
+          if(slot < (int)plan->group_cols) ok = false;   // the groups of MySQL are the ones of the collation
+          plan->cols[slot].exact = true;
+        }
+        if(std::find(cols->begin(), cols->end(), slot) == cols->end()) cols->push_back(slot);
+      }
     }
-    for(uint i = 0; i < func->argument_count(); ++i) {
-      if(!warp_pa_fields_of(func->arguments()[i], plan, cols)) return false;
-    }
-    return true;
+    return !ok;
+  });
+  return ok || warp_pa_no(__LINE__);
+}
+
+/* the kinds of the calculated values are not columns of the groups */
+static int warp_pa_add_col(warp_pa_plan *plan, Field *field);
+
+#include "warp_pa_expr.h"
+
+/* the program of an argument that is a number */
+static bool warp_pa_program(Item *arg, warp_pa_plan *plan, warp_pa_prog *prog) {
+  const size_t ncols = plan->cols.size();
+  if(warp_pa_simple_program(arg, plan, prog)) return true;
+  plan->cols.resize(ncols);
+  *prog = warp_pa_prog();
+  if(!warp_pa_is_number(arg)) return warp_pa_no(__LINE__);
+  prog->general = true;
+  warp_pa_general compiler{plan, prog};
+  warp_pa_type type;
+  const size_t ncalcs = plan->calcs.size();
+  bool ok = compiler.compile(arg, &type);
+  if(ok) {
+    prog->real = type.kind == PA_REAL;
+    prog->scale = type.scale;
+    ok = prog->real == (arg->result_type() == REAL_RESULT) && type.digits + type.scale <= 38 &&
+         type.scale <= WARP_PA_PART_SCALE;
   }
-  return warp_pa_no(__LINE__);
+  if(!ok) {
+    plan->cols.resize(ncols);
+    plan->calcs.resize(ncalcs);
+    *prog = warp_pa_prog();
+    return warp_pa_no(__LINE__);
+  }
+  /* the sum of 10^10 values has to fit in 38 digits */
+  prog->wide = type.digits + type.scale > 28;
+  return true;
 }
 
 static uint64_t warp_pa_rows_of(ha_warp *handler) {
@@ -761,7 +938,7 @@ static void warp_pa_add_having(warp_pa_plan *plan, Item *having) {
       continue;
     }
     const warp_pa_agg &agg = plan->aggs[index];
-    if(agg.kind == warp_pa_agg::AVG) continue;
+    if(agg.kind == warp_pa_agg::AVG || agg.split) continue;
     warp_pa_having h;
     h.agg = index;
     h.op = op;
@@ -794,6 +971,40 @@ static void warp_pa_add_having(warp_pa_plan *plan, Item *having) {
   }
 }
 
+
+/* MIN and MAX of an expression that MySQL calculates */
+static bool warp_pa_plan_extreme(Item *arg, Item_sum *sum, warp_pa_plan *plan, warp_pa_agg *agg) {
+  const enum_field_types type = arg->data_type();
+  if(type == MYSQL_TYPE_DATE || type == MYSQL_TYPE_NEWDATE || type == MYSQL_TYPE_DATETIME || type == MYSQL_TYPE_TIME) {
+    agg->result_kind = PA_TEMPORAL;
+  } else if(is_temporal_type(type) && type != MYSQL_TYPE_YEAR) {
+    return warp_pa_no(__LINE__);   // a TIMESTAMP is compared in UTC
+  } else if(arg->result_type() == STRING_RESULT) {
+    const Item *real = arg->real_item();
+    if(type == MYSQL_TYPE_JSON || type == MYSQL_TYPE_GEOMETRY || type == MYSQL_TYPE_ENUM || type == MYSQL_TYPE_SET ||
+       sum->result_type() != STRING_RESULT ||
+       (real->type() == Item::FIELD_ITEM &&
+        (down_cast<const Item_field *>(real)->field->real_type() == MYSQL_TYPE_ENUM ||
+         down_cast<const Item_field *>(real)->field->real_type() == MYSQL_TYPE_SET))) {
+      return warp_pa_no(__LINE__);
+    }
+    agg->result_kind = PA_STR;
+    agg->str_cs = arg->collation.collation;
+  } else if(arg->result_type() != sum->result_type()) {
+    return warp_pa_no(__LINE__);
+  } else if(arg->result_type() == DECIMAL_RESULT) {
+    agg->result_kind = PA_DEC;
+    agg->split = true;
+  } else if(arg->result_type() == REAL_RESULT) {
+    agg->result_kind = PA_REAL;
+  } else if(arg->result_type() == INT_RESULT) {
+    agg->result_kind = PA_INT;
+  } else {
+    return warp_pa_no(__LINE__);
+  }
+  agg->calc = warp_pa_add_calc(plan, arg, agg->result_kind);
+  return agg->calc >= 0;
+}
 
 /* The plan for the aggregation agg_path of a query block, or none.  scan is the
    scan of the table below it. */
@@ -887,6 +1098,11 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
       return (warp_pa_no(__LINE__), none);
     }
     agg.replaced = true;
+    {
+      String text;
+      arg->print(thd, &text, QT_ORDINARY);
+      agg.text.assign(text.ptr(), text.length());
+    }
     switch(type) {
       case Item_sum::COUNT_FUNC: {
         /* COUNT(*) has a constant, COUNT(x) counts the values that are not NULL */
@@ -898,17 +1114,27 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
         if(arg->real_item()->type() == Item::FIELD_ITEM) {
           Field *field = down_cast<Item_field *>(arg->real_item())->field;
           if(field == nullptr || field->table != table) return (warp_pa_no(__LINE__), none);
-          agg.str_col = warp_pa_add_col(plan.get(), field);
+          agg.str_col = warp_pa_add_any_col(plan.get(), field);
           if(agg.str_col < 0) return none;
         } else if(!warp_pa_program(arg, plan.get(), &agg.prog)) {
-          return none;
+          agg.calc = warp_pa_add_calc(plan.get(), arg, PA_NULL);
+          if(agg.calc < 0) return none;
         }
         break;
       }
       case Item_sum::SUM_FUNC:
       case Item_sum::AVG_FUNC: {
         agg.kind = type == Item_sum::SUM_FUNC ? warp_pa_agg::SUM : warp_pa_agg::AVG;
-        if(!warp_pa_program(arg, plan.get(), &agg.prog)) return none;
+        if(!warp_pa_program(arg, plan.get(), &agg.prog)) {
+          /* MySQL adds the values as decimals or as floating point numbers */
+          if(sum->result_type() != REAL_RESULT && sum->result_type() != DECIMAL_RESULT) return none;
+          agg.result_kind = sum->result_type() == REAL_RESULT ? PA_REAL : PA_DEC;
+          agg.split = agg.result_kind == PA_DEC;
+          agg.calc = warp_pa_add_calc(plan.get(), arg, agg.result_kind);
+          if(agg.calc < 0) return none;
+          break;
+        }
+        agg.split = agg.prog.wide;
         if(agg.prog.real) {
           if(sum->result_type() != REAL_RESULT && !(agg.kind == warp_pa_agg::AVG && sum->result_type() == REAL_RESULT)) {
             return (warp_pa_no(__LINE__), none);
@@ -928,7 +1154,7 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
            down_cast<Item_field *>(arg->real_item())->field != nullptr &&
            down_cast<Item_field *>(arg->real_item())->field->table == table) {
           Field *field = down_cast<Item_field *>(arg->real_item())->field;
-          const int slot = warp_pa_add_col(plan.get(), field);
+          const int slot = warp_pa_add_any_col(plan.get(), field);
           if(slot < 0) return none;
           if(plan->cols[slot].kind == PA_STR) {
             /* MySQL finds the smallest and largest value of an ENUM */
@@ -939,7 +1165,10 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
             break;
           }
         }
-        if(!warp_pa_program(arg, plan.get(), &agg.prog)) return none;
+        if(!warp_pa_program(arg, plan.get(), &agg.prog)) {
+          if(!warp_pa_plan_extreme(arg, sum, plan.get(), &agg)) return none;
+          break;
+        }
         if(agg.prog.real) {
           if(sum->result_type() != REAL_RESULT) return (warp_pa_no(__LINE__), none);
           agg.result_kind = PA_REAL;
@@ -1063,6 +1292,9 @@ static std::shared_ptr<warp_pa_plan> warp_pa_make_plan(THD *thd, AccessPath *agg
       if(!agg.replaced) continue;
       for(int c : agg.prog.cols) allowed.insert(plan->cols[c].field);
       if(agg.str_col >= 0) allowed.insert(plan->cols[agg.str_col].field);
+    }
+    for(const auto &calc : plan->calcs) {
+      for(int c : calc.cols) allowed.insert(plan->cols[c].field);
     }
     for(Field **field = table->field; *field; ++field) {
       if(bitmap_is_set(table->read_set, (*field)->field_index()) &&
@@ -1302,6 +1534,8 @@ struct warp_pa_loaded {
 };
 
 
+#include "warp_pa_expr_run.h"
+
 /* The groups of a worker (or of the merge): the keys are in one buffer, the
    groups in blocks, and the table is open addressing, so that a group costs no
    allocation for its key and its place in the table. */
@@ -1445,8 +1679,37 @@ static inline bool warp_pa_eval_real(const warp_pa_prog &prog, const std::vector
   return true;
 }
 
+/* adds a value of a general program or a calculated value to an aggregate */
+static inline void warp_pa_add_value(const warp_pa_agg &agg, const warp_pa_value &v, warp_pa_state *st) {
+  ++st->count;
+  if(agg.kind == warp_pa_agg::COUNT_COL) return;
+  if(agg.kind == warp_pa_agg::SUM || agg.kind == warp_pa_agg::AVG) {
+    if(agg.result_kind == PA_REAL) {
+      st->dsum += v.d;
+    } else {
+      st->isum += v.i;
+      st->fsum += v.part;
+    }
+    return;
+  }
+  const bool is_min = agg.kind == warp_pa_agg::MIN;
+  int c;
+  if(!st->have) c = is_min ? -1 : 1;
+  else if(agg.result_kind == PA_STR) c = warp_pa_collation_cmp(agg.str_cs, v.s, st->sval);
+  else if(agg.result_kind == PA_REAL) c = v.d < st->dval ? -1 : (v.d > st->dval ? 1 : 0);
+  else if(v.i != st->ival) c = v.i < st->ival ? -1 : 1;
+  else c = v.part < st->fval ? -1 : (v.part > st->fval ? 1 : 0);
+  if(is_min ? c >= 0 : c <= 0) return;
+  st->have = true;
+  st->ival = v.i;
+  st->fval = v.part;
+  st->dval = v.d;
+  if(agg.result_kind == PA_STR) st->sval = v.s;
+}
+
 /* adds the rows [lo, hi) of the rows that pass the conditions of a partition */
-static void warp_pa_slice(const warp_pa_plan &plan, const std::vector<warp_pa_loaded> &loaded,
+static void warp_pa_slice(warp_pa_plan &plan, const std::vector<warp_pa_loaded> &loaded,
+                          const std::vector<warp_pa_calculated> &calculated,
                           const std::vector<uint32_t> &hit_rows, const std::vector<uint8_t> &invisible,
                           size_t lo, size_t hi, warp_pa_worker *worker) {
   const size_t nkeys = plan.key_cols.size();
@@ -1454,6 +1717,9 @@ static void warp_pa_slice(const warp_pa_plan &plan, const std::vector<warp_pa_lo
   std::string key;
   std::string collation_key;
   std::vector<warp_pa_cell> cells(ncells);
+  std::vector<warp_i128> units(plan.aggs.size(), 1);
+  for(size_t m = 0; m < plan.aggs.size(); ++m) units[m] = warp_pa_pow10(plan.aggs[m].prog.scale);
+  int reported = 0;
   for(size_t i = lo; i < hi; ++i) {
     const size_t row = hit_rows[i];
     if(!invisible.empty() && invisible[row]) {
@@ -1498,7 +1764,8 @@ static void warp_pa_slice(const warp_pa_plan &plan, const std::vector<warp_pa_lo
         default: {
           const std::string &s = (*ld.strs)[i];
           if(in_key) {
-            warp_pa_collation_key(col.cs, s, &collation_key);
+            if(col.exact) collation_key = s;
+            else warp_pa_collation_key(col.cs, s, &collation_key);
             const uint32_t length = (uint32_t)collation_key.size();
             key.append((const char *)&length, sizeof(length));
             key.append(collation_key);
@@ -1521,6 +1788,36 @@ static void warp_pa_slice(const warp_pa_plan &plan, const std::vector<warp_pa_lo
         continue;
       }
       warp_pa_state &st = group.states[m];
+      if(agg.calc >= 0) {
+        const warp_pa_value &v = calculated[agg.calc].of(i);
+        if(!v.null) warp_pa_add_value(agg, v, &st);
+        continue;
+      }
+      if(agg.prog.general) {
+        warp_pa_gval g;
+        warp_pa_eval_general(agg.prog, plan.cols, loaded, calculated, i, row, &g);
+        reported |= g.flags;
+        if(g.flags & (WARP_PA_BIGINT_OVERFLOW | WARP_PA_DOUBLE_OVERFLOW)) plan.overflowed = (int)m;
+        if(g.null) continue;
+        if(agg.kind == warp_pa_agg::SUM || agg.kind == warp_pa_agg::AVG) {
+          ++st.count;
+          if(agg.prog.real) {
+            st.dsum += g.d;
+          } else if(agg.split) {
+            /* a scale of the parts of its own: see warp_pa_split_result */
+            st.isum += g.i / units[m];
+            st.fsum += g.i % units[m];
+          } else {
+            st.isum += g.i;
+          }
+        } else {
+          warp_pa_value v;
+          v.i = g.i;
+          v.d = g.d;
+          warp_pa_add_value(agg, v, &st);
+        }
+        continue;
+      }
       switch(agg.kind) {
         case warp_pa_agg::COUNT_ALL:
           break;
@@ -1551,7 +1848,8 @@ static void warp_pa_slice(const warp_pa_plan &plan, const std::vector<warp_pa_lo
             bool overflow = false;
             if(warp_pa_eval_int(agg.prog, plan.cols, loaded, i, row, &v, &overflow)) {
               if(overflow) {
-                const_cast<warp_pa_plan &>(plan).overflow = true;
+                plan.overflowed = (int)m;
+                plan.overflow = true;
                 return;
               }
               st.isum += v;
@@ -1598,6 +1896,7 @@ static void warp_pa_slice(const warp_pa_plan &plan, const std::vector<warp_pa_lo
       }
     }
   }
+  if(reported != 0) plan.reported |= reported;
 }
 
 /* the rows of one partition */
@@ -1669,6 +1968,7 @@ static bool warp_pa_partition(warp_pa_plan &plan, ibis::part *part, const warp_s
     }
     switch(col.kind) {
       case PA_INT:
+      case PA_RAW_INT:
         if(!ld.ints.load(column, nrows)) {
           *error = std::string("could not read column ") + name + " of " + dir;
           return false;
@@ -1714,6 +2014,22 @@ static bool warp_pa_partition(warp_pa_plan &plan, ibis::part *part, const warp_s
     }
   }
 
+  /* the expressions that MySQL calculates */
+  std::vector<warp_pa_calculated> calculated(plan.calcs.size());
+  for(size_t c = 0; c < plan.calcs.size(); ++c) {
+    const auto counts = [&](size_t row) {
+      if(!invisible.empty() && invisible[row]) return false;
+      if(!plan.semi_active) return true;
+      const warp_pa_loaded &kl = loaded[plan.semi_slot];
+      const bool is_null = kl.has_nulls && kl.nulls.get(row) != 0;
+      return is_null ? plan.semi_null : plan.semi_has(kl.ints.get(row));
+    };
+    if(!warp_pa_calculate_partition(plan, plan.calcs[c], loaded, hit_rows, counts, &calculated[c])) {
+      *error = "could not calculate an expression";
+      return false;
+    }
+  }
+
   /* the rows are processed in slices, at the same time if the thread budget of
      the statement has threads to spare */
   const size_t min_slice = std::max<size_t>(THDVAR(plan.thd, parallel_min_rows), 1);
@@ -1728,7 +2044,7 @@ static bool warp_pa_partition(warp_pa_plan &plan, ibis::part *part, const warp_s
   auto run_slice = [&](size_t k) {
     try {
       workers[k].plan = &plan;
-      warp_pa_slice(plan, loaded, hit_rows, invisible, hit_rows.size() * k / nslices,
+      warp_pa_slice(plan, loaded, calculated, hit_rows, invisible, hit_rows.size() * k / nslices,
                     hit_rows.size() * (k + 1) / nslices, &workers[k]);
     } catch(...) {
       slice_error[k] = std::current_exception();
@@ -1768,6 +2084,7 @@ static void warp_pa_merge_group(const warp_pa_plan &plan, warp_pa_group *dst, wa
     warp_pa_state &d = dst->states[m];
     warp_pa_state &s = src.states[m];
     d.isum += s.isum;
+    d.fsum += s.fsum;
     d.dsum += s.dsum;
     d.count += s.count;
     if(agg.kind == warp_pa_agg::MIN || agg.kind == warp_pa_agg::MAX) {
@@ -1780,10 +2097,12 @@ static void warp_pa_merge_group(const warp_pa_plan &plan, warp_pa_group *dst, wa
         better = is_min ? c < 0 : c > 0;
       }
       else if(agg.result_kind == PA_REAL) better = is_min ? s.dval < d.dval : s.dval > d.dval;
-      else better = is_min ? s.ival < d.ival : s.ival > d.ival;
+      else if(s.ival != d.ival) better = is_min ? s.ival < d.ival : s.ival > d.ival;
+      else better = is_min ? s.fval < d.fval : s.fval > d.fval;
       if(better) {
         d.have = true;
         d.ival = s.ival;
+        d.fval = s.fval;
         d.dval = s.dval;
         d.sval = std::move(s.sval);
       }
@@ -2027,6 +2346,12 @@ static bool warp_pja_execute(warp_pa_plan &plan, std::string *error) {
   return true;
 }
 
+/* the argument that is out of range, for the message */
+static std::string warp_pa_argument_text(const warp_pa_plan &plan) {
+  const int m = plan.overflowed;
+  return m >= 0 && !plan.aggs[m].text.empty() ? plan.aggs[m].text : "an aggregate";
+}
+
 static bool warp_pa_execute(warp_pa_plan &plan, std::string *error) {
   if(plan.pj) {
     return warp_pja_execute(plan, error);
@@ -2035,6 +2360,8 @@ static bool warp_pa_execute(warp_pa_plan &plan, std::string *error) {
   plan.groups.clear();
   plan.pos = 0;
   plan.overflow = false;
+  plan.overflowed = -1;
+  plan.reported = 0;
   warp_star_snapshot snap;
   warp_trx *trx = warp_get_trx(plan.handler->ht, thd);
   if(trx == nullptr) {
@@ -2108,8 +2435,37 @@ static bool warp_pa_execute(warp_pa_plan &plan, std::string *error) {
     }
   };
   std::vector<std::thread> threads;
-  for(size_t id = 1; id < workers; ++id) threads.emplace_back(worker, id);
-  worker(0);
+  if(plan.calcs.empty()) {
+    for(size_t id = 1; id < workers; ++id) threads.emplace_back(worker, id);
+    worker(0);
+  } else {
+    /* this thread evaluates the expressions for the workers */
+    warp_pa_calculator &c = plan.calculator;
+    for(size_t id = 0; id < workers; ++id) {
+      {
+        std::lock_guard<std::mutex> guard(c.mutex);
+        ++c.workers;
+      }
+      try {
+        threads.emplace_back([&, id]() {
+          worker(id);
+          std::lock_guard<std::mutex> guard(c.mutex);
+          --c.workers;
+          c.wake_service.notify_one();
+        });
+      } catch(const std::system_error &) {
+        std::lock_guard<std::mutex> guard(c.mutex);
+        --c.workers;
+        if(id == 0) {
+          failed = true;
+          std::lock_guard<std::mutex> error_guard(error_mutex);
+          first_error = "could not start a thread";
+        }
+        break;
+      }
+    }
+    warp_pa_service(plan);
+  }
   for(auto &t : threads) t.join();
   for(auto &part : parts) {
     delete part;
@@ -2119,9 +2475,26 @@ static bool warp_pa_execute(warp_pa_plan &plan, std::string *error) {
     *error = "interrupted";
     return false;
   }
-  if(plan.overflow) {
-    *error = "BIGINT value is out of range in a SUM";
+  if(thd->is_error()) {
+    *error = "reported";   // by the evaluation of an expression
     return false;
+  }
+  if(plan.overflow || (plan.reported & WARP_PA_BIGINT_OVERFLOW)) {
+    my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "BIGINT", warp_pa_argument_text(plan).c_str());
+    *error = "reported";
+    return false;
+  }
+  if(plan.reported & WARP_PA_DOUBLE_OVERFLOW) {
+    my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "DOUBLE", warp_pa_argument_text(plan).c_str());
+    *error = "reported";
+    return false;
+  }
+  if((plan.reported & WARP_PA_DIVIDED_BY_ZERO) && (thd->variables.sql_mode & MODE_ERROR_FOR_DIVISION_BY_ZERO)) {
+    push_warning(thd, Sql_condition::SL_WARNING, ER_DIVISION_BY_ZERO, ER_THD(thd, ER_DIVISION_BY_ZERO));
+    if(thd->is_error()) {
+      *error = "reported";
+      return false;
+    }
   }
   if(!first_error.empty()) {
     *error = first_error;
@@ -2197,6 +2570,14 @@ static void warp_pa_to_decimal(my_decimal *out, warp_i128 value, int scale) {
   str2my_decimal(E_DEC_FATAL_ERROR, text.c_str(), out, &parsed_end);
 }
 
+/* the decimal of the integer part and the fraction */
+static void warp_pa_split_result(my_decimal *out, const warp_pa_agg &agg, warp_i128 whole, warp_i128 part) {
+  my_decimal a, b;
+  warp_pa_to_decimal(&a, whole, 0);
+  warp_pa_to_decimal(&b, part, agg.calc >= 0 ? WARP_PA_PART_SCALE : agg.prog.scale);
+  my_decimal_add(E_DEC_FATAL_ERROR, out, &a, &b);
+}
+
 /* ---------------------------------------------------------------------- */
 /* the handler                                                            */
 /* ---------------------------------------------------------------------- */
@@ -2266,6 +2647,9 @@ int ha_warp::pa_run() {
         plan.thd->send_kill_message();
         return HA_ERR_QUERY_INTERRUPTED;
       }
+      if(error == "reported") {
+        return HA_ERR_INTERNAL_ERROR;
+      }
       if(error.compare(0, 6, "BIGINT") == 0) {
         my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "BIGINT", error.c_str());
         return HA_ERR_INTERNAL_ERROR;
@@ -2285,6 +2669,7 @@ int ha_warp::pa_run() {
   }
   plan.computed = true;
   plan.pos = 0;
+  if(!plan.pj) ++warp_parallel_aggregations;
   if(getenv("WARP_PA_TRACE") != nullptr) {
     sql_print_warning("WARP: parallel aggregation of %s: %zu groups in %.3f s", share->data_dir_name,
                       plan.groups.size(),
@@ -2390,7 +2775,8 @@ int ha_warp::pa_next(uchar *) {
           agg.real_holder->null_value = st.count == 0;
         } else {
           my_decimal decimal;
-          warp_pa_to_decimal(&decimal, st.count == 0 ? 0 : st.isum, agg.result_scale);
+          if(agg.split) warp_pa_split_result(&decimal, agg, st.isum, st.fsum);
+          else warp_pa_to_decimal(&decimal, st.count == 0 ? 0 : st.isum, agg.result_scale);
           agg.dec_holder->set_decimal_value(&decimal);
           agg.dec_holder->null_value = st.count == 0;
         }
@@ -2399,12 +2785,27 @@ int ha_warp::pa_next(uchar *) {
       case warp_pa_agg::MAX:
         if(agg.result_kind == PA_STR) {
           agg.str_holder->assign(st.sval, !st.have);
+        } else if(agg.result_kind == PA_TEMPORAL) {
+          Field *field = agg.temporal_field;
+          if(!st.have) {
+            field->set_null();
+          } else {
+            field->set_notnull();
+            if(warp_is_time_type(field->real_type())) {
+              field->store_time(warp_decode_time((uint64_t)st.ival), field->decimals());
+            } else {
+              MYSQL_TIME ltime;
+              TIME_from_longlong_datetime_packed(&ltime, (longlong)st.ival);
+              field->store_time(&ltime, field->decimals());
+            }
+          }
         } else if(agg.result_kind == PA_REAL) {
           agg.real_holder->value = st.dval;
           agg.real_holder->null_value = !st.have;
         } else if(agg.result_kind == PA_DEC) {
           my_decimal decimal;
-          warp_pa_to_decimal(&decimal, st.have ? st.ival : 0, agg.result_scale);
+          if(agg.split) warp_pa_split_result(&decimal, agg, st.ival, st.fval);
+          else warp_pa_to_decimal(&decimal, st.have ? st.ival : 0, agg.result_scale);
           agg.dec_holder->set_decimal_value(&decimal);
           agg.dec_holder->null_value = !st.have;
         } else {
@@ -2527,6 +2928,16 @@ static bool warp_pa_install(THD *thd, std::shared_ptr<warp_pa_plan> plan, Access
           a.str_holder = new (thd->mem_root) warp_pa_string("", 0, argument->collation.collation);
           a.str_holder->collation = argument->collation;
           a.item->set_arg(thd, 0, a.str_holder);
+        } else if(a.result_kind == PA_TEMPORAL) {
+          /* a field that is in no record */
+          a.temporal_field = argument->tmp_table_field_from_field_type(plan->table, false);
+          uchar *memory = (uchar *)thd->mem_root->Alloc(a.temporal_field->pack_length() + 1);
+          memset(memory, 0, a.temporal_field->pack_length() + 1);
+          a.temporal_field->move_field(memory + 1, memory, 1);
+          a.temporal_field->set_field_index(0);
+          a.temporal_holder = new (thd->mem_root) Item_field(a.temporal_field);
+          a.temporal_holder->set_nullable(true);
+          a.item->set_arg(thd, 0, a.temporal_holder);
         } else if(a.result_kind == PA_REAL) {
           a.real_holder = new (thd->mem_root) Item_float(0.0, argument->decimals);
           a.item->set_arg(thd, 0, a.real_holder);

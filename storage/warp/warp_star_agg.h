@@ -180,6 +180,7 @@ struct warp_star_col {
   ibis::array_t<int32_t> i32;
   ibis::array_t<uint32_t> u32;
   ibis::array_t<int64_t> i64;
+  ibis::array_t<uint64_t> u64;
 
   bool load(const ibis::column *col, size_t nrows) {
     if(col == nullptr) {
@@ -195,6 +196,7 @@ struct warp_star_col {
       case ibis::INT:    rc = col->getValuesArray(&i32); n = i32.size(); break;
       case ibis::UINT:   rc = col->getValuesArray(&u32); n = u32.size(); break;
       case ibis::LONG:   rc = col->getValuesArray(&i64); n = i64.size(); break;
+      case ibis::ULONG:  rc = col->getValuesArray(&u64); n = u64.size(); break;
       default: return false;
     }
     return rc == 0 && n == nrows;
@@ -207,6 +209,7 @@ struct warp_star_col {
       case ibis::USHORT: return u16[i];
       case ibis::INT:    return i32[i];
       case ibis::UINT:   return u32[i];
+      case ibis::ULONG:  return (int64_t)u64[i];
       default:           return i64[i];
     }
   }
