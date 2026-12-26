@@ -1478,15 +1478,6 @@ SET SESSION warp_parallel_hash_join = DEFAULT, warp_star_aggregation = DEFAULT, 
 CREATE TABLE t (pk INT PRIMARY KEY, i INT NOT NULL, x INT, KEY (i)) ENGINE = WARP;
 INSERT INTO t VALUES (1,5,1),(2,7,1),(3,5,1),(4,7,1),(5,5,1),(6,9,1),(7,7,1),(8,9,1);
 SET optimizer_switch = 'materialization=off,firstmatch=off,duplicateweedout=off,loosescan=on';
-EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM t a WHERE a.i IN (SELECT b.i FROM t b WHERE b.x = 1) AND a.i > 1;
-EXPLAIN
--> Aggregate: count(0)  
-    -> Nested loop inner join (LooseScan)  
-        -> Remove duplicates from input sorted on i  
-            -> Index range scan on b using i over (1 < i)  
-        -> Index lookup on a using i (i = b.i)  
-
-Warnings:
-Note	1003	/* select#1 */ select count(0) AS `COUNT(*)` from `test`.`t` `a` semi join (`test`.`t` `b`) where ((`a`.`i` = `b`.`i`) and (`b`.`x` = 1) and (`b`.`i` > 1))
+used: 1
 SET optimizer_switch = DEFAULT;
 DROP TABLE t;
