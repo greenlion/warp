@@ -1106,7 +1106,8 @@ Field *result_field(THD *thd, Item *item, TABLE *tmp_table) {
   collation of the connection.  The rows of the view are computed in an
   internal session (Internal_session, the WARP_MVIEW daemon), whose collation
   may be another one than that of the user who creates the view, and the daemon
-  compares the values with the columns of the view.
+  compares the values with the internal columns of the view.  The columns of the
+  user keep the collation of the expression.
 */
 const CHARSET_INFO *internal_collation(THD *thd, Item *item,
                                        const Field *field) {
@@ -1723,7 +1724,9 @@ class Aggregate_builder {
         return sql_item(quote(column(state(
             is_min ? Mview_agg_state::MIN : Mview_agg_state::MAX, value_sql,
             std::string(is_min ? "min(" : "max(") + value_sql + ")",
-            column_type(field, m_warp), -1))));
+            column_type(field, m_warp,
+                        internal_collation(m_thd, sum->get_arg(0), field)),
+            -1))));
       }
       case Item_sum::STD_FUNC:
       case Item_sum::VARIANCE_FUNC: {
@@ -1844,8 +1847,7 @@ bool build_aggregate_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
   for (Item *item : qb->visible_fields()) {
     Field *field = result_field(thd, item, &tmp_table);
     if (field == nullptr) return true;
-    types.push_back(
-        column_type(field, warp, internal_collation(thd, item, field)));
+    types.push_back(column_type(field, warp));
   }
   Aggregate_builder builder(thd, warp, group_items, def, &tmp_table);
   std::vector<std::string> user_definitions;

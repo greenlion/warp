@@ -60,6 +60,8 @@ INSERT INTO cc VALUES (1, '2020-01-01', 1, 'a'), (2, '2020-02-01', 2, 'A'), (3, 
 eval CREATE MATERIALIZED VIEW v3 ENGINE=InnoDB AS $sel3;
 eval CREATE MATERIALIZED VIEW w3 ENGINE=WARP AS $sel3;
 eval CREATE MATERIALIZED VIEW v4 ENGINE=InnoDB AS $sel4;
+CREATE MATERIALIZED VIEW v5 ENGINE=InnoDB AS SELECT a DIV 4 AS g, COUNT(*) AS c, MIN(HEX(a)) AS n, MAX(DATE_FORMAT(d, '%Y-%m')) AS m FROM cc GROUP BY a DIV 4;
+SELECT table_name, column_name, collation_name FROM information_schema.columns WHERE table_name IN ('v3', 'w3', 'v5') AND table_schema = 'test' AND collation_name IS NOT NULL ORDER BY 1, 2;
 --let $step= 3
 while ($step)
 {
@@ -83,9 +85,13 @@ SELECT * FROM v3;
 --sorted_result
 SELECT * FROM w3;
 SELECT c, m FROM v4 ORDER BY c, m;
+--sorted_result
+SELECT * FROM v5;
+--sorted_result
+SELECT a DIV 4 AS g, COUNT(*) AS c, MIN(HEX(a)) AS n, MAX(DATE_FORMAT(d, '%Y-%m')) AS m FROM cc GROUP BY a DIV 4;
 SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_apply_errors';
 SET NAMES utf8mb4;
-DROP MATERIALIZED VIEW v3, w3, v4;
+DROP MATERIALIZED VIEW v3, w3, v4, v5;
 DROP TABLE cc;
 
 --echo # XA transactions

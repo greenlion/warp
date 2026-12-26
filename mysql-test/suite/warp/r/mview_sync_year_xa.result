@@ -45,6 +45,17 @@ INSERT INTO cc VALUES (1, '2020-01-01', 1, 'a'), (2, '2020-02-01', 2, 'A'), (3, 
 CREATE MATERIALIZED VIEW v3 ENGINE=InnoDB AS SELECT DATE_FORMAT(d, '%Y-%m') AS s, COUNT(*) AS c, MAX(a) AS m, SUM(a) AS x FROM cc GROUP BY DATE_FORMAT(d, '%Y-%m');
 CREATE MATERIALIZED VIEW w3 ENGINE=WARP AS SELECT DATE_FORMAT(d, '%Y-%m') AS s, COUNT(*) AS c, MAX(a) AS m, SUM(a) AS x FROM cc GROUP BY DATE_FORMAT(d, '%Y-%m');
 CREATE MATERIALIZED VIEW v4 ENGINE=InnoDB AS SELECT CONCAT(s, 'x') AS s, COUNT(*) AS c, MAX(a) AS m FROM cc GROUP BY CONCAT(s, 'x');
+CREATE MATERIALIZED VIEW v5 ENGINE=InnoDB AS SELECT a DIV 4 AS g, COUNT(*) AS c, MIN(HEX(a)) AS n, MAX(DATE_FORMAT(d, '%Y-%m')) AS m FROM cc GROUP BY a DIV 4;
+SELECT table_name, column_name, collation_name FROM information_schema.columns WHERE table_name IN ('v3', 'w3', 'v5') AND table_schema = 'test' AND collation_name IS NOT NULL ORDER BY 1, 2;
+TABLE_NAME	COLUMN_NAME	COLLATION_NAME
+v3	mv$g0	utf8mb4_0900_ai_ci
+v3	s	utf8mb4_general_ci
+v5	m	utf8mb4_general_ci
+v5	mv$s0	utf8mb4_0900_ai_ci
+v5	mv$s1	utf8mb4_0900_ai_ci
+v5	n	utf8mb4_general_ci
+w3	mv$g0	utf8mb4_0900_ai_ci
+w3	s	utf8mb4_general_ci
 INSERT INTO cc VALUES (4, '2020-02-01', 9, 'a'), (5, '2021-01-01', 1, 'B');
 UPDATE cc SET a = a + 1 WHERE id < 3;
 DELETE FROM cc WHERE id = 4;
@@ -64,11 +75,17 @@ SELECT c, m FROM v4 ORDER BY c, m;
 c	m
 2	3
 2	3
+SELECT * FROM v5;
+g	c	n	m
+0	4	1	2021-01
+SELECT a DIV 4 AS g, COUNT(*) AS c, MIN(HEX(a)) AS n, MAX(DATE_FORMAT(d, '%Y-%m')) AS m FROM cc GROUP BY a DIV 4;
+g	c	n	m
+0	4	1	2021-01
 SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_apply_errors';
 VARIABLE_NAME	VARIABLE_VALUE
 Warp_mview_apply_errors	0
 SET NAMES utf8mb4;
-DROP MATERIALIZED VIEW v3, w3, v4;
+DROP MATERIALIZED VIEW v3, w3, v4, v5;
 DROP TABLE cc;
 # XA transactions
 CREATE TABLE other (id INT PRIMARY KEY);
