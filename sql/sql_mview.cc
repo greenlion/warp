@@ -80,6 +80,7 @@
 #include "sql/sql_error.h"
 #include "sql/sql_lex.h"
 #include "sql/sql_list.h"
+#include "sql/sql_locale.h"  // my_locale_en_US
 #include "sql/sql_plugin.h"
 #include "sql/sql_show.h"
 #include "sql/sql_table.h"
@@ -296,6 +297,38 @@ void add_once(std::vector<Lock_request> *requests, const char *db,
   utf8mb4).  The commits of the internal statements are commits in the
   middle of a statement: they do not consume the GTID of the statement.
 */
+/**
+  The variables that change the value of an expression and are not part of
+  the definition of a view have the same values in every session that
+  computes rows of views: these, and the sessions of the WARP_MVIEW daemon.
+*/
+class Format_variables {
+ public:
+  explicit Format_variables(THD *thd)
+      : m_thd(thd),
+        m_div_precincrement(thd->variables.div_precincrement),
+        m_concat_max_len(thd->variables.group_concat_max_len),
+        m_lc_time_names(thd->variables.lc_time_names) {
+    thd->variables.div_precincrement = 4;
+    thd->variables.group_concat_max_len =
+        global_system_variables.group_concat_max_len;
+    thd->variables.lc_time_names = &my_locale_en_US;
+  }
+  ~Format_variables() {
+    m_thd->variables.div_precincrement = m_div_precincrement;
+    m_thd->variables.group_concat_max_len = m_concat_max_len;
+    m_thd->variables.lc_time_names = m_lc_time_names;
+  }
+  Format_variables(const Format_variables &) = delete;
+  Format_variables &operator=(const Format_variables &) = delete;
+
+ private:
+  THD *m_thd;
+  decltype(System_variables::div_precincrement) m_div_precincrement;
+  decltype(System_variables::group_concat_max_len) m_concat_max_len;
+  MY_LOCALE *m_lc_time_names;
+};
+
 class Internal_session {
  public:
   explicit Internal_session(THD *thd)
@@ -315,6 +348,7 @@ class Internal_session {
         m_owned_gtid(thd->owned_gtid),
         m_owned_tsid(thd->owned_tsid),
         m_gtid_next(thd->variables.gtid_next),
+        m_formats(thd),
         m_substatement_guard(thd) {
     m_internal_sctx.skip_grants();
     /*
@@ -490,6 +524,7 @@ class Internal_session {
   Gtid m_owned_gtid;
   mysql::gtid::Tsid m_owned_tsid;
   Gtid_specification m_gtid_next;
+  Format_variables m_formats;
   Implicit_substatement_state_guard m_substatement_guard;
 };
 
@@ -2413,6 +2448,7 @@ bool analyse_definition(THD *thd, Table_ref *view, bool warp, Mview_def *def,
                         const Mview_internal_context *context) {
   LEX *const lex = thd->lex;
   Query_block *const qb = lex->query_block;
+  const Format_variables formats(thd);
 
   bool res = true;
   /*

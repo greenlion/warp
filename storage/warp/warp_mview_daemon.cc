@@ -114,6 +114,7 @@
 #include "sql/sql_base.h"  // close_thread_tables
 #include "sql/sql_class.h"
 #include "sql/sql_lex.h"
+#include "sql/sql_locale.h"  // my_locale_en_US
 #include "sql/statement/ed_connection.h"
 #include "sql/system_variables.h"
 #include "sql/transaction.h"  // trans_commit_stmt
@@ -1526,6 +1527,10 @@ static THD *make_session(const void *stack_base) {
   session->system_thread = SYSTEM_THREAD_BACKGROUND;
   session->get_protocol_classic()->set_client_capabilities(0);
   session->security_context()->skip_grants();
+  /* as Format_variables in sql_mview.cc: the rows of a view do not depend
+     on the session that computes them */
+  session->variables.div_precincrement = 4;
+  session->variables.lc_time_names = &my_locale_en_US;
   session->get_protocol_classic()->init_net(nullptr);
   session->init_query_mem_roots();
   lex_start(session);
