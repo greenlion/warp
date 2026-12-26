@@ -1,0 +1,36 @@
+--echo #
+--echo # The dictionary and the bitmaps of an ENUM column are made when they are
+--echo # needed.  When the data file could not be read (the FastBit cache was
+--echo # full), all the values were taken to be empty strings, and the files that
+--echo # were written gave wrong results from then on.  Such files are found and
+--echo # made again.
+--echo #
+CREATE TABLE t1 (id INT, e ENUM('ASIA','EUROPE','AFRICA')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE t2 (id INT, e ENUM('','x')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+SET SESSION cte_max_recursion_depth = 1000000;
+INSERT INTO t1 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 9000) SELECT x, 1 + x % 3 FROM s;
+INSERT INTO t2 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 9000) SELECT x, 1 FROM s;
+SELECT COUNT(*) FROM t1 WHERE e = 'ASIA';
+SELECT COUNT(*) FROM t2 WHERE e = 'x';
+SELECT COUNT(*) FROM t2 WHERE e = '';
+
+--echo # the files of a column with empty strings only: what a failed read left
+let ED_DIR= `SELECT CONCAT(@@datadir, 'test')`;
+--source include/shutdown_mysqld.inc
+perl;
+  use File::Copy;
+  my $n = 0;
+  for my $x ('dic', 'idx', 'int') {
+    my ($from, $to) = ("$ENV{ED_DIR}/t2.data/p0/c1.$x", "$ENV{ED_DIR}/t1.data/p0/c1.$x");
+    if (-e $from && -e $to) { copy($from, $to) or die; ++$n; }
+  }
+  print "$n files\n";
+EOF
+--source include/start_mysqld.inc
+
+SELECT COUNT(*) FROM t1 WHERE e = 'ASIA';
+SELECT COUNT(*) FROM t1 WHERE e IN ('ASIA', 'AFRICA');
+SELECT e, COUNT(*), SUM(id) FROM t1 GROUP BY e ORDER BY e;
+SELECT * FROM t1 WHERE id < 5 ORDER BY id;
+SELECT e = '', COUNT(*) FROM t2 GROUP BY e;
+DROP TABLE t1, t2;

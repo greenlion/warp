@@ -1,0 +1,45 @@
+#
+# The dictionary and the bitmaps of an ENUM column are made when they are
+# needed.  When the data file could not be read (the FastBit cache was
+# full), all the values were taken to be empty strings, and the files that
+# were written gave wrong results from then on.  Such files are found and
+# made again.
+#
+CREATE TABLE t1 (id INT, e ENUM('ASIA','EUROPE','AFRICA')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE t2 (id INT, e ENUM('','x')) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+SET SESSION cte_max_recursion_depth = 1000000;
+INSERT INTO t1 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 9000) SELECT x, 1 + x % 3 FROM s;
+INSERT INTO t2 WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 9000) SELECT x, 1 FROM s;
+SELECT COUNT(*) FROM t1 WHERE e = 'ASIA';
+COUNT(*)
+3000
+SELECT COUNT(*) FROM t2 WHERE e = 'x';
+COUNT(*)
+0
+SELECT COUNT(*) FROM t2 WHERE e = '';
+COUNT(*)
+9000
+# the files of a column with empty strings only: what a failed read left
+3 files
+# restart
+SELECT COUNT(*) FROM t1 WHERE e = 'ASIA';
+COUNT(*)
+3000
+SELECT COUNT(*) FROM t1 WHERE e IN ('ASIA', 'AFRICA');
+COUNT(*)
+6000
+SELECT e, COUNT(*), SUM(id) FROM t1 GROUP BY e ORDER BY e;
+e	COUNT(*)	SUM(id)
+ASIA	3000	13504500
+EUROPE	3000	13498500
+AFRICA	3000	13501500
+SELECT * FROM t1 WHERE id < 5 ORDER BY id;
+id	e
+1	EUROPE
+2	AFRICA
+3	ASIA
+4	EUROPE
+SELECT e = '', COUNT(*) FROM t2 GROUP BY e;
+e = ''	COUNT(*)
+1	9000
+DROP TABLE t1, t2;

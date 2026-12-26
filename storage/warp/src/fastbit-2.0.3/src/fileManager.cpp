@@ -1868,10 +1868,11 @@ ibis::fileManager::buffer<T>::buffer(size_t sz) : buf(0), nbuf(sz) {
     size_t nfree = ibis::fileManager::bytesFree();
     if (nfree > 0x80000000UL) // will not use more than 2GB for a buffer
         nfree = 0x80000000UL;
-    if (nfree < sizeof(T)) {
-        nbuf = 0;
-        return;
-    }
+    // There is always a small buffer, whatever is in the cache.  Most callers
+    // read a file with it: without a buffer they read nothing, which looks
+    // like the end of the file.
+    if (nfree < 4194304)
+        nfree = 4194304;
     if (nbuf == 0) {
         nbuf = 16777216/sizeof(T); // preferred buffer size is 16 MB
         if (nbuf*sizeof(T) > (nfree >> 2)) {

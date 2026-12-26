@@ -137,6 +137,8 @@ ibis::category::selectStrings(const ibis::bitvector& mask) const {
         return new std::vector<std::string>();
     if (dic.size() == 0 || idx == 0)
         prepareMembers();
+    if (idx == 0 && dic.size() < 2) // there is no dictionary, read the strings
+        return ibis::text::selectStrings(mask);
     if (dic.size() == 0) // return empty strings
         return new std::vector<std::string>(mask.cnt(), "");
 
@@ -255,7 +257,7 @@ void ibis::category::prepareMembers() const {
     if (thePart == 0) return;
 
     writeLock wlock(this, "category::prepareMembers");
-    if (idx == 0 && thePart->currentDataDir() != 0) {
+    if (idx == 0 && thePart->currentDataDir() != 0 && ! damagedDictionary()) {
         // attempt to read the index file
         std::string idxf = thePart->currentDataDir();
         idxf += FASTBIT_DIRSEP;
@@ -289,6 +291,21 @@ void ibis::category::prepareMembers() const {
         tmp.idx = 0;
     }
 } // ibis::category::prepareMembers
+
+/// Is there a dictionary without strings although the data file has some?
+/// Such files were written when the data file could not be read, all the
+/// values were taken to be empty strings.  They are made again.  A data file
+/// with nothing but empty strings has one byte for each row.  The entry 0 of
+/// a dictionary is the null value.
+bool ibis::category::damagedDictionary() const {
+    if (dic.size() > 1 || thePart == 0 || thePart->currentDataDir() == 0)
+        return false;
+    std::string raw = thePart->currentDataDir();
+    raw += FASTBIT_DIRSEP;
+    raw += m_name;
+    return ibis::zfile::logicalSize(raw.c_str()) >
+        static_cast<int64_t>(thePart->nRows());
+} // ibis::category::damagedDictionary
 
 /// Read the dictionary from the specified directory.  If the incoming
 /// argument is nil, the current directory of the data partition is used.
@@ -380,6 +397,8 @@ ibis::direkte* ibis::category::fillIndex(const char *dir) const {
         evt += ']';
     }
     evt += "::fillIndex";
+    // the files are kept: they must be complete, whatever is in the cache
+    ibis::fileManager::exceedLimitScope exceed(true);
     if (ibis::gVerbose > 2) {
         evt += '(';
         evt += dir;
@@ -402,7 +421,7 @@ ibis::direkte* ibis::category::fillIndex(const char *dir) const {
         raw += m_name; // primary data file name
         std::string intfile = raw;
         intfile += ".int";
-        if (dic.size() > 0) // read .int file only if a dictionary is present
+        if (dic.size() > 1) // read .int file only if a dictionary is present
             ints.read(intfile.c_str());
         if (ints.size() == 0 ||
             (iscurrent && ints.size() < thePart->nRows())) {
@@ -437,6 +456,15 @@ ibis::direkte* ibis::category::fillIndex(const char *dir) const {
                 }
             } while (ret > 0 &&
                      (! iscurrent || ints.size() < thePart->nRows()));
+            if (ret < 0 || nbuf == 0) {
+                // The rows that were not read are not empty strings.  Nothing
+                // is written, the files would be used from then on.
+                LOGGER(ibis::gVerbose >= 0)
+                    << "Warning -- " << evt << " failed to read data file "
+                    << raw << ", no index is made";
+                dic.clear();
+                return 0;
+            }
         }
         if (iscurrent) {
             if (ints.size() > thePart->nRows()) {
@@ -728,6 +756,8 @@ long ibis::category::stringSearch(const char* str,
     }
     ibis::util::timer mytimer(evt.c_str(), 4);
     prepareMembers();
+    if (idx == 0 && dic.size() < 2) // there is no dictionary
+        return ibis::text::stringSearch(str, hits);
     uint32_t ind = dic[withoutPadding(str).c_str()];
     if (ind < dic.size()) { // found it in the dictionary
         indexLock lock(this, evt.c_str());
@@ -903,6 +933,8 @@ long ibis::category::stringSearch(const std::vector<std::string>& strs,
         return stringSearch(strs.back().c_str(), hits);
 
     prepareMembers();
+    if (idx == 0 && dic.size() < 2) // there is no dictionary
+        return ibis::text::stringSearch(strs, hits);
     // there are more than one value in the list
     std::vector<uint32_t> inds;
     inds.reserve(strs.size());
@@ -932,12 +964,13 @@ long ibis::category::stringSearch(const std::vector<std::string>& strs,
             }
         }
         else { // index must exist! can not proceed
-            hits.set(0, thePart->nRows());
             LOGGER(ibis::gVerbose >= 0)
                 << "Warning -- category["
                 << (thePart != 0 ? thePart->name() : "")
                 << "." << name() << "]::stringSearch can not obtain a lock "
                 "on the index or there is no index, can not produce any answer";
+            hits.clear();
+            return -2;
         }
     }
     return hits.sloppyCount();

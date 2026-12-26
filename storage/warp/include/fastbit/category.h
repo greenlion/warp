@@ -207,6 +207,7 @@ private:
 
     // private member functions
     void prepareMembers() const;
+    bool damagedDictionary() const;
     void readDictionary(const char *dir=0) const;
 
     category& operator=(const category&);
