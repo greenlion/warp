@@ -263,6 +263,8 @@ static void init_warp_psi_keys(void) {
 struct st_mysql_storage_engine warp_storage_engine = { MYSQL_HANDLERTON_INTERFACE_VERSION };
 static int warp_init_func(void *p);
 static int warp_done_func(void *p);
+#include "warp_memory.h"
+
 static void warp_purge_start();
 static void warp_purge_stop();
 
@@ -310,6 +312,27 @@ static int show_warp_semi_key_scans(MYSQL_THD, SHOW_VAR *var, char *buff) {
   return 0;
 }
 
+/* Warp_memory_releases: the times that free memory was returned to the
+   operating system, the time that it took and the size (warp_memory.h) */
+static int show_warp_memory_releases(MYSQL_THD, SHOW_VAR *var, char *buff) {
+  var->type = SHOW_LONGLONG;
+  var->value = buff;
+  *reinterpret_cast<longlong *>(buff) = (longlong)warp_memory_releases.load();
+  return 0;
+}
+static int show_warp_memory_release_microseconds(MYSQL_THD, SHOW_VAR *var, char *buff) {
+  var->type = SHOW_LONGLONG;
+  var->value = buff;
+  *reinterpret_cast<longlong *>(buff) = (longlong)warp_memory_release_microseconds.load();
+  return 0;
+}
+static int show_warp_memory_released_bytes(MYSQL_THD, SHOW_VAR *var, char *buff) {
+  var->type = SHOW_LONGLONG;
+  var->value = buff;
+  *reinterpret_cast<longlong *>(buff) = (longlong)warp_memory_released_bytes.load();
+  return 0;
+}
+
 /* Warp_lookup_caches: the times that the rows of a table were read and kept
    by key for the lookups of a statement (see ha_warp::lookup_cache_build) */
 static std::atomic<unsigned long long> warp_lookup_caches{0};
@@ -346,6 +369,9 @@ static SHOW_VAR warp_status_variables[] = {
     {"Warp_invalid_pushed_conditions", (char *)&show_warp_invalid_pushed_conditions, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_join_semi_keys", (char *)&show_warp_join_semi_keys, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_lookup_caches", (char *)&show_warp_lookup_caches, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"Warp_memory_releases", (char *)&show_warp_memory_releases, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"Warp_memory_release_microseconds", (char *)&show_warp_memory_release_microseconds, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"Warp_memory_released_bytes", (char *)&show_warp_memory_released_bytes, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_partitions_checked", (char *)&show_warp_partitions_checked, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_partitions_skipped", (char *)&show_warp_partitions_skipped, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {NullS, NullS, SHOW_LONG, SHOW_SCOPE_GLOBAL}};
@@ -669,12 +695,14 @@ static int warp_init_func(void *p) {
   assert(warp_state != NULL);
   warp_state->start_syncer();
   warp_purge_start();
+  warp_memory_start();
   sql_print_information("WARP storage engine initialization completed");
   DBUG_RETURN(0);
 }
 
 static int warp_done_func(void *) {
   sql_print_information("WARP storage engine shutdown started");
+  warp_memory_stop();
   warp_purge_stop();
   warp_prefetch_pool::instance().stop();
   /* the commits of warp_sync_commit = OFF are made durable */

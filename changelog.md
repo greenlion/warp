@@ -4,6 +4,14 @@
 
 ### New features
 
+- **WARP returns free memory to the operating system**: the C library keeps the
+  memory that the threads of WARP free. A background thread returns it when the
+  memory outside of the FastBit cache has grown by more than a quarter of
+  `warp_cache_size` (and more than 1 GB). A view of 364 million rows built with
+  a cache of 20 GB leaves the server with 17 GB of private memory instead of
+  30 GB. The 13 rewritten SSB queries take about 7% longer with a warm cache.
+  Status variables: `Warp_memory_releases`, `Warp_memory_released_bytes` and
+  `Warp_memory_release_microseconds`.
 - **Skip indexes**: the metadata of a partition has the smallest and the
   largest value of its columns, and a scan does not read the partitions that
   can not have a row that the `WHERE` clause selects. Numbers, dates and times,
