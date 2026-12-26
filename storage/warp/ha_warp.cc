@@ -9215,6 +9215,10 @@ warp_trx* ha_warp::begin_statement(THD *thd, bool write_lock) {
   if(thd->in_sub_stmt == 0 && current_trx->statement_id != (uint64_t)thd->query_id) {
     current_trx->statement_id = thd->query_id;
     current_trx->replaced_rows.clear();
+    if(!current_trx->autocommit && current_trx->isolation_level != ISO_REPEATABLE_READ &&
+       current_trx->isolation_level != ISO_SERIALIZABLE) {
+      warp_state->take_statement_snapshot(current_trx);
+    }
   }
 
   current_trx->for_update = write_lock;
@@ -10281,32 +10285,38 @@ bool ha_warp::is_row_visible_to_read(uint64_t rowid) {
     return true;
   }
 
-  uint64_t history_trx_id = warp_state->get_history_lock(rowid);
-  
+  /* The bitmap is read before the history lock: a transaction that commits
+     in between has made its history lock before it set the bit. */
+  const bool deleted = is_deleted(rowid);
+  const uint64_t history_trx_id = warp_state->get_history_lock(rowid);
+  if(history_trx_id == 0) {
+    return !deleted;
+  }
   auto current_trx = warp_get_trx(warp_hton, table->in_use);
   assert(current_trx != NULL);
   if(current_trx == NULL) {
     /* a read without a transaction sees what is committed */
-    return !is_deleted(current_rowid);
+    return !deleted;
   }
-  
-  const bool repeatable_read = current_trx->isolation_level == ISO_REPEATABLE_READ ||
-                               current_trx->isolation_level == ISO_SERIALIZABLE;
   /* deleted or updated by this transaction */
-  if(history_trx_id != 0 && history_trx_id == current_trx->trx_id) {
+  if(history_trx_id == current_trx->trx_id) {
     return false;
   }
   /* Deleted or updated by a transaction that the snapshot does not see: a
-     newer one, or an older one that had not committed when this
-     transaction started.  The delete may be in the delete bitmap already. */
-  if(history_trx_id != 0 && repeatable_read &&
-     (history_trx_id > current_trx->trx_id ||
-      current_trx->snapshot_excludes(history_trx_id))) {
+     newer one, or one that had not committed when the snapshot was made.
+     The delete may be in the delete bitmap already. */
+  if(!reads_latest(current_trx) && !current_trx->snapshot_sees(history_trx_id)) {
     return true;
   }
-  // no history lock or may have been commited into delete map
-  // in a visible trx so have to check to see if the row is deleted
-  return !is_deleted(current_rowid);
+  return !deleted;
+}
+
+/* A locking read of READ COMMITTED reads the latest rows, not the ones of the
+   snapshot of its statement. */
+bool ha_warp::reads_latest(const warp_trx *trx) const {
+  return (lock_in_share_mode || lock_for_update) &&
+         trx->isolation_level != ISO_REPEATABLE_READ &&
+         trx->isolation_level != ISO_SERIALIZABLE;
 }
 
 // checks the transaction marker to see if if this
@@ -10341,24 +10351,9 @@ bool ha_warp::is_trx_visible_to_read(uint64_t row_trx_id) {
     return is_trx_visible;
   }
 
-  const bool repeatable_read = current_trx->isolation_level == ISO_REPEATABLE_READ ||
-                               current_trx->isolation_level == ISO_SERIALIZABLE;
-
-  /* older trx are visible if committed, unless they had not committed yet
-     when a REPEATABLE READ transaction started */
-  if(row_trx_id < current_trx->trx_id) {
-    is_trx_visible = !(repeatable_read && current_trx->snapshot_excludes(row_trx_id));
-    return is_trx_visible;
-  }
-
-  // row_trx_id is newer and RR or SERIALIZABLE thus not visible due to isolation level
-  if (repeatable_read) { 
-    is_trx_visible = false;
-    return is_trx_visible;
-  }
-
-  // if RC or RU and the trx is committed it is visible
-  is_trx_visible = true;
+  /* committed: visible unless the snapshot was made before (REPEATABLE READ:
+     when the transaction started, READ COMMITTED: when the statement did) */
+  is_trx_visible = reads_latest(current_trx) || current_trx->snapshot_sees(row_trx_id);
   return is_trx_visible;
 
 }
@@ -11441,44 +11436,71 @@ void warp_global_data::remove_history_lock(uint64_t rowid, uint64_t trx_id) {
    transaction is registered first with the oldest of all of them as its
    horizon, so cleanup_history_locks keeps their history locks; the ones that
    committed in the meantime are then left out, they are visible. */
+/* The transactions with an id below limit that have not committed, sorted.  A
+   group of commits holds commit_mtx until all of it is done: a transaction is
+   in the snapshot with its inserts and its deletes, or not at all.  The caller
+   holds commit_mtx. */
+static std::vector<uint64_t> warp_uncommitted_below(warp_global_data *state,
+                                                    std::vector<uint64_t> ids) {
+  ids.erase(std::remove_if(ids.begin(), ids.end(),
+                           [state](uint64_t id) {
+                             return state->open_trx.count(id) == 0 && state->is_trx_committed(id);
+                           }),
+            ids.end());
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  return ids;
+}
+
 void warp_global_data::register_active_trx(warp_trx *trx) {
   const uint64_t trx_id = trx->trx_id;
+  trx->snapshot_limit = trx_id;
   std::vector<uint64_t> older;
-  commit_mtx.lock();
-  for(const uint64_t id : open_trx) {
-    if(id < trx_id) older.push_back(id);
-  }
-  commit_mtx.unlock();
   {
+    std::lock_guard<std::mutex> commits(commit_mtx);
+    for(const uint64_t id : open_trx) {
+      if(id < trx_id) older.push_back(id);
+    }
     std::lock_guard<std::mutex> guard(active_trx_mtx);
     for(const auto &entry : active_trx) {
       if(entry.first >= trx_id) break;
       older.push_back(entry.first);
     }
-    uint64_t horizon = trx_id;
-    for(const uint64_t id : older) horizon = std::min(horizon, id);
+    older = warp_uncommitted_below(this, std::move(older));
+    const uint64_t horizon = older.empty() ? trx_id : older.front();
     active_trx[trx_id] = horizon;
     active_horizons.insert(horizon);
-  }
-
-  older.erase(std::remove_if(older.begin(), older.end(),
-                             [this](uint64_t id) { return is_trx_committed(id); }),
-              older.end());
-  std::sort(older.begin(), older.end());
-  older.erase(std::unique(older.begin(), older.end()), older.end());
-  const uint64_t horizon = older.empty() ? trx_id : older.front();
-  {
-    std::lock_guard<std::mutex> guard(active_trx_mtx);
-    auto it = active_trx.find(trx_id);
-    if(it != active_trx.end() && it->second != horizon) {
-      active_horizons.erase(active_horizons.find(it->second));
-      active_horizons.insert(horizon);
-      it->second = horizon;
-    }
   }
   if(!older.empty()) {
     trx->snapshot_uncommitted =
         std::make_shared<const std::vector<uint64_t>>(std::move(older));
+  }
+}
+
+/* The horizon of the transaction stays the one of its start: what a later
+   snapshot does not see is not older. */
+void warp_global_data::take_statement_snapshot(warp_trx *trx) {
+  std::vector<uint64_t> open;
+  /* a transaction gets its id and is registered under trx_mutex */
+  std::lock_guard<std::mutex> creation(trx_mutex);
+  {
+    std::lock_guard<std::mutex> commits(commit_mtx);
+    {
+      std::lock_guard<std::mutex> guard(mtx);
+      trx->snapshot_limit = next_trx_id + 1;
+    }
+    open.assign(open_trx.begin(), open_trx.end());
+    {
+      std::lock_guard<std::mutex> guard(active_trx_mtx);
+      for(const auto &entry : active_trx) open.push_back(entry.first);
+    }
+    open.erase(std::remove(open.begin(), open.end(), trx->trx_id), open.end());
+    open = warp_uncommitted_below(this, std::move(open));
+  }
+  trx->snapshot_uncommitted.reset();
+  if(!open.empty()) {
+    trx->snapshot_uncommitted =
+        std::make_shared<const std::vector<uint64_t>>(std::move(open));
   }
 }
 

@@ -1,0 +1,54 @@
+#
+# A statement of a READ COMMITTED transaction sees all the changes of
+# another transaction or none of them: the sum stays the same while
+# other sessions move values between rows.
+#
+call mtr.add_suppression("WARP LOCKWAIT");
+CREATE TABLE acc (id INT, v INT) ENGINE=WARP;
+INSERT INTO acc WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 60) SELECT n, 100 FROM r;
+CREATE TABLE bad (what VARCHAR(20), n INT) ENGINE=InnoDB;
+CREATE PROCEDURE move_values(seconds INT, first INT)
+BEGIN
+DECLARE done INT DEFAULT 0;
+DECLARE stop_at DATETIME(6) DEFAULT SYSDATE(6) + INTERVAL seconds SECOND;
+DECLARE a, b INT;
+DECLARE CONTINUE HANDLER FOR 1205, 1213 SET done = done;
+WHILE SYSDATE(6) < stop_at DO
+SET a = first + FLOOR(RAND() * 10), b = first + 10 + FLOOR(RAND() * 10);
+UPDATE acc SET v = v + IF(id = a, -1, 1) WHERE id IN (a, b);
+END WHILE;
+END|
+CREATE PROCEDURE check_sum(seconds INT)
+BEGIN
+DECLARE stop_at DATETIME(6) DEFAULT SYSDATE(6) + INTERVAL seconds SECOND;
+DECLARE c, s, reads_done, wrong INT DEFAULT 0;
+WHILE SYSDATE(6) < stop_at DO
+SELECT COUNT(*), SUM(v) INTO c, s FROM acc;
+SET reads_done = reads_done + 1;
+IF c <> 60 OR s <> 6000 THEN SET wrong = wrong + 1; END IF;
+SELECT COUNT(*), SUM(v) INTO c, s FROM acc WHERE id > 0;
+IF c <> 60 OR s <> 6000 THEN SET wrong = wrong + 1; END IF;
+END WHILE;
+INSERT INTO bad VALUES ('wrong', wrong), ('no reads', reads_done = 0);
+END|
+# REPEATABLE READ
+SELECT what, SUM(n) FROM bad GROUP BY what ORDER BY what;
+what	SUM(n)
+no reads	0
+wrong	0
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(v), SUM(v <> 100) > 0 FROM acc;
+COUNT(*)	COUNT(DISTINCT id)	SUM(v)	SUM(v <> 100) > 0
+60	60	6000	1
+DELETE FROM bad;
+# READ COMMITTED
+SELECT what, SUM(n) FROM bad GROUP BY what ORDER BY what;
+what	SUM(n)
+no reads	0
+wrong	0
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(v), SUM(v <> 100) > 0 FROM acc;
+COUNT(*)	COUNT(DISTINCT id)	SUM(v)	SUM(v <> 100) > 0
+60	60	6000	1
+DELETE FROM bad;
+DROP PROCEDURE move_values;
+DROP PROCEDURE check_sum;
+DROP TABLE acc, bad;

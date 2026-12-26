@@ -1009,8 +1009,16 @@ class warp_trx {
   /* The older transactions that had not committed when this one started,
      sorted.  For REPEATABLE READ and SERIALIZABLE their inserts and their
      deletes stay invisible to this transaction, even after they commit.
-     Set by register_active_trx, never changed after. */
+     READ COMMITTED: the ones that had not committed when the statement
+     started, and snapshot_limit is the first id that was not used then (for
+     the others it is the id of the transaction).  The parallel scans have
+     copies of both. */
   std::shared_ptr<const std::vector<uint64_t>> snapshot_uncommitted;
+  uint64_t snapshot_limit = 0;
+  /* are the changes of the transaction, which committed, in the snapshot? */
+  bool snapshot_sees(uint64_t id) const {
+    return id < snapshot_limit && !snapshot_excludes(id);
+  }
   bool snapshot_excludes(uint64_t id) const {
     return snapshot_uncommitted != nullptr &&
            std::binary_search(snapshot_uncommitted->begin(),
@@ -1161,11 +1169,13 @@ class warp_global_data {
 
   /* true if the transaction committed */
   bool is_trx_committed(uint64_t trx_id) {
-    if(commit_bitmap != NULL && commit_bitmap->is_set(trx_id)) {
+    /* the pending ones first: a commit is taken off that list after its bit
+       was set */
+    if(pending_commit_count.load(std::memory_order_acquire) != 0 &&
+       is_pending_commit(trx_id)) {
       return true;
     }
-    return pending_commit_count.load(std::memory_order_acquire) != 0 &&
-           is_pending_commit(trx_id);
+    return commit_bitmap != NULL && commit_bitmap->is_set(trx_id);
   }
 
   /* The commits of warp_sync_commit = OFF: the transaction is committed
@@ -1223,6 +1233,10 @@ class warp_global_data {
   /* puts the transaction on the list of those that exist and takes its
      snapshot (warp_trx::snapshot_uncommitted) */
   void register_active_trx(warp_trx *trx);
+  /* the snapshot of a statement of READ COMMITTED */
+  void take_statement_snapshot(warp_trx *trx);
+  /* sets the deletes of the commits that a crash interrupted */
+  void redo_committed_deletes();
   void unregister_active_trx(uint64_t trx_id);
   /* the smallest horizon of the transactions that exist (see active_trx),
      UINT64_MAX if none */
@@ -1976,6 +1990,7 @@ class ha_warp : public handler {
   }
   int delete_all_rows(void);
   bool row_replaced_while_locking(uint64_t rowid, warp_trx *trx);
+  bool reads_latest(const warp_trx *trx) const;
   int recreate_table(void);
   int create(const char *name, TABLE *form, HA_CREATE_INFO *create_info,
              dd::Table *table_def);
