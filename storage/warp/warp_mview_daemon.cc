@@ -86,6 +86,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <set>
 #include <string>
@@ -2898,6 +2899,9 @@ void Daemon::process_rows(Rows_log_event *ev) {
       if (sv_decode_threads > 1 &&
           (!trx_jobs.empty() || trx_row_events > INLINE_ROW_EVENTS)) {
         start_decoders();
+      }
+      if (!decoder.threads.empty() && sv_decode_threads > 1 &&
+          (!trx_jobs.empty() || trx_row_events > INLINE_ROW_EVENTS)) {
         auto job = std::make_shared<Decode_job>();
         job->map = map->second;
         job->key = key;
@@ -3012,8 +3016,12 @@ void Daemon::start_decoders() {
     stop_decoders();
   }
   decoder.quit = false;
-  for (unsigned long i = 0; i < sv_decode_threads; i++)
-    decoder.threads.emplace_back(&Daemon::decoder_main, this);
+  try {
+    for (unsigned long i = 0; i < sv_decode_threads; i++)
+      decoder.threads.emplace_back(&Daemon::decoder_main, this);
+  } catch (const std::system_error &) {
+    /* fewer; without any the reader decodes (process_rows()) */
+  }
 }
 
 void Daemon::stop_decoders() {
@@ -4809,8 +4817,15 @@ bool Daemon::stage_rows() {
     if (staged) staged_tables++;
   }
   if (!stage_job.parts.empty()) {
+    try {
+      stage_job.thread = std::thread(&Daemon::run_stage_job, this);
+    } catch (const std::system_error &) {
+      batch.stage_failed = true;
+      stage_job.parts.clear();
+      stage_job.sources.clear();
+      return true;
+    }
     stage_job.running = true;
-    stage_job.thread = std::thread(&Daemon::run_stage_job, this);
   } else {
     stage_job.sources.clear();
   }
@@ -6194,7 +6209,17 @@ bool Daemon::parallel_terms(size_t view, size_t instance, int ordinal,
       my_thread_end();
     };
     std::vector<std::thread> threads;
-    for (size_t i = 0; i < sessions; i++) threads.emplace_back(work, i);
+    try {
+      for (size_t i = 0; i < sessions; i++) threads.emplace_back(work, i);
+    } catch (const std::system_error &) {
+      /* the others take the rows */
+      if (threads.empty()) {
+        std::lock_guard<std::mutex> guard(shared.mutex);
+        shared.error.code = ER_OUT_OF_RESOURCES;
+        shared.error.message = "no thread for the changed rows";
+        shared.failed.store(true);
+      }
+    }
     for (std::thread &thread : threads) thread.join();
   }
 
@@ -6236,9 +6261,17 @@ bool Daemon::start_helpers(size_t count, Sql_error *error) {
     helpers.task_count = helpers.done = 0;
     helpers.task = nullptr;
   }
-  for (size_t i = 0; i < count; i++)
-    helpers.threads.emplace_back(&Daemon::helper_main, this, i);
-  bool failed;
+  bool failed = false;
+  try {
+    for (size_t i = 0; i < count; i++)
+      helpers.threads.emplace_back(&Daemon::helper_main, this, i);
+  } catch (const std::system_error &) {
+    std::lock_guard<std::mutex> guard(helpers.mutex);
+    count = helpers.threads.size();
+    helpers.failed = true;
+    helpers.error.code = ER_OUT_OF_RESOURCES;
+    helpers.error.message = "no thread for a snapshot of a view";
+  }
   {
     std::unique_lock<std::mutex> lock(helpers.mutex);
     helpers.cv.wait(lock, [&] { return helpers.started == count; });
