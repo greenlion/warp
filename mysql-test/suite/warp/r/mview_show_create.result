@@ -15,18 +15,18 @@ CREATE MATERIALIZED VIEW mv_warp ENGINE=WARP REFRESH MANUAL AS SELECT id, amount
 # the statement, with the engine and the refresh mode
 SHOW CREATE MATERIALIZED VIEW mv_join;
 Materialized View	Create Materialized View	character_set_client	collation_connection
-mv_join	CREATE MATERIALIZED VIEW `mv_join` (`cid`, `name`, `oid`, `amount`) ENGINE=InnoDB REFRESH MANUAL AS select `test`.`c`.`id` AS `cid`,`test`.`c`.`name` AS `name`,`test`.`o`.`id` AS `oid`,`test`.`o`.`amount` AS `amount` from (`test`.`c` left join `test`.`o` on((`test`.`o`.`c_id` = `test`.`c`.`id`))) where ((`test`.`c`.`region` is null) or (`test`.`c`.`region` <> 'east'))	utf8mb4	utf8mb4_0900_ai_ci
+mv_join	CREATE MATERIALIZED VIEW `mv_join` (`cid`, `name`, `oid`, `amount`) ENGINE=InnoDB REFRESH MANUAL AS select `c`.`id` AS `cid`,`c`.`name` AS `name`,`o`.`id` AS `oid`,`o`.`amount` AS `amount` from (`c` left join `o` on((`o`.`c_id` = `c`.`id`))) where ((`c`.`region` is null) or (`c`.`region` <> 'east'))	utf8mb4	utf8mb4_0900_ai_ci
 SHOW CREATE MATERIALIZED VIEW mv_agg;
 Materialized View	Create Materialized View	character_set_client	collation_connection
-mv_agg	CREATE MATERIALIZED VIEW `mv_agg` (`region`, `orders`, `total`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`c`.`region` AS `region`,count(0) AS `COUNT(*)`,sum(`test`.`o`.`amount`) AS `SUM(o.amount)` from (`test`.`c` join `test`.`o` on((`test`.`o`.`c_id` = `test`.`c`.`id`))) group by `test`.`c`.`region`	utf8mb4	utf8mb4_0900_ai_ci
+mv_agg	CREATE MATERIALIZED VIEW `mv_agg` (`region`, `orders`, `total`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `c`.`region` AS `region`,count(0) AS `COUNT(*)`,sum(`o`.`amount`) AS `SUM(o.amount)` from (`c` join `o` on((`o`.`c_id` = `c`.`id`))) group by `c`.`region`	utf8mb4	utf8mb4_0900_ai_ci
 SHOW CREATE MATERIALIZED VIEW test.mv_warp;
 Materialized View	Create Materialized View	character_set_client	collation_connection
-mv_warp	CREATE MATERIALIZED VIEW `mv_warp` (`id`, `amount`) ENGINE=WARP REFRESH MANUAL AS select `test`.`o`.`id` AS `id`,`test`.`o`.`amount` AS `amount` from `test`.`o`	utf8mb4	utf8mb4_0900_ai_ci
+mv_warp	CREATE MATERIALIZED VIEW `mv_warp` (`id`, `amount`) ENGINE=WARP REFRESH MANUAL AS select `o`.`id` AS `id`,`o`.`amount` AS `amount` from `o`	utf8mb4	utf8mb4_0900_ai_ci
 # the refresh mode follows ALTER
 ALTER MATERIALIZED VIEW mv_join REFRESH SYNCHRONOUS;
 SHOW CREATE MATERIALIZED VIEW mv_join;
 Materialized View	Create Materialized View	character_set_client	collation_connection
-mv_join	CREATE MATERIALIZED VIEW `mv_join` (`cid`, `name`, `oid`, `amount`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`c`.`id` AS `cid`,`test`.`c`.`name` AS `name`,`test`.`o`.`id` AS `oid`,`test`.`o`.`amount` AS `amount` from (`test`.`c` left join `test`.`o` on((`test`.`o`.`c_id` = `test`.`c`.`id`))) where ((`test`.`c`.`region` is null) or (`test`.`c`.`region` <> 'east'))	utf8mb4	utf8mb4_0900_ai_ci
+mv_join	CREATE MATERIALIZED VIEW `mv_join` (`cid`, `name`, `oid`, `amount`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `c`.`id` AS `cid`,`c`.`name` AS `name`,`o`.`id` AS `oid`,`o`.`amount` AS `amount` from (`c` left join `o` on((`o`.`c_id` = `c`.`id`))) where ((`c`.`region` is null) or (`c`.`region` <> 'east'))	utf8mb4	utf8mb4_0900_ai_ci
 # SHOW CREATE VIEW and SHOW CREATE TABLE still work on it
 SHOW CREATE VIEW mv_join;
 View	Create View	character_set_client	collation_connection
@@ -56,7 +56,7 @@ north	2	265
 south	1	99
 SHOW CREATE MATERIALIZED VIEW mv_agg;
 Materialized View	Create Materialized View	character_set_client	collation_connection
-mv_agg	CREATE MATERIALIZED VIEW `mv_agg` (`region`, `orders`, `total`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`c`.`region` AS `region`,count(0) AS `COUNT(*)`,sum(`test`.`o`.`amount`) AS `SUM(o.amount)` from (`test`.`c` join `test`.`o` on((`test`.`o`.`c_id` = `test`.`c`.`id`))) group by `test`.`c`.`region`	utf8mb4	utf8mb4_0900_ai_ci
+mv_agg	CREATE MATERIALIZED VIEW `mv_agg` (`region`, `orders`, `total`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `c`.`region` AS `region`,count(0) AS `COUNT(*)`,sum(`o`.`amount`) AS `SUM(o.amount)` from (`c` join `o` on((`o`.`c_id` = `c`.`id`))) group by `c`.`region`	utf8mb4	utf8mb4_0900_ai_ci
 # materialized and view are still not reserved words
 CREATE TABLE materialized (view INT PRIMARY KEY, materialized INT);
 SHOW CREATE TABLE materialized;
@@ -71,10 +71,10 @@ DROP TABLE materialized;
 PREPARE s FROM 'SHOW CREATE MATERIALIZED VIEW mv_warp';
 EXECUTE s;
 Materialized View	Create Materialized View	character_set_client	collation_connection
-mv_warp	CREATE MATERIALIZED VIEW `mv_warp` (`id`, `amount`) ENGINE=WARP REFRESH MANUAL AS select `test`.`o`.`id` AS `id`,`test`.`o`.`amount` AS `amount` from `test`.`o`	utf8mb4	utf8mb4_0900_ai_ci
+mv_warp	CREATE MATERIALIZED VIEW `mv_warp` (`id`, `amount`) ENGINE=WARP REFRESH MANUAL AS select `o`.`id` AS `id`,`o`.`amount` AS `amount` from `o`	utf8mb4	utf8mb4_0900_ai_ci
 EXECUTE s;
 Materialized View	Create Materialized View	character_set_client	collation_connection
-mv_warp	CREATE MATERIALIZED VIEW `mv_warp` (`id`, `amount`) ENGINE=WARP REFRESH MANUAL AS select `test`.`o`.`id` AS `id`,`test`.`o`.`amount` AS `amount` from `test`.`o`	utf8mb4	utf8mb4_0900_ai_ci
+mv_warp	CREATE MATERIALIZED VIEW `mv_warp` (`id`, `amount`) ENGINE=WARP REFRESH MANUAL AS select `o`.`id` AS `id`,`o`.`amount` AS `amount` from `o`	utf8mb4	utf8mb4_0900_ai_ci
 DEALLOCATE PREPARE s;
 DROP MATERIALIZED VIEW mv_join, mv_agg, mv_warp;
 DROP VIEW plain_v;

@@ -1,0 +1,105 @@
+#
+# DROP MATERIALIZED VIEW IF EXISTS of a name that an ordinary view has,
+# and SHOW CREATE MATERIALIZED VIEW without the name of the schema
+#
+CREATE DATABASE d1;
+CREATE DATABASE d2;
+USE d1;
+CREATE TABLE t (id INT PRIMARY KEY, a INT, s VARCHAR(40)) ENGINE=InnoDB;
+CREATE TABLE u (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE w (id INT PRIMARY KEY, u INT) ENGINE=InnoDB;
+INSERT INTO w VALUES (1, 2), (2, 3);
+CREATE TABLE d2.t (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE d2.o (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE `q``x` (id INT PRIMARY KEY, `c``y` INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, '`d1`.`t`'), (2, 2, 'it''s `d1`.`t`'), (3, 3, '\\');
+INSERT INTO u VALUES (1, 10), (2, 20);
+INSERT INTO d2.t VALUES (1, 100);
+INSERT INTO d2.o VALUES (1, 5), (2, 6);
+INSERT INTO `q``x` VALUES (1, 1);
+# DROP: as DROP TABLE IF EXISTS of a view, a note
+CREATE VIEW v AS SELECT id FROM t;
+CREATE MATERIALIZED VIEW m AS SELECT id FROM t;
+DROP MATERIALIZED VIEW v;
+ERROR HY000: 'd1.v' is not a materialized view.
+DROP MATERIALIZED VIEW IF EXISTS v;
+Warnings:
+Note	6929	'd1.v' is not a materialized view.
+DROP MATERIALIZED VIEW IF EXISTS v, m, no_such;
+Warnings:
+Note	6929	'd1.v' is not a materialized view.
+Note	6929	'd1.no_such' is not a materialized view.
+SHOW FULL TABLES LIKE '_';
+Tables_in_d1 (_)	Table_type
+t	BASE TABLE
+u	BASE TABLE
+v	VIEW
+w	BASE TABLE
+# a table is still an error
+DROP MATERIALIZED VIEW IF EXISTS t;
+ERROR HY000: 'd1.t' is not a materialized view.
+SELECT COUNT(*) FROM v;
+COUNT(*)
+3
+# SHOW CREATE: every definition gives the same view in this schema again,
+# without its name
+CREATE MATERIALIZED VIEW m1 AS SELECT t.a, COUNT(*) AS c, SUM(u.a) AS s FROM t JOIN u ON t.id = u.id GROUP BY t.a;
+CREATE MATERIALIZED VIEW m2 AS SELECT x.id, y.a FROM t x LEFT JOIN u y ON x.id = y.id;
+# strings that look like names
+CREATE MATERIALIZED VIEW m3 AS SELECT id, s FROM t WHERE s IN ('`d1`.`t`', 'it''s `d1`.`t`', '\\');
+# a common table expression and a table of another schema
+CREATE MATERIALIZED VIEW m4 AS WITH q AS (SELECT a, COUNT(*) AS c FROM t GROUP BY a) SELECT q.c, o.id FROM q JOIN d2.o ON o.id = q.a;
+# quotes in names
+CREATE MATERIALIZED VIEW m5 AS SELECT id, `c``y` FROM `q``x`;
+# tables of the same name in two schemas
+CREATE MATERIALIZED VIEW m6 AS SELECT t.id, x.a FROM t JOIN d2.t AS x ON t.id = x.id;
+# an alias with the name of the schema, and a column with the name of a table
+CREATE MATERIALIZED VIEW m7 AS SELECT d1.id, d1.u, u.a FROM w AS d1 JOIN u ON d1.id = u.id LEFT JOIN t ON t.id = d1.u;
+CREATE MATERIALIZED VIEW `m1` (`a`, `c`, `s`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `t`.`a` AS `a`,count(0) AS `c`,sum(`u`.`a`) AS `s` from (`t` join `u` on((`t`.`id` = `u`.`id`))) group by `t`.`a`
+CREATE TABLE before_1 AS SELECT * FROM m1;
+DROP MATERIALIZED VIEW m1;
+m1: 0 rows differ
+CREATE MATERIALIZED VIEW `m2` (`id`, `a`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `x`.`id` AS `id`,`y`.`a` AS `a` from (`t` `x` left join `u` `y` on((`x`.`id` = `y`.`id`)))
+CREATE TABLE before_2 AS SELECT * FROM m2;
+DROP MATERIALIZED VIEW m2;
+m2: 0 rows differ
+CREATE MATERIALIZED VIEW `m3` (`id`, `s`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `t`.`id` AS `id`,`t`.`s` AS `s` from `t` where (`t`.`s` in ('`d1`.`t`','it\'s `d1`.`t`','\\'))
+CREATE TABLE before_3 AS SELECT * FROM m3;
+DROP MATERIALIZED VIEW m3;
+m3: 0 rows differ
+CREATE MATERIALIZED VIEW `m4` (`c`, `id`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `q`.`c` AS `c`,`d2`.`o`.`id` AS `id` from ((select `t`.`a` AS `a`,count(0) AS `c` from `t` group by `t`.`a`) `q` join `d2`.`o` on((`d2`.`o`.`id` = `q`.`a`)))
+CREATE TABLE before_4 AS SELECT * FROM m4;
+DROP MATERIALIZED VIEW m4;
+m4: 0 rows differ
+CREATE MATERIALIZED VIEW `m5` (`id`, `c``y`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `q``x`.`id` AS `id`,`q``x`.`c``y` AS `c``y` from `q``x`
+CREATE TABLE before_5 AS SELECT * FROM m5;
+DROP MATERIALIZED VIEW m5;
+m5: 0 rows differ
+CREATE MATERIALIZED VIEW `m6` (`id`, `a`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `t`.`id` AS `id`,`x`.`a` AS `a` from (`t` join `d2`.`t` `x` on((`t`.`id` = `x`.`id`)))
+CREATE TABLE before_6 AS SELECT * FROM m6;
+DROP MATERIALIZED VIEW m6;
+m6: 0 rows differ
+CREATE MATERIALIZED VIEW `m7` (`id`, `u`, `a`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `d1`.`id` AS `id`,`d1`.`u` AS `u`,`u`.`a` AS `a` from ((`w` `d1` join `u` on((`d1`.`id` = `u`.`id`))) left join `t` on((`t`.`id` = `d1`.`u`)))
+CREATE TABLE before_7 AS SELECT * FROM m7;
+DROP MATERIALIZED VIEW m7;
+m7: 0 rows differ
+# from another schema the names are there
+USE d2;
+SHOW CREATE MATERIALIZED VIEW d1.m1;
+Materialized View	Create Materialized View	character_set_client	collation_connection
+m1	CREATE MATERIALIZED VIEW `d1`.`m1` (`a`, `c`, `s`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `d1`.`t`.`a` AS `a`,count(0) AS `c`,sum(`d1`.`u`.`a`) AS `s` from (`d1`.`t` join `d1`.`u` on((`d1`.`t`.`id` = `d1`.`u`.`id`))) group by `d1`.`t`.`a`	utf8mb4	utf8mb4_0900_ai_ci
+# the definition in another schema reads the tables of that schema
+CREATE DATABASE d3;
+USE d1;
+USE d3;
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE u (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (7, 7);
+INSERT INTO u VALUES (7, 77);
+SELECT * FROM m1;
+a	c	s
+7	1	77
+USE test;
+DROP DATABASE d1;
+DROP DATABASE d2;
+DROP DATABASE d3;

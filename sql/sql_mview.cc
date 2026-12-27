@@ -3561,6 +3561,78 @@ bool Sql_cmd_alter_mview::execute(THD *thd) {
 /* SHOW CREATE VIEW                                                    */
 /* ------------------------------------------------------------------ */
 
+namespace {
+
+/**
+  The definition of a view as it is read in the schema of the view: without
+  the name of that schema, as SHOW CREATE VIEW prints a view.  mysqldump writes
+  this, and the dump can be loaded into another schema.
+
+  The definition is printed by the server: identifiers are in backquotes, with
+  up to three parts.  Three parts, and two after FROM or JOIN, begin with a
+  schema; two parts elsewhere are a table and a column, and the table can have
+  an alias that is equal to the name of the schema.  In a SELECT of a
+  materialized view no two tables have the same name (alias), so the names
+  without the schema are not ambiguous.
+*/
+std::string without_schema(const std::string &sql, const std::string &db) {
+  struct Chain {  // `a`.`b`.`c`
+    size_t start;
+    size_t second;  // position of the second part
+    std::vector<std::string> parts;
+  };
+  std::vector<Chain> chains;
+  const std::string quoted_db = quote(db);
+  const size_t end = sql.size();
+  for (size_t pos = 0; pos < end;) {
+    const char c = sql[pos];
+    if (c == '\'' || c == '"') {
+      for (pos++; pos < end && sql[pos] != c; pos++)
+        if (sql[pos] == '\\') pos++;
+      pos++;  // two quotes in a string: it goes on as the next string
+    } else if (c == '`') {
+      Chain chain{pos, 0, {}};
+      for (;;) {
+        const size_t start = pos++;
+        while (pos < end && (sql[pos] != '`' ||
+                             (pos + 1 < end && sql[pos + 1] == '`')))
+          pos += sql[pos] == '`' ? 2 : 1;
+        pos++;
+        if (pos > end) return sql;
+        if (chain.parts.size() == 1) chain.second = start;
+        chain.parts.push_back(sql.substr(start, pos - start));
+        if (pos + 1 >= end || sql[pos] != '.' || sql[pos + 1] != '`') break;
+        pos++;
+      }
+      chains.push_back(std::move(chain));
+    } else
+      pos++;
+  }
+
+  const bool is_alias =
+      std::any_of(chains.begin(), chains.end(), [&](const Chain &chain) {
+        return chain.parts.size() == 1 && chain.parts[0] == quoted_db;
+      });
+  auto after_from = [&](size_t pos) {
+    while (pos > 0 && (sql[pos - 1] == '(' || sql[pos - 1] == ' ')) pos--;
+    return pos >= 4 && (sql.compare(pos - 4, 4, "from") == 0 ||
+                        sql.compare(pos - 4, 4, "join") == 0);
+  };
+
+  std::string res;
+  size_t copied = 0;
+  for (const Chain &chain : chains) {
+    if (chain.parts.size() == 1 || chain.parts[0] != quoted_db ||
+        (chain.parts.size() == 2 && is_alias && !after_from(chain.start)))
+      continue;
+    res.append(sql, copied, chain.start - copied);
+    copied = chain.second;
+  }
+  return res.append(sql, copied, std::string::npos);
+}
+
+}  // namespace
+
 bool mview_show_create(THD *thd, Table_ref *table_ref, String *buffer) {
   Mview_def def;
   std::vector<std::string> user_columns;
@@ -3570,9 +3642,10 @@ bool mview_show_create(THD *thd, Table_ref *table_ref, String *buffer) {
     return true;
   if (!is_mview) return not_a_mview(table_ref->db, table_ref->table_name);
 
+  const bool in_schema =
+      thd->db().str != nullptr && strcmp(thd->db().str, def.db.c_str()) == 0;
   std::string sql = "CREATE MATERIALIZED VIEW ";
-  if (thd->db().str == nullptr || strcmp(thd->db().str, def.db.c_str()) != 0)
-    sql += quote(def.db) + ".";
+  if (!in_schema) sql += quote(def.db) + ".";
   sql += quote(def.name);
   if (!user_columns.empty()) {
     sql += " (";
@@ -3586,7 +3659,8 @@ bool mview_show_create(THD *thd, Table_ref *table_ref, String *buffer) {
   sql += def.refresh_mode == Mview_refresh_mode::SYNCHRONOUS
              ? " REFRESH SYNCHRONOUS"
              : " REFRESH MANUAL";
-  sql += " AS " + def.definition;
+  sql += " AS " +
+         (in_schema ? without_schema(def.definition, def.db) : def.definition);
 
   buffer->set_charset(sql_text_charset);
   buffer->length(0);

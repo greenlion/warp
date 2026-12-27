@@ -1,0 +1,81 @@
+--echo #
+--echo # DROP MATERIALIZED VIEW IF EXISTS of a name that an ordinary view has,
+--echo # and SHOW CREATE MATERIALIZED VIEW without the name of the schema
+--echo #
+CREATE DATABASE d1;
+CREATE DATABASE d2;
+USE d1;
+CREATE TABLE t (id INT PRIMARY KEY, a INT, s VARCHAR(40)) ENGINE=InnoDB;
+CREATE TABLE u (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE w (id INT PRIMARY KEY, u INT) ENGINE=InnoDB;
+INSERT INTO w VALUES (1, 2), (2, 3);
+CREATE TABLE d2.t (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE d2.o (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE `q``x` (id INT PRIMARY KEY, `c``y` INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, '`d1`.`t`'), (2, 2, 'it''s `d1`.`t`'), (3, 3, '\\');
+INSERT INTO u VALUES (1, 10), (2, 20);
+INSERT INTO d2.t VALUES (1, 100);
+INSERT INTO d2.o VALUES (1, 5), (2, 6);
+INSERT INTO `q``x` VALUES (1, 1);
+
+--echo # DROP: as DROP TABLE IF EXISTS of a view, a note
+CREATE VIEW v AS SELECT id FROM t;
+CREATE MATERIALIZED VIEW m AS SELECT id FROM t;
+--error ER_MVIEW_NOT_A_MVIEW
+DROP MATERIALIZED VIEW v;
+DROP MATERIALIZED VIEW IF EXISTS v;
+DROP MATERIALIZED VIEW IF EXISTS v, m, no_such;
+SHOW FULL TABLES LIKE '_';
+--echo # a table is still an error
+--error ER_MVIEW_NOT_A_MVIEW
+DROP MATERIALIZED VIEW IF EXISTS t;
+SELECT COUNT(*) FROM v;
+
+--echo # SHOW CREATE: every definition gives the same view in this schema again,
+--echo # without its name
+CREATE MATERIALIZED VIEW m1 AS SELECT t.a, COUNT(*) AS c, SUM(u.a) AS s FROM t JOIN u ON t.id = u.id GROUP BY t.a;
+CREATE MATERIALIZED VIEW m2 AS SELECT x.id, y.a FROM t x LEFT JOIN u y ON x.id = y.id;
+--echo # strings that look like names
+CREATE MATERIALIZED VIEW m3 AS SELECT id, s FROM t WHERE s IN ('`d1`.`t`', 'it''s `d1`.`t`', '\\');
+--echo # a common table expression and a table of another schema
+CREATE MATERIALIZED VIEW m4 AS WITH q AS (SELECT a, COUNT(*) AS c FROM t GROUP BY a) SELECT q.c, o.id FROM q JOIN d2.o ON o.id = q.a;
+--echo # quotes in names
+CREATE MATERIALIZED VIEW m5 AS SELECT id, `c``y` FROM `q``x`;
+--echo # tables of the same name in two schemas
+CREATE MATERIALIZED VIEW m6 AS SELECT t.id, x.a FROM t JOIN d2.t AS x ON t.id = x.id;
+--echo # an alias with the name of the schema, and a column with the name of a table
+CREATE MATERIALIZED VIEW m7 AS SELECT d1.id, d1.u, u.a FROM w AS d1 JOIN u ON d1.id = u.id LEFT JOIN t ON t.id = d1.u;
+--let $i= 1
+while ($i < 8)
+{
+  --let $def= query_get_value(SHOW CREATE MATERIALIZED VIEW m$i, Create Materialized View, 1)
+  --echo $def
+  eval CREATE TABLE before_$i AS SELECT * FROM m$i;
+  eval DROP MATERIALIZED VIEW m$i;
+  --disable_query_log
+  --eval $def
+  --enable_query_log
+  --let $diff= `SELECT COUNT(*) FROM ((SELECT * FROM m$i EXCEPT ALL SELECT * FROM before_$i) UNION ALL (SELECT * FROM before_$i EXCEPT ALL SELECT * FROM m$i)) x`
+  --echo m$i: $diff rows differ
+  --inc $i
+}
+--echo # from another schema the names are there
+USE d2;
+SHOW CREATE MATERIALIZED VIEW d1.m1;
+--echo # the definition in another schema reads the tables of that schema
+CREATE DATABASE d3;
+USE d1;
+--let $def= query_get_value(SHOW CREATE MATERIALIZED VIEW m1, Create Materialized View, 1)
+USE d3;
+CREATE TABLE t (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE u (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (7, 7);
+INSERT INTO u VALUES (7, 77);
+--disable_query_log
+--eval $def
+--enable_query_log
+SELECT * FROM m1;
+USE test;
+DROP DATABASE d1;
+DROP DATABASE d2;
+DROP DATABASE d3;
