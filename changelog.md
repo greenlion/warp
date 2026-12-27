@@ -338,6 +338,7 @@
   the large table once** and not again for each row of the other table ("Index
   range scan ... re-planned for each iteration"). An index that is named with
   `FORCE INDEX` is still used.
+- Temporary WARP tables that a killed server left in `tmpdir` are removed at startup.
 - **`XA COMMIT` of a transaction whose WARP log is missing or truncated**
   (`ER_XAER_RMERR`) ends the transaction. It stayed in `XA RECOVER` until the
   server was restarted, and a second `XA COMMIT` was written to the binary log

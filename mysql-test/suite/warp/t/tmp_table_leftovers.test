@@ -1,0 +1,59 @@
+--echo #
+--echo # Temporary WARP tables of a server that was killed are removed from tmpdir
+--echo # when a server starts, and nothing else is
+--echo #
+--source include/not_valgrind.inc
+--source include/not_windows.inc
+
+--let $tmpd = `SELECT @@tmpdir`
+--let LEFT_TMPDIR = $tmpd
+
+connect (con1, localhost, root,,);
+CREATE TEMPORARY TABLE a (x INT, s VARCHAR(10)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TEMPORARY TABLE b ENGINE=WARP SELECT 1 AS x;
+INSERT INTO b VALUES (2);
+SELECT * FROM b ORDER BY x;
+connection default;
+
+--echo # and: a table of a process that is running, a link, a file, other names
+--perl
+  use strict;
+  my $d = $ENV{LEFT_TMPDIR};
+  opendir(my $h, $d) or die; my @t = grep { /^#sql[0-9a-f]+_[0-9a-f]+_[0-9a-f]+\.data$/ } readdir($h); closedir($h);
+  print "temporary tables: ", scalar(@t), "\n";
+  # the process of mysqltest runs until the test ends
+  my $live = sprintf("%x", getppid());
+  mkdir "$d/left_target"; open(my $f, '>', "$d/left_target/keep") or die; close($f);
+  for my $n ("#sql${live}_1_1.data", "#sql-1_1.data", "#sqlx_1_1.data", "#sql7ffffff0_1_1.data.old") {
+    mkdir "$d/$n" or die; open(my $g, '>', "$d/$n/-part.txt") or die; close($g);
+  }
+  symlink("$d/left_target", "$d/#sql7ffffff0_1_2.data") or die;
+  # a directory of which only a part was removed
+  mkdir "$d/#sql7ffffff0_1_3.data" or die;
+EOF
+
+--source include/kill_and_restart_mysqld.inc
+disconnect con1;
+
+--perl
+  use strict;
+  my $d = $ENV{LEFT_TMPDIR};
+  my $live = sprintf("%x", getppid());
+  opendir(my $h, $d) or die; my @t = sort grep { /^#sql/ } readdir($h); closedir($h);
+  for my $n (@t) { my $p = $n; $p =~ s/^#sql${live}_/#sqlLIVE_/; print "left: $p\n"; }
+  print "the target of the link: ", (-e "$d/left_target/keep" ? "kept" : "REMOVED"), "\n";
+  for my $n ("#sql${live}_1_1.data", "#sql-1_1.data", "#sqlx_1_1.data", "#sql7ffffff0_1_1.data.old") {
+    unlink "$d/$n/-part.txt"; rmdir "$d/$n";
+  }
+  unlink "$d/left_target/keep"; rmdir "$d/left_target";
+EOF
+
+--echo # temporary tables work, and a normal shutdown leaves none
+CREATE TEMPORARY TABLE a (x INT) ENGINE=WARP;
+INSERT INTO a VALUES (3);
+SELECT * FROM a;
+--source include/restart_mysqld.inc
+--perl
+  opendir(my $h, $ENV{LEFT_TMPDIR}) or die; my @t = grep { /^#sql/ } readdir($h); closedir($h);
+  print "left: ", scalar(@t), "\n";
+EOF

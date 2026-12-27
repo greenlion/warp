@@ -267,6 +267,7 @@ static void init_warp_psi_keys(void) {
 
 struct st_mysql_storage_engine warp_storage_engine = { MYSQL_HANDLERTON_INTERFACE_VERSION };
 static int warp_init_func(void *p);
+static bool warp_rm_tmp_tables(handlerton *, THD *, List<LEX_STRING> *files);
 static int warp_done_func(void *p);
 #include "warp_memory.h"
 
@@ -683,7 +684,7 @@ static int warp_init_func(void *p) {
   warp_hton->post_ddl = warp_post_ddl;
   warp_hton->partition_flags = warp_partition_flags;
   warp_hton->file_extensions = ha_warp_exts;
-  warp_hton->rm_tmp_tables = default_rm_tmp_tables;
+  warp_hton->rm_tmp_tables = warp_rm_tmp_tables;
   warp_hton->commit = warp_commit;
   warp_hton->rollback = warp_rollback;
   warp_hton->start_consistent_snapshot = warp_start_consistent_snapshot;
