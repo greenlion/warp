@@ -3342,8 +3342,17 @@ bool Sql_cmd_drop_mview::execute(THD *thd) {
                           tr->table_name);
       continue;
     }
-    if (mview_kind_from_dd(*table) != MVIEW_VIEW_TABLE)
+    if (mview_kind_from_dd(*table) != MVIEW_VIEW_TABLE) {
+      /* As DROP TABLE IF EXISTS of a view. mysqldump makes a view with the
+         name of a materialized view until it can create that. */
+      if (m_if_exists && table->type() != dd::enum_table_type::BASE_TABLE) {
+        push_warning_printf(thd, Sql_condition::SL_NOTE, ER_MVIEW_NOT_A_MVIEW,
+                            ER_THD(thd, ER_MVIEW_NOT_A_MVIEW), tr->db,
+                            tr->table_name);
+        continue;
+      }
       return not_a_mview(tr->db, tr->table_name);
+    }
     {
       Mview_def def;
       std::vector<std::string> columns;
