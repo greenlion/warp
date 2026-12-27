@@ -69,6 +69,7 @@
 #ifndef WARP_DDL_H
 #define WARP_DDL_H
 
+#include <signal.h>
 #include <filesystem>
 #include <unordered_map>
 #include "sql/xa.h"
@@ -355,6 +356,42 @@ static bool warp_ddl_remove_dir(const std::string &dir) {
     return false;
   }
   return true;
+}
+
+/* ---- temporary tables that a server left ----
+   The server calls this when it starts, with the names in tmpdir that begin
+   with #sql.  A temporary table of WARP is a directory, which the default
+   implementation cannot remove: the tables of a server that was killed stayed
+   for ever.  The name is #sql<pid>_<thread>_<number>.data, all in hexadecimal
+   (build_tmptable_filename()).  Servers can share a tmpdir: the tables of a
+   process that is running are kept.  The process id of this server can only be
+   the one of an earlier server here (in a container it is often the same). */
+static bool warp_rm_tmp_tables(handlerton *, THD *, List<LEX_STRING> *files) {
+  List_iterator<LEX_STRING> it(*files);
+  size_t removed = 0;
+  while(LEX_STRING *file = it++) {
+    const std::string path(file->str, file->length);
+    const std::string name = path.substr(path.rfind(FN_LIBCHAR) + 1);
+    unsigned long pid = 0;
+    unsigned int thread = 0, number = 0;
+    int end = 0;
+    if(sscanf(name.c_str(), tmp_file_prefix "%lx_%x_%x.data%n", &pid, &thread, &number, &end) != 3 ||
+       end == 0 || (size_t)end != name.size()) {
+      continue;
+    }
+    struct stat st;
+    /* not a symbolic link: what it points to is not ours */
+    if(lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+    /* the server tries to unlink the names that stay in the list */
+    it.remove();
+    if((pid_t)pid <= 0) continue;
+    if((pid_t)pid != getpid() && (kill((pid_t)pid, 0) == 0 || errno != ESRCH)) continue;
+    if(warp_ddl_remove_dir(path)) ++removed;
+  }
+  if(removed > 0) {
+    sql_print_information("WARP: removed %zu temporary tables that an earlier server left in tmpdir", removed);
+  }
+  return false;
 }
 
 /* ---- the operations ----

@@ -1,0 +1,27 @@
+#
+# Temporary WARP tables of a server that was killed are removed from tmpdir
+# when a server starts, and nothing else is
+#
+CREATE TEMPORARY TABLE a (x INT, s VARCHAR(10)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TEMPORARY TABLE b ENGINE=WARP SELECT 1 AS x;
+INSERT INTO b VALUES (2);
+SELECT * FROM b ORDER BY x;
+x
+1
+2
+# and: a table of a process that is running, a link, a file, other names
+temporary tables: 2
+# Kill and restart
+left: #sql-1_1.data
+left: #sqlLIVE_1_1.data
+left: #sql7ffffff0_1_1.data.old
+left: #sqlx_1_1.data
+the target of the link: kept
+# temporary tables work, and a normal shutdown leaves none
+CREATE TEMPORARY TABLE a (x INT) ENGINE=WARP;
+INSERT INTO a VALUES (3);
+SELECT * FROM a;
+x
+3
+# restart
+left: 0
