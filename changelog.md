@@ -117,6 +117,15 @@
   not want the rows with a `NULL`. `mview_rewrite_use_foreign_keys` turns it
   off. Turn it off if rows were written with `foreign_key_checks = OFF` and may
   have no parent: the results can be different.
+- **`mysqldump` dumps materialized views** as `CREATE MATERIALIZED VIEW`, after
+  all tables and all other views of all databases. It dumped them, and their
+  internal tables, as ordinary tables that were not maintained after a restore.
+  - The views are filled when they are created: their rows are not in the dump.
+  - Until then an ordinary view has the name, so that views that read a
+    materialized view can be created before it. The dump drops the materialized
+    views of a database before it loads its tables.
+  - `--ignore-views` and `--no-create-info` leave them out, and so does `--xml`.
+    With `--tab` each view has a `.sql` file.
 - **`KILL` ends more statements early**: rows that a killed `INSERT ... SELECT`
   or `CREATE MATERIALIZED VIEW` has buffered are not written any more, and the
   aggregations stop while the groups of the threads are merged.
@@ -187,6 +196,12 @@
   all views. A view that is grouped by an expression with the collation of the
   connection (`DATE_FORMAT`) was not maintained without errors if that was not
   `utf8mb4_0900_ai_ci`; such a view has to be created again.
+- `SHOW CREATE MATERIALIZED VIEW` printed the tables with the name of the
+  database also when that is the current one: the statement, run in another
+  database, made a view of the tables of the first one.
+- `DROP MATERIALIZED VIEW IF EXISTS` failed for the name of an ordinary view. It
+  gives a note, as `DROP TABLE IF EXISTS` does. The name of a table is still an
+  error.
 - **Memory that was never released**: the inner table of a nested loop join, and
   a table of a derived table or subquery that is computed for every outer row,
   lost the partition list of every scan but the last. A join of tables of 2000

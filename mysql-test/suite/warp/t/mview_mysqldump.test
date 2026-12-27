@@ -1,0 +1,117 @@
+--echo #
+--echo # mysqldump writes materialized views as CREATE MATERIALIZED VIEW, after
+--echo # all tables and all other views of all databases
+--echo #
+call mtr.add_suppression("WARP_MVIEW");
+--let $dump= $MYSQLTEST_VARDIR/tmp/mview.sql
+--let $opt= --set-gtid-purged=OFF --skip-comments
+
+CREATE DATABASE d1;
+CREATE DATABASE d2;
+CREATE USER lim@localhost;
+GRANT SELECT, LOCK TABLES ON d1.* TO lim@localhost;
+USE d1;
+CREATE TABLE c (id INT PRIMARY KEY, name VARCHAR(20), region VARCHAR(10)) ENGINE=InnoDB;
+CREATE TABLE o (id INT PRIMARY KEY, c_id INT, amount INT) ENGINE=WARP;
+CREATE TABLE d2.z (id INT PRIMARY KEY, n INT) ENGINE=InnoDB;
+INSERT INTO c VALUES (1, 'ann', 'north'), (2, 'bób', 'süd'), (3, 'cy', NULL);
+INSERT INTO o VALUES (10, 1, 15), (11, 1, 250), (12, 2, 99);
+INSERT INTO d2.z VALUES (1, 100), (2, 200);
+CREATE MATERIALIZED VIEW a_agg (region, orders, total) ENGINE=InnoDB AS SELECT c.region, COUNT(*), SUM(o.amount) FROM c JOIN o ON o.c_id = c.id GROUP BY c.region;
+CREATE MATERIALIZED VIEW `b``man` ENGINE=WARP REFRESH MANUAL AS SELECT id, amount AS `größe` FROM o WHERE id <> 0 ORDER BY amount;
+CREATE MATERIALIZED VIEW c_cte ENGINE=WARP AS WITH q AS (SELECT c_id, SUM(amount) AS t FROM o GROUP BY c_id) SELECT c.id, q.t, c.region = 'süd' AS s FROM c JOIN q ON q.c_id = c.id;
+--echo # a view of another database, whose dump comes later
+CREATE MATERIALIZED VIEW d_other ENGINE=InnoDB AS SELECT c.id, z.n FROM c JOIN d2.z ON z.id = c.id;
+--echo # a view that reads a materialized view
+CREATE VIEW a_v AS SELECT region, total FROM a_agg;
+--echo # tables that are not materialized views in spite of their names
+CREATE TABLE `mv$t` (`mv$a` INT) ENGINE=InnoDB;
+CREATE TABLE `x$mv_state` (a INT) ENGINE=InnoDB;
+INSERT INTO `mv$t` VALUES (1);
+
+--echo # the statements of the dump
+--exec $MYSQL_DUMP $opt --databases d1 d2 > $dump
+--perl
+  open(F, "$ENV{MYSQLTEST_VARDIR}/tmp/mview.sql") or die;
+  while (<F>) { print if /^(USE|CREATE|DROP|INSERT|\/\*!50001 (CREATE|VIEW|DROP))/; }
+  close F;
+EOF
+
+--echo # restored over the databases that are there, and again after a restore
+--echo # that stopped before the end
+--exec $MYSQL < $dump
+--source suite/warp/include/mview_dump_check.inc
+--perl
+  my $f= "$ENV{MYSQLTEST_VARDIR}/tmp/mview";
+  open(F, "$f.sql") or die; open(O, ">$f.part.sql") or die;
+  while (<F>) { last if /^CREATE MATERIALIZED VIEW `c_cte`/; print O; }
+  close O; close F;
+EOF
+--exec $MYSQL < $MYSQLTEST_VARDIR/tmp/mview.part.sql
+SHOW FULL TABLES FROM d1 WHERE Table_type = 'VIEW';
+--exec $MYSQL < $dump
+--source suite/warp/include/mview_dump_check.inc
+
+--echo # the restored views are maintained
+INSERT INTO d1.o VALUES (13, 3, 7);
+INSERT INTO d2.z VALUES (3, 300);
+--source suite/warp/include/mview_sync_wait.inc
+SELECT * FROM d1.a_agg ORDER BY region;
+SELECT * FROM d1.c_cte ORDER BY id;
+SELECT * FROM d1.d_other ORDER BY id;
+--echo # MANUAL
+SELECT COUNT(*) FROM d1.`b``man`;
+DELETE FROM d1.o WHERE id = 13;
+DELETE FROM d2.z WHERE id = 3;
+--source suite/warp/include/mview_sync_wait.inc
+
+--echo # into databases that are not there, all databases, a snapshot
+--exec $MYSQL_DUMP $opt --single-transaction --all-databases > $dump
+--perl
+  my $f= "$ENV{MYSQLTEST_VARDIR}/tmp/mview.sql"; my ($last, $first, $n)= (0, 0, 0);
+  open(F, $f) or die;
+  while (<F>) { $n++; $last= $n if /^(CREATE TABLE|INSERT|\/\*!50001 VIEW)/; $first= $n if !$first && /^CREATE MATERIALIZED/; }
+  close F; print $first > $last ? "materialized views are last\n" : "WRONG ORDER\n";
+EOF
+--exec $MYSQL_DUMP $opt --databases d1 d2 > $dump
+DROP DATABASE d1;
+DROP DATABASE d2;
+--exec $MYSQL < $dump
+--source suite/warp/include/mview_dump_check.inc
+
+--echo # into another database: the views read the tables of that database
+--exec $MYSQL_DUMP $opt d1 > $dump
+CREATE DATABASE d3;
+--exec $MYSQL d3 < $dump
+UPDATE d3.o SET amount = amount + 1000;
+REFRESH MATERIALIZED VIEW d3.a_agg;
+SELECT * FROM d3.a_agg ORDER BY region;
+SELECT * FROM d3.a_v ORDER BY region;
+SELECT * FROM d1.a_agg ORDER BY region;
+DROP DATABASE d3;
+
+--echo # a view that is named, and a user with few privileges
+--exec $MYSQL_DUMP $opt --compact d1 a_agg
+--exec $MYSQL_DUMP $opt --compact --no-tablespaces -ulim d1 c a_agg
+--echo # no data, no statements, without the views
+--exec $MYSQL_DUMP $opt --compact --no-data d1 d_other o
+--exec $MYSQL_DUMP $opt --compact --no-create-info d1 a_agg o
+--exec $MYSQL_DUMP $opt --compact --ignore-views d1 a_agg o
+--exec $MYSQL_DUMP $opt --ignore-table=d1.a_agg --databases d1 > $dump
+--let SEARCH_FILE= $dump
+--let SEARCH_PATTERN= MATERIALIZED VIEW `a_agg`|a_agg.mv_state
+--source include/search_pattern.inc
+
+--echo # --tab: a file for each view, without rows
+--mkdir $MYSQLTEST_VARDIR/tmp/mvtab
+--exec $MYSQL_DUMP $opt --tab=$MYSQLTEST_VARDIR/tmp/mvtab d1
+--list_files $MYSQLTEST_VARDIR/tmp/mvtab
+--exec $MYSQL d1 < $MYSQLTEST_VARDIR/tmp/mvtab/a_agg.sql
+SELECT * FROM d1.a_agg ORDER BY region;
+--force-rmdir $MYSQLTEST_VARDIR/tmp/mvtab
+
+--remove_file $dump
+--remove_file $MYSQLTEST_VARDIR/tmp/mview.part.sql
+DROP DATABASE d1;
+DROP DATABASE d2;
+DROP USER lim@localhost;
