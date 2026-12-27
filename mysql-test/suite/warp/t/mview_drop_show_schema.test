@@ -23,8 +23,16 @@ CREATE VIEW v AS SELECT id FROM t;
 CREATE MATERIALIZED VIEW m AS SELECT id FROM t;
 --error ER_MVIEW_NOT_A_MVIEW
 DROP MATERIALIZED VIEW v;
+--disable_warnings
 DROP MATERIALIZED VIEW IF EXISTS v;
+--enable_warnings
+--replace_column 2 #
+SHOW WARNINGS;
+--disable_warnings
 DROP MATERIALIZED VIEW IF EXISTS v, m, no_such;
+--enable_warnings
+--replace_column 2 #
+SHOW WARNINGS;
 SHOW FULL TABLES LIKE '_';
 --echo # a table is still an error
 --error ER_MVIEW_NOT_A_MVIEW

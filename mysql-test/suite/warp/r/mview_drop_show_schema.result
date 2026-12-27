@@ -23,12 +23,14 @@ CREATE MATERIALIZED VIEW m AS SELECT id FROM t;
 DROP MATERIALIZED VIEW v;
 ERROR HY000: 'd1.v' is not a materialized view.
 DROP MATERIALIZED VIEW IF EXISTS v;
-Warnings:
-Note	6929	'd1.v' is not a materialized view.
+SHOW WARNINGS;
+Level	Code	Message
+Note	#	'd1.v' is not a materialized view.
 DROP MATERIALIZED VIEW IF EXISTS v, m, no_such;
-Warnings:
-Note	6929	'd1.v' is not a materialized view.
-Note	6929	'd1.no_such' is not a materialized view.
+SHOW WARNINGS;
+Level	Code	Message
+Note	#	'd1.v' is not a materialized view.
+Note	#	'd1.no_such' is not a materialized view.
 SHOW FULL TABLES LIKE '_';
 Tables_in_d1 (_)	Table_type
 t	BASE TABLE

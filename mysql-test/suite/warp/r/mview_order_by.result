@@ -18,7 +18,7 @@ SET SESSION mview_populate_threads = 1;
 CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.v DESC, d.name;
 SHOW CREATE VIEW mv;
 View	Create View	character_set_client	collation_connection
-mv	CREATE MATERIALIZED VIEW `mv` (`id`, `v`, `name`) ENGINE=# REFRESH SYNCHRONOUS AS select `ob`.`t`.`id` AS `id`,`ob`.`t`.`v` AS `v`,`ob`.`d`.`name` AS `name` from (`ob`.`t` join `ob`.`d` on((`ob`.`d`.`k` = `ob`.`t`.`a`))) order by `ob`.`t`.`v` desc,`ob`.`d`.`name`	utf8mb4	utf8mb4_0900_ai_ci
+mv	CREATE MATERIALIZED VIEW `mv` (`id`, `v`, `name`) ENGINE=# REFRESH SYNCHRONOUS AS select `t`.`id` AS `id`,`t`.`v` AS `v`,`d`.`name` AS `name` from (`t` join `d` on((`d`.`k` = `t`.`a`))) order by `t`.`v` desc,`d`.`name`	utf8mb4	utf8mb4_0900_ai_ci
 has_rows	out_of_order
 1	0
 mv: 5002 rows, 0 missing, 0 extra
@@ -121,7 +121,7 @@ SET SESSION mview_populate_threads = 1;
 CREATE MATERIALIZED VIEW mv AS SELECT t.id, t.v, d.name FROM t JOIN d ON d.k = t.a ORDER BY t.v DESC, d.name;
 SHOW CREATE VIEW mv;
 View	Create View	character_set_client	collation_connection
-mv	CREATE MATERIALIZED VIEW `mv` (`id`, `v`, `name`) ENGINE=# REFRESH SYNCHRONOUS AS select `ob`.`t`.`id` AS `id`,`ob`.`t`.`v` AS `v`,`ob`.`d`.`name` AS `name` from (`ob`.`t` join `ob`.`d` on((`ob`.`d`.`k` = `ob`.`t`.`a`))) order by `ob`.`t`.`v` desc,`ob`.`d`.`name`	utf8mb4	utf8mb4_0900_ai_ci
+mv	CREATE MATERIALIZED VIEW `mv` (`id`, `v`, `name`) ENGINE=# REFRESH SYNCHRONOUS AS select `t`.`id` AS `id`,`t`.`v` AS `v`,`d`.`name` AS `name` from (`t` join `d` on((`d`.`k` = `t`.`a`))) order by `t`.`v` desc,`d`.`name`	utf8mb4	utf8mb4_0900_ai_ci
 has_rows	out_of_order
 1	0
 mv: 5002 rows, 0 missing, 0 extra

@@ -28,7 +28,7 @@ CREATE MATERIALIZED VIEW mv1 AS SELECT id, a FROM t1;
 # The default is the default engine and REFRESH SYNCHRONOUS
 SHOW CREATE VIEW mv1;
 View	Create View	character_set_client	collation_connection
-mv1	CREATE MATERIALIZED VIEW `mv1` (`id`, `a`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`a` AS `a` from `test`.`t1`	utf8mb4	utf8mb4_0900_ai_ci
+mv1	CREATE MATERIALIZED VIEW `mv1` (`id`, `a`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `t1`.`id` AS `id`,`t1`.`a` AS `a` from `t1`	utf8mb4	utf8mb4_0900_ai_ci
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv1 AS SELECT id FROM t1;
 Warnings:
 Note	1050	Table 'mv1' already exists
@@ -43,13 +43,13 @@ AS SELECT t1.id, t2.b FROM t1 JOIN t2 ON t2.t1_id = t1.id;
 CREATE MATERIALIZED VIEW mv4 REFRESH MANUAL AS SELECT id FROM t1;
 SHOW CREATE VIEW mv2;
 View	Create View	character_set_client	collation_connection
-mv2	CREATE MATERIALIZED VIEW `mv2` (`x`, `y`) ENGINE=InnoDB REFRESH MANUAL AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`name` AS `name` from `test`.`t1` where (`test`.`t1`.`a` > 10)	utf8mb4	utf8mb4_0900_ai_ci
+mv2	CREATE MATERIALIZED VIEW `mv2` (`x`, `y`) ENGINE=InnoDB REFRESH MANUAL AS select `t1`.`id` AS `id`,`t1`.`name` AS `name` from `t1` where (`t1`.`a` > 10)	utf8mb4	utf8mb4_0900_ai_ci
 SHOW CREATE VIEW mv3;
 View	Create View	character_set_client	collation_connection
-mv3	CREATE MATERIALIZED VIEW `mv3` (`id`, `b`) ENGINE=WARP REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,`test`.`t2`.`b` AS `b` from (`test`.`t1` join `test`.`t2` on((`test`.`t2`.`t1_id` = `test`.`t1`.`id`)))	utf8mb4	utf8mb4_0900_ai_ci
+mv3	CREATE MATERIALIZED VIEW `mv3` (`id`, `b`) ENGINE=WARP REFRESH SYNCHRONOUS AS select `t1`.`id` AS `id`,`t2`.`b` AS `b` from (`t1` join `t2` on((`t2`.`t1_id` = `t1`.`id`)))	utf8mb4	utf8mb4_0900_ai_ci
 SHOW CREATE VIEW mv4;
 View	Create View	character_set_client	collation_connection
-mv4	CREATE MATERIALIZED VIEW `mv4` (`id`) ENGINE=InnoDB REFRESH MANUAL AS select `test`.`t1`.`id` AS `id` from `test`.`t1`	utf8mb4	utf8mb4_0900_ai_ci
+mv4	CREATE MATERIALIZED VIEW `mv4` (`id`) ENGINE=InnoDB REFRESH MANUAL AS select `t1`.`id` AS `id` from `t1`	utf8mb4	utf8mb4_0900_ai_ci
 SELECT * FROM mv2 ORDER BY x;
 x	y
 2	two
@@ -145,11 +145,11 @@ id	name
 ALTER MATERIALIZED VIEW mv1 REFRESH MANUAL;
 SHOW CREATE VIEW mv1;
 View	Create View	character_set_client	collation_connection
-mv1	CREATE MATERIALIZED VIEW `mv1` (`id`, `a`) ENGINE=InnoDB REFRESH MANUAL AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`a` AS `a` from `test`.`t1`	utf8mb4	utf8mb4_0900_ai_ci
+mv1	CREATE MATERIALIZED VIEW `mv1` (`id`, `a`) ENGINE=InnoDB REFRESH MANUAL AS select `t1`.`id` AS `id`,`t1`.`a` AS `a` from `t1`	utf8mb4	utf8mb4_0900_ai_ci
 ALTER MATERIALIZED VIEW test.mv1 REFRESH SYNCHRONOUS;
 SHOW CREATE VIEW mv1;
 View	Create View	character_set_client	collation_connection
-mv1	CREATE MATERIALIZED VIEW `mv1` (`id`, `a`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`a` AS `a` from `test`.`t1`	utf8mb4	utf8mb4_0900_ai_ci
+mv1	CREATE MATERIALIZED VIEW `mv1` (`id`, `a`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `t1`.`id` AS `id`,`t1`.`a` AS `a` from `t1`	utf8mb4	utf8mb4_0900_ai_ci
 ALTER MATERIALIZED VIEW t1 REFRESH MANUAL;
 ERROR HY000: 'test.t1' is not a materialized view.
 ALTER MATERIALIZED VIEW plain_v REFRESH MANUAL;
@@ -274,7 +274,7 @@ Warnings:
 Note	1060	Column 2 of the materialized view is named 'id_3': its name is the name of an earlier column.
 SHOW CREATE VIEW mv7;
 View	Create View	character_set_client	collation_connection
-mv7	CREATE MATERIALIZED VIEW `mv7` (`id`, `id_3`, `id_2`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`id` AS `id`,`test`.`t1`.`a` AS `id_2` from `test`.`t1`	utf8mb4	utf8mb4_0900_ai_ci
+mv7	CREATE MATERIALIZED VIEW `mv7` (`id`, `id_3`, `id_2`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `t1`.`id` AS `id`,`t1`.`id` AS `id`,`t1`.`a` AS `id_2` from `t1`	utf8mb4	utf8mb4_0900_ai_ci
 DROP MATERIALIZED VIEW mv7;
 # not the names of a list of columns
 CREATE MATERIALIZED VIEW mv7 (x, X) AS SELECT id, a FROM t1;
@@ -286,7 +286,7 @@ Tables_in_test (mv7%)
 CREATE MATERIALIZED VIEW mv7 AS SELECT id, '' FROM t1;
 SHOW CREATE VIEW mv7;
 View	Create View	character_set_client	collation_connection
-mv7	CREATE MATERIALIZED VIEW `mv7` (`id`, `Name_exp_2`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,'' AS `` from `test`.`t1`	utf8mb4	utf8mb4_0900_ai_ci
+mv7	CREATE MATERIALIZED VIEW `mv7` (`id`, `Name_exp_2`) ENGINE=InnoDB REFRESH SYNCHRONOUS AS select `t1`.`id` AS `id`,'' AS `` from `t1`	utf8mb4	utf8mb4_0900_ai_ci
 DROP MATERIALIZED VIEW mv7;
 # A statement that fails while the view is filled leaves nothing
 SET sql_mode = '';
@@ -535,7 +535,7 @@ mv_j
 t
 SHOW CREATE VIEW mv_a;
 View	Create View	character_set_client	collation_connection
-mv_a	CREATE MATERIALIZED VIEW `mv_a` (`g`, `c`) ENGINE=WARP REFRESH SYNCHRONOUS AS select `mvdb`.`t`.`g` AS `g`,count(0) AS `c` from `mvdb`.`t` group by `mvdb`.`t`.`g`	utf8mb4	utf8mb4_0900_ai_ci
+mv_a	CREATE MATERIALIZED VIEW `mv_a` (`g`, `c`) ENGINE=WARP REFRESH SYNCHRONOUS AS select `t`.`g` AS `g`,count(0) AS `c` from `t` group by `t`.`g`	utf8mb4	utf8mb4_0900_ai_ci
 SHOW CREATE VIEW test.mv2;
 View	Create View	character_set_client	collation_connection
 mv2	CREATE MATERIALIZED VIEW `test`.`mv2` (`x`, `y`) ENGINE=InnoDB REFRESH MANUAL AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`name` AS `name` from `test`.`t1` where (`test`.`t1`.`a` > 10)	utf8mb4	utf8mb4_0900_ai_ci

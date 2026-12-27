@@ -37,7 +37,7 @@ c	m
 3	30
 SHOW CREATE VIEW mv_a;
 View	Create View	character_set_client	collation_connection
-mv_a	CREATE MATERIALIZED VIEW `mv_a` (`g`, `s`, `c`) ENGINE=InnoDB REFRESH MANUAL AS select `test`.`t1`.`g` AS `g`,sum(`test`.`t1`.`v`) AS `s`,count(0) AS `c` from `test`.`t1` group by `test`.`t1`.`g`	utf8mb4	utf8mb4_0900_ai_ci
+mv_a	CREATE MATERIALIZED VIEW `mv_a` (`g`, `s`, `c`) ENGINE=InnoDB REFRESH MANUAL AS select `t1`.`g` AS `g`,sum(`t1`.`v`) AS `s`,count(0) AS `c` from `t1` group by `t1`.`g`	utf8mb4	utf8mb4_0900_ai_ci
 DELETE FROM mv_j;
 ERROR HY000: Table 'test.mv_j' is the storage of a materialized view and cannot be modified directly.
 [connection master]
@@ -64,7 +64,7 @@ c	m
 4	40
 SHOW CREATE VIEW mv_w;
 View	Create View	character_set_client	collation_connection
-mv_w	CREATE MATERIALIZED VIEW `mv_w` (`id`, `v`) ENGINE=WARP REFRESH SYNCHRONOUS AS select `test`.`t1`.`id` AS `id`,`test`.`t1`.`v` AS `v` from `test`.`t1`	utf8mb4	utf8mb4_0900_ai_ci
+mv_w	CREATE MATERIALIZED VIEW `mv_w` (`id`, `v`) ENGINE=WARP REFRESH SYNCHRONOUS AS select `t1`.`id` AS `id`,`t1`.`v` AS `v` from `t1`	utf8mb4	utf8mb4_0900_ai_ci
 SHOW TABLES;
 Tables_in_test
 mv_a
