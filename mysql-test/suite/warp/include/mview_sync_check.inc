@@ -38,7 +38,14 @@ if (!$_mvs_tries)
 }
 if (!$mview_no_rows)
 {
-  --let $_mvs_rows = `SELECT COUNT(*) FROM $mview`
+  # The rows of the query, which are the rows of the view: the view may have
+  # been equal before the daemon started with changes that cancel each other,
+  # and have other rows between them.
+  --let $_mvs_rows = `SELECT COUNT(*) FROM ($mview_select) mvs_c`
+  if (!$_mvs_tries)
+  {
+    --let $_mvs_rows = `SELECT COUNT(*) FROM $mview`
+  }
   --echo $mview: $_mvs_rows rows, $_mvs_missing missing, $_mvs_extra extra
 }
 if ($mview_no_rows)
