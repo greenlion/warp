@@ -125,7 +125,11 @@
     materialized view can be created before it. The dump drops the materialized
     views of a database before it loads its tables.
   - `--ignore-views` and `--no-create-info` leave them out, and so does `--xml`.
-    With `--tab` each view has a `.sql` file.
+    With `--tab` each view has a `.sql` file and no data file. Restore such a
+    dump in this order: the `.sql` files of the tables, their `.txt` files with
+    `mysqlimport`, the `.sql` files of the materialized views, those of the
+    ordinary views. A `REFRESH MANUAL` view that is created before the rows are
+    loaded is empty until it is refreshed.
 - **`mysqlbinlog` supports materialized views**: with `--disable-log-bin` the
   output ends with `REFRESH MATERIALIZED VIEW` for the `REFRESH SYNCHRONOUS`
   views that its statements created, because a server cannot maintain them from
