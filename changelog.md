@@ -126,6 +126,12 @@
     views of a database before it loads its tables.
   - `--ignore-views` and `--no-create-info` leave them out, and so does `--xml`.
     With `--tab` each view has a `.sql` file.
+- **`mysqlbinlog` supports materialized views**: with `--disable-log-bin` the
+  output ends with `REFRESH MATERIALIZED VIEW` for the `REFRESH SYNCHRONOUS`
+  views that its statements created, because a server cannot maintain them from
+  changes that are not in its binary log. `--skip-materialized-views` leaves
+  out the statements of materialized views, for servers that do not have them;
+  their GTIDs become empty transactions.
 - **`KILL` ends more statements early**: rows that a killed `INSERT ... SELECT`
   or `CREATE MATERIALIZED VIEW` has buffered are not written any more, and the
   aggregations stop while the groups of the threads are merged.
@@ -141,7 +147,10 @@
   columns another `ON` condition reads, `GROUP BY` or `MIN` or `MAX` of `FLOAT`,
   `SUM` or `AVG` of `FLOAT` or `DOUBLE`, `JSON_ARRAYAGG`, or, in WARP, strings of
   `utf16`, `ucs2`, `utf32` or a case-insensitive collation of a character set
-  with one byte per character.
+  with one byte per character. Also create views again that group by an
+  expression with the collation of the connection (`DATE_FORMAT`, `HEX`), or
+  have `MIN` or `MAX` of one, if the session that created them had another
+  collation than `utf8mb4_0900_ai_ci`.
 - A `SYNCHRONOUS` materialized view in WARP cannot group by a string of a
   case-insensitive collation of a character set other than `utf8mb3`, `utf8mb4`, `utf16`, `ucs2`
   and `utf32` (`latin1_swedish_ci`): the groups were wrong. Use `ENGINE=InnoDB`,
@@ -194,7 +203,7 @@
   dates) was written as the year 2000 when a `MIN` or `MAX` was calculated again;
   and an `XA COMMIT` of a transaction that changed no table of a view refreshed
   all views. A view that is grouped by an expression with the collation of the
-  connection (`DATE_FORMAT`) was not maintained without errors if that was not
+  connection (`DATE_FORMAT`), or has `MIN` or `MAX` of one, was not maintained without errors if that was not
   `utf8mb4_0900_ai_ci`; such a view has to be created again.
 - `SHOW CREATE MATERIALIZED VIEW` printed the tables with the name of the
   database also when that is the current one: the statement, run in another
@@ -202,6 +211,17 @@
 - `DROP MATERIALIZED VIEW IF EXISTS` failed for the name of an ordinary view. It
   gives a note, as `DROP TABLE IF EXISTS` does. The name of a table is still an
   error.
+- **The daemon of the materialized views kept base tables locked** while it tried
+  an update again after a deadlock or a lock wait timeout: writes to the tables
+  were blocked, for ever if a `REFRESH` waited for one of them.
+- Views with an outer join and `MIN`, `MAX` or `COUNT(DISTINCT)` missed the new
+  group with `NULL` when the last match of a row went away. Views of a common
+  table expression or derived table that reads a table without a primary key
+  counted a row with `NULL` more than once if a batch changed it repeatedly.
+- A view that was refreshed is not refreshed again for the same rows, and the
+  server does not end when a thread for the maintenance cannot be started.
+- The lock of a bitmap file was released after the file was closed, which could
+  release the lock of another file.
 - **Memory that was never released**: the inner table of a nested loop join, and
   a table of a derived table or subquery that is computed for every outer row,
   lost the partition list of every scan but the last. A join of tables of 2000
@@ -329,6 +349,13 @@
 | `warp_skip_indexes` | session variable | ON |
 | `Warp_partitions_checked` | status | |
 | `Warp_partitions_skipped` | status | |
+| `Warp_parallel_aggregations` | status | |
+| `Warp_calculated_expressions` | status | |
+| `Warp_memory_releases` | status | |
+| `Warp_memory_released_bytes` | status | |
+| `Warp_memory_release_microseconds` | status | |
+
+`warp_partition_max_rows` has a new default: 128,000 (was 1,000,000).
 
 ## WARP 2.0 beta 7 (2026-12-06)
 
