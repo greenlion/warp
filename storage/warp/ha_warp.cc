@@ -338,24 +338,6 @@ static int show_warp_memory_released_bytes(MYSQL_THD, SHOW_VAR *var, char *buff)
   return 0;
 }
 
-/* Warp_parallel_aggregations: the aggregations of one table that the engine made
-   (warp_par_agg.h).  Warp_calculated_expressions: the values that MySQL
-   calculated for them (warp_pa_expr.h) */
-static std::atomic<unsigned long long> warp_parallel_aggregations{0};
-static int show_warp_parallel_aggregations(MYSQL_THD, SHOW_VAR *var, char *buff) {
-  var->type = SHOW_LONGLONG;
-  var->value = buff;
-  *reinterpret_cast<longlong *>(buff) = (longlong)warp_parallel_aggregations.load();
-  return 0;
-}
-static std::atomic<unsigned long long> warp_calculated_expressions{0};
-static int show_warp_calculated_expressions(MYSQL_THD, SHOW_VAR *var, char *buff) {
-  var->type = SHOW_LONGLONG;
-  var->value = buff;
-  *reinterpret_cast<longlong *>(buff) = (longlong)warp_calculated_expressions.load();
-  return 0;
-}
-
 /* Warp_lookup_caches: the times that the rows of a table were read and kept
    by key for the lookups of a statement (see ha_warp::lookup_cache_build) */
 static std::atomic<unsigned long long> warp_lookup_caches{0};
@@ -392,8 +374,6 @@ static SHOW_VAR warp_status_variables[] = {
     {"Warp_invalid_pushed_conditions", (char *)&show_warp_invalid_pushed_conditions, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_join_semi_keys", (char *)&show_warp_join_semi_keys, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_lookup_caches", (char *)&show_warp_lookup_caches, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
-    {"Warp_parallel_aggregations", (char *)&show_warp_parallel_aggregations, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
-    {"Warp_calculated_expressions", (char *)&show_warp_calculated_expressions, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_memory_releases", (char *)&show_warp_memory_releases, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_memory_release_microseconds", (char *)&show_warp_memory_release_microseconds, SHOW_FUNC, SHOW_SCOPE_GLOBAL},
     {"Warp_memory_released_bytes", (char *)&show_warp_memory_released_bytes, SHOW_FUNC, SHOW_SCOPE_GLOBAL},

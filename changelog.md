@@ -14,8 +14,7 @@
   deterministic, and `MIN` and `MAX` of `TIMESTAMP`, `ENUM`, `SET` and `JSON`
   are left to MySQL, and so are some expressions above a join. A warning is
   given once for a value, not for every row. Three sums of `column = 'value'`
-  over 28 million rows: 52 s to 2.5 s. Status variables:
-  `Warp_parallel_aggregations` and `Warp_calculated_expressions`.
+  over 28 million rows: 52 s to 2.5 s.
 - **WARP returns free memory to the operating system**: the C library keeps the
   memory that the threads of WARP free. A background thread returns it when the
   memory outside of the FastBit cache has grown by more than a quarter of
@@ -353,8 +352,6 @@
 | `warp_skip_indexes` | session variable | ON |
 | `Warp_partitions_checked` | status | |
 | `Warp_partitions_skipped` | status | |
-| `Warp_parallel_aggregations` | status | |
-| `Warp_calculated_expressions` | status | |
 | `Warp_memory_releases` | status | |
 | `Warp_memory_released_bytes` | status | |
 | `Warp_memory_release_microseconds` | status | |

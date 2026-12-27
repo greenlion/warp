@@ -315,7 +315,6 @@ static void warp_pa_service(warp_pa_plan &plan) {
       ok = false;
     }
     if(plan.thd->is_error()) ok = false;
-    warp_calculated_expressions += request->rows.size();
     lock.lock();
     request->ok = ok;
     request->done = true;
