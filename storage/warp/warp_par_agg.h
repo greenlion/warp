@@ -2909,7 +2909,6 @@ int ha_warp::pa_run() {
   }
   plan.computed = true;
   plan.pos = 0;
-  if(!plan.pj) ++warp_parallel_aggregations;
   if(getenv("WARP_PA_TRACE") != nullptr) {
     sql_print_warning("WARP: parallel aggregation of %s: %zu groups in %.3f s", share->data_dir_name,
                       plan.groups.size(),
