@@ -39,8 +39,9 @@ disconnect con1;
   use strict;
   my $d = $ENV{LEFT_TMPDIR};
   my $live = sprintf("%x", getppid());
-  opendir(my $h, $d) or die; my @t = sort grep { /^#sql/ } readdir($h); closedir($h);
-  for my $n (@t) { my $p = $n; $p =~ s/^#sql${live}_/#sqlLIVE_/; print "left: $p\n"; }
+  opendir(my $h, $d) or die; my @t = grep { /^#sql/ } readdir($h); closedir($h);
+  s/^#sql${live}_/#sqlLIVE_/ for @t;
+  print "left: $_\n" for sort @t;
   print "the target of the link: ", (-e "$d/left_target/keep" ? "kept" : "REMOVED"), "\n";
   for my $n ("#sql${live}_1_1.data", "#sql-1_1.data", "#sqlx_1_1.data", "#sql7ffffff0_1_1.data.old") {
     unlink "$d/$n/-part.txt"; rmdir "$d/$n";
