@@ -13,8 +13,8 @@ x
 temporary tables: 2
 # Kill and restart
 left: #sql-1_1.data
-left: #sqlLIVE_1_1.data
 left: #sql7ffffff0_1_1.data.old
+left: #sqlLIVE_1_1.data
 left: #sqlx_1_1.data
 the target of the link: kept
 # temporary tables work, and a normal shutdown leaves none
