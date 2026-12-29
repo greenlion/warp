@@ -1,5 +1,9 @@
 # WarpSQL changelog
 
+## After WARP 2.0 beta 8
+
+- **Views kept wrong rows after an `UPDATE` that only changed a `JSON` value.**
+
 ## WARP 2.0 beta 8 (unreleased)
 
 ### New features
