@@ -41,9 +41,12 @@
     BINARY, VARBINARY, BLOB,
     GEOMETRY, VECTOR                 X'hex'
 
-  JSON (whole documents and the diffs of partial updates) and columns
-  whose signedness or character set is not in the table map are
-  UNSUPPORTED.
+    JSON                             CAST(... AS JSON) of the text, or of
+                                     JSON_OBJECT() and JSON_ARRAY() if it has
+                                     values whose type the text does not have
+
+  The diffs of partial updates of JSON (binlog_row_value_options) and columns
+  whose signedness or character set is not in the table map are UNSUPPORTED.
 */
 
 #define MYSQL_SERVER 1
@@ -57,6 +60,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 
 #include "decimal.h"
 #include "field_types.h"
@@ -66,7 +70,15 @@
 #include "my_time.h"
 #include "mysql/strings/m_ctype.h"
 #include "mysql_time.h"
+#include "sql-common/json_binary.h"
+#include "sql-common/json_diff.h"
+#include "sql-common/json_dom.h"
+#include "sql-common/json_path.h"
+#include "sql-common/my_decimal.h"
 #include "sql/field_common_properties.h"  // has_signedess_information_type
+#include "sql/psi_memory_key.h"
+#include "sql_string.h"
+#include "sql/current_thd.h"
 #include "sql/log_event.h"
 #include "sql/rpl_utility.h"  // table_def
 
@@ -224,6 +236,238 @@ static bool string_literal(const uchar *data, size_t length, unsigned coll,
   out->append(" X'");
   append_hex(out, data, length);
   out->push_back('\'');
+  return false;
+}
+
+/**
+  The value of a part of a JSON document as SQL.
+
+  @param sql  false: the text of the document has the types of all values,
+              only look for one that it does not have
+  @retval true  there is no SQL for it (*why is set), or, without sql, the
+                text does not have its type
+*/
+static bool json_part(const Json_wrapper &value, bool sql, std::string *out,
+                      std::string *why) {
+  auto text = [&](const char *data, size_t length) {
+    out->append("_utf8mb4 X'");
+    append_hex(out, pointer_cast<const uchar *>(data), length);
+    out->push_back('\'');
+  };
+  /* the text of a date or time, without quotes */
+  auto temporal = [&]() {
+    String str;
+    if (value.to_string(&str, false, "", JsonDepthErrorHandler)) str.length(0);
+    out->append(str.ptr(), str.length());
+  };
+  switch (value.type()) {
+    case enum_json_type::J_OBJECT: {
+      if (sql) out->append("JSON_OBJECT(");
+      bool first = true;
+      for (const auto &member : Json_object_wrapper(value)) {
+        if (sql) {
+          if (!first) out->push_back(',');
+          text(member.first.data(), member.first.size());
+          out->push_back(',');
+        }
+        first = false;
+        if (json_part(member.second, sql, out, why)) return true;
+      }
+      break;
+    }
+    case enum_json_type::J_ARRAY:
+      if (sql) out->append("JSON_ARRAY(");
+      for (size_t i = 0; i < value.length(); i++) {
+        if (sql && i != 0) out->push_back(',');
+        if (json_part(value[i], sql, out, why)) return true;
+      }
+      break;
+    case enum_json_type::J_NULL:
+    case enum_json_type::J_BOOLEAN:
+    case enum_json_type::J_INT:
+    case enum_json_type::J_DOUBLE:
+    case enum_json_type::J_STRING: {
+      if (!sql) return false;
+      String str;
+      if (value.to_string(&str, true, "", JsonDepthErrorHandler)) {
+        *why = "a JSON value cannot be printed";
+        return true;
+      }
+      out->append("CAST(");
+      text(str.ptr(), str.length());
+      out->append(" AS JSON");
+      break;
+    }
+    case enum_json_type::J_UINT:
+      if (!sql) return true;
+      out->append("CAST(" + std::to_string(value.get_uint()) + " AS UNSIGNED");
+      break;
+    case enum_json_type::J_DECIMAL: {
+      if (!sql) return true;
+      my_decimal dec;
+      String str;
+      if (value.get_decimal_data(&dec) ||
+          my_decimal2string(E_DEC_FATAL_ERROR, &dec, &str) != E_DEC_OK) {
+        *why = "a DECIMAL in a JSON value cannot be decoded";
+        return true;
+      }
+      out->append("CAST(");
+      out->append(str.ptr(), str.length());
+      out->append(" AS DECIMAL(" + std::to_string(std::max(
+                      1, std::max(dec.intg, 0) + dec.frac)) +
+                  "," + std::to_string(dec.frac) + ")");
+      break;
+    }
+    case enum_json_type::J_DATE:
+    case enum_json_type::J_TIME:
+    case enum_json_type::J_DATETIME: {
+      if (!sql) return true;
+      out->append("CAST('");
+      temporal();
+      out->append(value.type() == enum_json_type::J_DATE ? "' AS DATE"
+                  : value.type() == enum_json_type::J_TIME
+                      ? "' AS TIME(6)"
+                      : "' AS DATETIME(6)");
+      break;
+    }
+    case enum_json_type::J_TIMESTAMP: {
+      if (!sql) return true;
+      /* a typed column of JSON_TABLE() is the only expression with this
+         type */
+      out->append("(SELECT `c` FROM JSON_TABLE('[\"");
+      temporal();
+      out->append("\"]', '$[*]' COLUMNS (`c` TIMESTAMP(6) PATH '$')) `j`");
+      break;
+    }
+    case enum_json_type::J_OPAQUE: {
+      if (!sql) return true;
+      /* only a column has these types: a column of JSON_TABLE() */
+      std::string type;
+      switch (value.field_type()) {
+        case MYSQL_TYPE_TINY_BLOB:
+          type = "TINYBLOB";
+          break;
+        case MYSQL_TYPE_BLOB:
+          type = "BLOB";
+          break;
+        case MYSQL_TYPE_MEDIUM_BLOB:
+          type = "MEDIUMBLOB";
+          break;
+        case MYSQL_TYPE_LONG_BLOB:
+          type = "LONGBLOB";
+          break;
+        case MYSQL_TYPE_STRING:
+          type = "BINARY(" + std::to_string(value.get_data_length()) + ")";
+          break;
+        case MYSQL_TYPE_VARCHAR:
+        case MYSQL_TYPE_VAR_STRING:
+        case MYSQL_TYPE_BIT:
+          break;
+        default:
+          *why = "a JSON value has a type without a literal";
+          return true;
+      }
+      const uchar *data = pointer_cast<const uchar *>(value.get_data());
+      if (value.field_type() == MYSQL_TYPE_BIT) {
+        ulonglong bits = 0;
+        for (size_t i = 0; i < value.get_data_length(); i++)
+          bits = bits << 8 | data[i];
+        out->append("(SELECT `c` FROM JSON_TABLE('[" + std::to_string(bits) +
+                    "]', '$[*]' COLUMNS (`c` BIT(" +
+                    std::to_string(8 * value.get_data_length()) +
+                    ") PATH '$')) `j`");
+        break;
+      }
+      out->append(type.empty() ? "(X'"
+                               : "(SELECT JSON_EXTRACT(JSON_ARRAY(`c`), "
+                                 "'$[0]') FROM JSON_TABLE(JSON_ARRAY(X'");
+      append_hex(out, data, value.get_data_length());
+      out->append(type.empty() ? "'"
+                               : "'), '$[*]' COLUMNS (`c` " + type +
+                                     " PATH '$')) `j`");
+      break;
+    }
+    default:
+      *why = "a JSON value has a type without a literal";
+      return true;
+  }
+  if (sql) out->push_back(')');
+  return false;
+}
+
+/** The literal of a JSON document in the binary format */
+static bool json_literal(const uchar *data, size_t length, std::string *out,
+                         std::string *why) {
+  const json_binary::Value binary =
+      json_binary::parse_binary(pointer_cast<const char *>(data), length);
+  if (binary.type() == json_binary::Value::ERROR) {
+    *why = "a JSON value cannot be decoded";
+    return true;
+  }
+  const Json_wrapper value(binary);
+  std::string ignored;
+  if (json_part(value, false, nullptr, &ignored)) {
+    out->append("CAST(");
+    if (json_part(value, true, out, why)) return true;
+    out->append(" AS JSON)");
+    return false;
+  }
+  String str;
+  if (value.to_string(&str, true, "", JsonDepthErrorHandler)) {
+    *why = "a JSON value cannot be printed";
+    return true;
+  }
+  out->append("CAST(_utf8mb4 X'");
+  append_hex(out, pointer_cast<const uchar *>(str.ptr()), str.length());
+  out->append("' AS JSON)");
+  return false;
+}
+
+/**
+  The document after a partial update (binlog_row_value_options): the changes
+  of the row event applied to the literal of the old document.
+
+  @param data  the changes, behind the length of the field
+*/
+static bool json_diff_literal(const uchar *data, size_t length,
+                              const std::string &before, std::string *out,
+                              std::string *why) {
+  std::string document = before;
+  while (length > 0) {
+    const std::optional<ReadJsonDiffResult> result =
+        read_json_diff(data, length);
+    if (!result.has_value()) {
+      current_thd->clear_error();
+      *why = "a partial update of a JSON column cannot be decoded";
+      return true;
+    }
+    const Json_diff &diff = result->diff;
+    String path;
+    if (diff.path().to_string(&path)) {
+      *why = "the path of a partial update cannot be printed";
+      return true;
+    }
+    const char *function = "JSON_REMOVE(";
+    if (diff.operation() == enum_json_diff_operation::REPLACE)
+      function = "JSON_REPLACE(";
+    else if (diff.operation() == enum_json_diff_operation::INSERT)
+      function = diff.path().last_leg()->get_type() == jpl_array_cell
+                     ? "JSON_ARRAY_INSERT("
+                     : "JSON_INSERT(";
+    document.insert(0, function);
+    document.append(", _utf8mb4 X'");
+    append_hex(&document, pointer_cast<const uchar *>(path.ptr()),
+               path.length());
+    document.push_back('\'');
+    if (diff.operation() != enum_json_diff_operation::REMOVE) {
+      document.append(", ");
+      if (json_part(diff.value(), true, &document, why)) return true;
+    }
+    document.push_back(')');
+    data += result->bytes_read;
+    length -= result->bytes_read;
+  }
+  out->append(document);
   return false;
 }
 
@@ -548,6 +792,13 @@ static bool field_literal(const Table_map_info &map, unsigned col,
       return false;
     }
 
+    case MYSQL_TYPE_JSON:
+      if (meta < 1 || meta > 4 || size < meta) {
+        *why = "malformed JSON metadata";
+        return true;
+      }
+      return json_literal(ptr + meta, size - meta, out, why);
+
     default:
       *why = "a column of type " + std::to_string(static_cast<int>(type)) +
              " has no exact literal";
@@ -591,6 +842,7 @@ static bool read_packed_int(const uchar **ptr, const uchar *end,
     field ...                        the columns that are not NULL
 
   @param columns     the wanted columns
+  @param before      the cells of the before image, for an after image
   @param[out] cells  one cell per wanted column
   @return the end of the image, nullptr when it cannot be walked
 */
@@ -598,8 +850,10 @@ static const uchar *walk_image(const Table_map_info &map, const uchar *ptr,
                                const uchar *end, const MY_BITMAP *cols,
                                bool has_value_options,
                                const std::vector<unsigned> &columns,
+                               const std::vector<Cell> *before,
                                std::vector<Cell> *cells, std::string *why) {
   cells->assign(columns.size(), Cell());
+  const uchar *partial_bits = nullptr;
 
   if (has_value_options) {
     ulonglong value_options = 0;
@@ -613,6 +867,7 @@ static const uchar *walk_image(const Table_map_info &map, const uchar *ptr,
         *why = "truncated partial bits";
         return nullptr;
       }
+      partial_bits = ptr;
       ptr += bytes;
     }
   }
@@ -629,7 +884,12 @@ static const uchar *walk_image(const Table_map_info &map, const uchar *ptr,
   ptr += null_bytes;
 
   unsigned image_pos = 0;
+  unsigned json_pos = 0;
   for (unsigned long i = 0; i < map.column_count; i++) {
+    const bool is_json =
+        map.def->type(static_cast<uint>(i)) == MYSQL_TYPE_JSON;
+    const unsigned json_column = json_pos;
+    if (is_json) json_pos++;
     if (!bitmap_is_set(cols, i)) continue;
     const bool is_null = (null_bits[image_pos / 8] >> (image_pos % 8)) & 1;
     image_pos++;
@@ -656,6 +916,24 @@ static const uchar *walk_image(const Table_map_info &map, const uchar *ptr,
         continue;
       }
       std::string reason;
+      if (is_json && partial_bits != nullptr &&
+          ((partial_bits[json_column / 8] >> (json_column % 8)) & 1) != 0) {
+        const unsigned meta = map.def->field_metadata(static_cast<uint>(i));
+        std::string document;
+        if (before == nullptr || (*before)[k].state != Cell_state::VALUE)
+          reason = "a partial update of a JSON column without the old value";
+        if (!reason.empty() || size < meta ||
+            json_diff_literal(ptr + meta, size - meta, (*before)[k].literal(),
+                              &document, &reason)) {
+          cell.state = Cell_state::UNSUPPORTED;
+          cell.set_text(reason);
+        } else {
+          cell.state = Cell_state::VALUE;
+          cell.exact = (*before)[k].exact;
+          cell.set_text(document);
+        }
+        continue;
+      }
       if (is_integer_column_type(map.def->type(static_cast<uint>(i)))) {
         /* the value itself, no text */
         longlong value = 0;
@@ -784,13 +1062,15 @@ static bool decode_images(const Table_map_info &map,
     Row_change row;
     if (is_write) {
       row.kind = Row_change::INSERT;
-      ptr = walk_image(map, ptr, end, cols, false, columns, &row.after, why);
+      ptr = walk_image(map, ptr, end, cols, false, columns, nullptr,
+                       &row.after, why);
     } else {
       row.kind = is_update ? Row_change::UPDATE : Row_change::DELETE;
-      ptr = walk_image(map, ptr, end, cols, false, columns, &row.before, why);
+      ptr = walk_image(map, ptr, end, cols, false, columns, nullptr,
+                       &row.before, why);
       if (ptr != nullptr && is_update)
         ptr = walk_image(map, ptr, end, cols_ai, is_partial, columns,
-                         &row.after, why);
+                         &row.before, &row.after, why);
     }
     if (ptr == nullptr) return true;
     if (ptr <= row_begin) {

@@ -1791,8 +1791,13 @@ std::string Daemon::hex_select(const std::string &select, size_t columns) {
     sql += std::string(i ? ", " : "") + "IF(CHARSET(" + name +
            ") IN ('utf8mb4', 'utf16', 'utf16le', 'utf32', 'ucs2'), "
            "CONCAT('u', HEX(CONVERT(" + name + " USING utf8mb4))), "
+           /* JSON, unlike a binary string; its text, if that has the value (it
+              has not the types of dates and times) */
+           "IF(CHARSET(" + name + ") = 'binary' AND JSON_VALID(" + name +
+           ") AND CAST(CONVERT(" + name + " USING utf8mb4) AS JSON) <=> " +
+           name + ", CONCAT('j', HEX(CONVERT(" + name + " USING utf8mb4))), "
            "CONCAT(IF(HEX(" + name + ") = HEX(CAST(" + name +
-           " AS BINARY)), 'b', 'n'), HEX(CAST(" + name + " AS BINARY))))";
+           " AS BINARY)), 'b', 'n'), HEX(CAST(" + name + " AS BINARY)))))";
     names += std::string(i ? ", " : "") + name;
   }
   sql += " FROM (" + select + ") AS `mvx` (" + names + ")";
@@ -1835,7 +1840,11 @@ bool Daemon::insert_rows(const std::vector<Result_row> &rows,
       if (row[i].first)
         insert += "NULL";
       else if (append_number(row[i].second, &insert)) {
-      } else
+      } else if (row[i].second[0] == 'j')
+        insert.append("CAST(_utf8mb4 X'")
+            .append(row[i].second, 1, std::string::npos)
+            .append("' AS JSON)");
+      else
         insert.append(row[i].second[0] == 'u' ? "_utf8mb4 X'" : "_binary X'")
             .append(row[i].second, 1, std::string::npos)
             .append("'");
@@ -5924,6 +5933,8 @@ bool Daemon::fill_delta_range(THD *session, size_t view, size_t instance,
         const size_t s = static_cast<size_t>(slot);
         if (s >= row.before.size() || s >= row.after.size() ||
             row.before[s].state != row.after[s].state ||
+            (row.before[s].state != Cell_state::VALUE &&
+             row.before[s].state != Cell_state::SQL_NULL) ||
             !row.before[s].same_literal(row.after[s])) {
           same = false;
           break;
