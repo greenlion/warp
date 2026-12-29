@@ -761,6 +761,10 @@ void choose_row_key(const TABLE *table, bool aggregate, Mview_key_kind *kind,
       if (field->is_hidden_by_system()) usable = false;  // functional
       fields->push_back(field);
     }
+    /* an aggregate view only notes the keys of rows of its root, as text */
+    if (aggregate)
+      for (const Field *field : *fields)
+        if (field->real_type() == MYSQL_TYPE_FLOAT) usable = false;
     if (usable && !fields->empty()) {
       *kind = strcmp(key.name, "PRIMARY") == 0 ? Mview_key_kind::PRIMARY
                                                : Mview_key_kind::UNIQUE;
@@ -1284,6 +1288,199 @@ bool user_column_names(Table_ref *view, Query_block *qb,
   return false;
 }
 
+/* ------------------------------------------------------------------ */
+/* The links of the tables to the root                                 */
+/* ------------------------------------------------------------------ */
+
+/*
+  When a row of a table changes, the maintenance looks for the rows of the
+  root that it matters to: it joins the changed rows with the other tables
+  as they are now and, for those that changed too, with their old rows.
+  That would be 2^n joins for n other tables that changed (a table that is
+  joined to itself many times), so it has to know which of them matter:
+
+  depends       The instances that decide whether, and to which rows of the
+                root, a row of the instance is joined.  A LEFT JOIN that
+                nothing else refers to is not one of them.
+
+  link_from,    For an instance with null_extension_read.  A row of c in
+  link_where      a LEFT JOIN c ON c.a = a.id JOIN d ON d.k = COALESCE(c.k, 0)
+                matters to a row of a that is not in the join: without a d
+                of its k, the row of a has no row in the view at all, and
+                without c it has one.  The join of a and c alone has it.
+                So this is a join of only the instance and the tables that
+                its own conditions need.  A condition of a join around it
+                that accepts its missing rows is left out.  The result can
+                have more rows of the root than needed, never fewer.
+*/
+class Link_builder {
+ public:
+  Link_builder(THD *thd, Query_block *qb,
+               const std::vector<Table_ref *> &leaves)
+      : m_thd(thd), m_qb(qb), m_leaves(leaves) {
+    for (const Table_ref *leaf : leaves) {
+      m_all |= leaf->map();
+      if (!leaf->is_inner_table_of_outer_join()) m_kept |= leaf->map();
+    }
+    and_parts(qb->where_cond(), &m_where);
+  }
+
+  void build(const std::vector<Item *> &group_items, bool aggregate,
+             Mview_def *def) {
+    table_map grouped = m_kept;
+    for (const Item *item : group_items) grouped |= item->used_tables() & m_all;
+    grouped = closure(grouped);
+    for (size_t i = 0; i < m_leaves.size(); i++) {
+      Mview_table &mt = def->tables[i];
+      const table_map own = m_leaves[i]->map();
+      mt.group_neutral = aggregate && (grouped & own) == 0;
+      table_map depends = closure(m_kept | own);
+      if (mt.null_extension_read) depends = link(i, def->root, &mt);
+      for (size_t t = 0; t < m_leaves.size(); t++)
+        if (t != i && (depends & m_leaves[t]->map()) != 0)
+          mt.depends.push_back(static_cast<unsigned>(t));
+    }
+    def->has_links = true;
+  }
+
+ private:
+  THD *m_thd;
+  Query_block *m_qb;
+  const std::vector<Table_ref *> &m_leaves;
+  table_map m_all{0};
+  /// The tables that no outer join NULL-extends
+  table_map m_kept{0};
+  std::vector<Item *> m_where;
+
+  static void and_parts(Item *cond, std::vector<Item *> *parts) {
+    if (cond == nullptr) return;
+    if (cond->type() == Item::COND_ITEM &&
+        down_cast<Item_cond *>(cond)->functype() == Item_func::COND_AND_FUNC) {
+      List_iterator<Item> it(*down_cast<Item_cond *>(cond)->argument_list());
+      while (Item *part = it++) and_parts(part, parts);
+      return;
+    }
+    parts->push_back(cond);
+  }
+
+  /** The tables that a match of an operand of an outer join needs: its
+      tables that no outer join in it NULL-extends. */
+  table_map needed_by(const Table_ref *operand) const {
+    table_map res = 0;
+    for (const Table_ref *leaf : m_leaves) {
+      const Table_ref *tr = leaf;
+      while (tr != nullptr && tr != operand && !tr->outer_join)
+        tr = tr->embedding;
+      if (tr == operand) res |= leaf->map();
+    }
+    return res;
+  }
+
+  /** The tables that decide which rows of the given ones are joined to each
+      other: without the others, the join has the same rows of these. */
+  table_map closure(table_map tables) const {
+    for (;;) {
+      const table_map before = tables;
+      for (const Table_ref *leaf : m_leaves) {
+        if ((tables & leaf->map()) == 0) continue;
+        for (const Table_ref *tr = leaf; tr != nullptr; tr = tr->embedding) {
+          if (tr->join_cond() != nullptr)
+            tables |= tr->join_cond()->used_tables() & m_all;
+          if (tr->outer_join) tables |= needed_by(tr);
+        }
+      }
+      if (tables == before) return tables;
+    }
+  }
+
+  /** The parts of the ON condition of an operand that a row of the target
+      has to satisfy to matter. */
+  std::vector<Item *> conditions(const Table_ref *operand,
+                                 const Table_ref *target) const {
+    std::vector<Item *> all, res;
+    and_parts(operand->join_cond(), &all);
+    const table_map own = target->map();
+    for (Item *part : all)
+      if (operand == target || !in_nest(target, operand) ||
+          (part->used_tables() & own) == 0 ||
+          (part->not_null_tables() & own) != 0)
+        res.push_back(part);
+    return res;
+  }
+
+  /** Make link_from and link_where.  @return the tables in them */
+  table_map link(size_t instance, size_t root, Mview_table *mt) {
+    const Table_ref *target = m_leaves[instance];
+    table_map tables = target->map();
+    std::vector<Item *> where;
+    for (table_map before = 0; tables != before;) {
+      before = tables;
+      for (const Table_ref *leaf : m_leaves) {
+        if ((tables & leaf->map()) == 0) continue;
+        for (const Table_ref *tr = leaf; tr != nullptr; tr = tr->embedding)
+          for (const Item *part : conditions(tr, target))
+            tables |= part->used_tables() & m_all;
+      }
+      /* the ON conditions of inner joins were moved to the WHERE */
+      for (Item *part : m_where) {
+        const table_map used = part->used_tables() & m_all;
+        if ((used & tables) == 0 || (used & ~m_kept) != 0 ||
+            std::find(where.begin(), where.end(), part) != where.end())
+          continue;
+        where.push_back(part);
+        tables |= used;
+      }
+    }
+    tables |= m_leaves[root]->map();
+    mt->link_from = "FROM " + print(m_qb->m_table_nest, tables, target);
+    mt->link_where = print(where);
+    return tables;
+  }
+
+  std::string print(const std::vector<Item *> &parts) const {
+    std::string res;
+    for (const Item *part : parts)
+      res += (res.empty() ? "(" : " AND (") + print_item(m_thd, part) + ")";
+    return res;
+  }
+
+  /** The operands of a join (they are in reverse order) that have some of
+      the tables. */
+  std::string print(const mem_root_deque<Table_ref *> &operands,
+                    table_map tables, const Table_ref *target) const {
+    std::string res;
+    for (auto it = operands.rbegin(); it != operands.rend(); ++it) {
+      const Table_ref *tr = *it;
+      std::string text;
+      for (size_t i = 0; i < m_leaves.size(); i++)
+        if (m_leaves[i] == tr && (tables & tr->map()) != 0)
+          text = std::string("`") + MVIEW_INTERNAL_PREFIX + "source$" + std::to_string(i) +
+                 "` AS " + quote(tr->alias);
+      if (tr->nested_join != nullptr) {
+        text = print(tr->nested_join->m_tables, tables, target);
+        if (!text.empty()) text = "(" + text + ")";
+      }
+      if (text.empty()) continue;
+      const std::string on = print(conditions(tr, target));
+      if (res.empty() && !tr->outer_join && on.empty()) {
+        res = text;
+        continue;
+      }
+      if (res.empty()) res = "(SELECT 1 AS `mv$one`) AS `mv$one`";
+      res += (tr->outer_join ? " LEFT JOIN " : " JOIN ") + text + " ON " +
+             (on.empty() ? "TRUE" : on);
+    }
+    return res;
+  }
+};
+
+void build_links(THD *thd, Query_block *qb,
+                 const std::vector<Table_ref *> &leaves,
+                 const std::vector<Item *> &group_items, bool aggregate,
+                 Mview_def *def) {
+  Link_builder(thd, qb, leaves).build(group_items, aggregate, def);
+}
+
 /**
   The parts that join views and aggregate views share: the table
   instances, the columns they are referenced by, FROM and WHERE.
@@ -1313,7 +1510,7 @@ bool build_tables(THD *thd, Query_block *qb,
     mt.alias = tr->alias;
     mt.null_supplying = tr->is_inner_table_of_outer_join();
     mt.null_extension_read =
-        !aggregate && mt.null_supplying && null_extension_read(qb, tr);
+        mt.null_supplying && null_extension_read(qb, tr);
     for (const Mview_table &other : def->tables) {
       if (my_strcasecmp(table_alias_charset, other.alias.c_str(),
                         mt.alias.c_str()) == 0) {
@@ -1421,6 +1618,8 @@ bool build_tables(THD *thd, Query_block *qb,
   }
   if (qb->where_cond() != nullptr)
     def->where_sql = print_item(thd, qb->where_cond());
+
+  build_links(thd, qb, leaves, group_items, aggregate, def);
 
   /* ORDER BY.  A constant orders nothing, and a number would be a position
      in the generated statements. */

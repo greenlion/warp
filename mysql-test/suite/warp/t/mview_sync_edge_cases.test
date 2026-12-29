@@ -58,8 +58,8 @@ while ($step < 6)
   --source $check
   --inc $step
 }
---echo # only the views whose rows cannot be found otherwise are refreshed
-SELECT VARIABLE_VALUE > 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+--echo # without a complete refresh
+SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
 DROP MATERIALIZED VIEW o1, o2, o3;
 DROP TABLE a, c, d;
 
