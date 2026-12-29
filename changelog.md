@@ -2,6 +2,11 @@
 
 ## After WARP 2.0 beta 8
 
+- **A row change no longer refreshes a `REFRESH SYNCHRONOUS` view completely.**
+  This happened for `ON` conditions that accept missing rows (such as
+  `d.k = COALESCE(c.k, 0)`), tables used five or more times, seven or more outer
+  joins in a view with aggregation, and `JSON` columns, also with partial
+  updates.
 - **`REFRESH SYNCHRONOUS` is refused** for a view without aggregation if the
   rows of a base table cannot be identified: a table without a `PRIMARY KEY`
   whose columns are all `FLOAT`, `BLOB` or `TEXT`, or a key that contains a
@@ -9,6 +14,8 @@
   their dumps must be changed to `REFRESH MANUAL` before they are restored.
 - **Views kept wrong rows after an `UPDATE` that only changed a `JSON` value.**
 - **A view could be refreshed again and again after one change.**
+- Views from before this version have to be created again to get the first
+  change, if they have such an `ON` condition or outer joins with aggregation.
 
 ## WARP 2.0 beta 8 (unreleased)
 

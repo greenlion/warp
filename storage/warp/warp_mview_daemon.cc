@@ -1080,8 +1080,14 @@ struct View_rt {
   std::vector<std::string> key_cols;  ///< the columns of K, quoted
   /// Join view with a WHERE: old rows that the WHERE filtered out are not
   /// in the view, so old images are mapped to root keys through the join
-  /// (delta tables tmp_tables[1 + instance]).
+  /// (delta tables tmp_tables[1 + instance]).  The same for a view with an
+  /// instance with null_extension_read, for its old and new images.
   bool join_where{false};
+  /// Join view: some instance has null_extension_read, with a link
+  bool null_links{false};
+  /// Aggregate view: the changed groups are found through the root rows
+  /// that the changes matter to (the last one of tmp_tables)
+  bool group_roots{false};
   /// For join_where: the transactions of batch jw_batch before
   /// jw_applied_trx are in the view.
   uint64_t jw_batch{~0ULL};
@@ -1238,6 +1244,13 @@ class Daemon {
                           bool warp,
                           Sql_error *error);
   bool ensure_key_table(size_t view, Sql_error *error);
+  bool create_root_table(size_t view, const std::string &name,
+                         Sql_error *error);
+  bool find_roots(size_t view, size_t target,
+                  const std::vector<size_t> &changed, size_t delta,
+                  const std::string &roots, Sql_error *error);
+  bool old_source(const Mview_table &table, const std::string &delta,
+                  std::string *source, Sql_error *error);
   bool insert_keys(const std::string &head, const std::string &tail,
                    const std::unordered_set<std::string> &keys, bool as_values,
                    bool single_column, Sql_error *error);
@@ -1400,7 +1413,7 @@ class Daemon {
                    Sql_error *error, Agg_outcome *outcome,
                    bool terms_done = false);
   bool apply_recompute(size_t view, const std::vector<size_t> &changed,
-                       Sql_error *error, Agg_outcome *outcome);
+                       Sql_error *error);
   bool recompute_groups(size_t view, Sql_error *error);
   bool apply_agg_once(size_t view, Sql_error *error, Agg_outcome *outcome,
                       std::string *why, bool commit, bool *advanced);
@@ -1895,6 +1908,9 @@ void Daemon::setup_session() {
       {"SET SESSION time_zone = '+00:00'", true},
       {"SET SESSION transaction_isolation = 'READ-COMMITTED'", true},
       {"SET SESSION autocommit = 0", true},
+      /* The default tries nearly every order of the tables: hours for a view
+         that uses a table 12 times.  The joins start with a few rows. */
+      {"SET SESSION optimizer_search_depth = 4", true},
       {"SET SESSION lock_wait_timeout = " + timeout, true},
       {"SET SESSION innodb_lock_wait_timeout = " + timeout, false},
       {"SET SESSION warp_lock_wait_timeout = " + timeout, false},
@@ -2196,15 +2212,24 @@ static bool definition_usable(const Mview_def &def, std::string *why) {
       *why = "its definition is incomplete";
       return false;
     }
-    if (!def.where_sql.empty()) {
+    bool delta_tables = !def.where_sql.empty();
+    for (const Mview_table &table : def.tables)
+      if (def.has_links && table.null_extension_read) {
+        delta_tables = true;
+        if (table.link_from.empty()) {
+          *why = "its definition is incomplete";
+          return false;
+        }
+      }
+    if (delta_tables) {
       for (size_t t = 0; t < def.tables.size(); t++) {
         const Mview_table &table = def.tables[t];
         if (table.ref_columns.empty() ||
             table.ref_columns.size() != table.ref_ordinals.size() ||
             def.from_template.find("`mv$source$" + std::to_string(t) + "`") ==
                 std::string::npos) {
-          *why = "it has a WHERE and its definition lacks the referenced "
-                 "columns or the FROM template";
+          *why = "its definition lacks the referenced columns or the FROM "
+                 "template";
           return false;
         }
       }
@@ -2454,12 +2479,19 @@ bool Daemon::load_registry() {
       for (size_t t = 0; t < def.tables.size(); t++)
         view.tmp_tables.push_back(
             qname(def.db, "warp_mview_d" + n + "_" + std::to_string(t)));
-      for (const char *kind : {"gd", "gs", "nv", "rg"})
+      view.group_roots = def.has_links && !def.delta_capable &&
+                         !def.group_exprs.empty() &&
+                         !def.tables[def.root].pk_columns.empty();
+      for (size_t k = 0; k < def.tables[def.root].pk_columns.size(); k++)
+        view.key_cols.push_back(qi("warp_mvk" + std::to_string(k)));
+      for (const char *kind : {"gd", "gs", "nv", "rg", "rk"})
         view.tmp_tables.push_back(qname(def.db, "warp_mview_" + std::string(kind) + n));
     } else {
       view.key_table = qname(def.db, "warp_mview_k" + n);
       view.tmp_tables.push_back(view.key_table);
-      view.join_where = !def.where_sql.empty();
+      for (const Mview_table &table : def.tables)
+        if (def.has_links && table.null_extension_read) view.null_links = true;
+      view.join_where = !def.where_sql.empty() || view.null_links;
       if (view.join_where)
         for (size_t t = 0; t < def.tables.size(); t++)
           view.tmp_tables.push_back(
@@ -2928,6 +2960,11 @@ static const unsigned long INLINE_ROW_EVENTS = 8;
 /* Jobs of a transaction whose rows are not taken yet, at most: the reader
    waits for the oldest one beyond them. */
 static const size_t MAX_PENDING_JOBS = 1024;
+
+/* The changes of n table instances at once are up to 2^n joins.  For more
+   instances the old contents of the tables are computed, see old_source(). */
+static const size_t MAX_DELTA_TABLES = 10;
+static const size_t MAX_FIND_TABLES = 8;
 
 void Daemon::process_rows(Rows_log_event *ev) {
   const unsigned long long id = ev->get_table_id().id();
@@ -3665,16 +3702,35 @@ void Daemon::make_key_sets(std::map<std::string, Key_sets> *keys,
   }
 }
 
-/* Make the temporary table K of a view: one row per root key that is
-   recomputed, with the column types of the row key of the root. */
-bool Daemon::ensure_key_table(size_t view, Sql_error *error) {
-  View_rt &v = rt[view];
-  if (v.tmp_ready) return false;
-  const Mview_def &def = views[view];
-  const Mview_table &root = def.tables[def.root];
+/* A FROM template with the sources of the table instances filled in */
+static std::string substitute(const std::string &from,
+                              const std::vector<std::string> &sources) {
+  std::string out = from;
+  for (size_t t = 0; t < sources.size(); t++) {
+    const std::string token = "`mv$source$" + std::to_string(t) + "`";
+    size_t at = 0;
+    while ((at = out.find(token, at)) != std::string::npos) {
+      out.replace(at, token.size(), sources[t]);
+      at += sources[t].size();
+    }
+  }
+  return out;
+}
 
-  for (const std::string &table : v.tmp_tables)
-    exec("DROP TEMPORARY TABLE IF EXISTS " + table);
+static std::vector<std::string> base_sources(const Mview_def &def) {
+  std::vector<std::string> sources;
+  for (const Mview_table &table : def.tables)
+    sources.push_back(qname(table.db, table.table));
+  return sources;
+}
+
+/* Make a temporary table for row keys of the root table of a view, without
+   a transaction. */
+bool Daemon::create_root_table(size_t view, const std::string &name,
+                               Sql_error *error) {
+  const Mview_def &def = views[view];
+  const View_rt &v = rt[view];
+  const Mview_table &root = def.tables[def.root];
   std::string select = " ENGINE=InnoDB AS SELECT ";
   std::string cols;
   for (size_t k = 0; k < root.pk_columns.size(); k++) {
@@ -3692,17 +3748,30 @@ bool Daemon::ensure_key_table(size_t view, Sql_error *error) {
      indexed (a prefix of a TEXT column) works without it.  A nullable root
      key gets a UNIQUE key: a PRIMARY KEY would make its columns NOT NULL
      and INSERT IGNORE would turn NULLs into zeros. */
-  if (exec("CREATE TEMPORARY TABLE " + v.key_table +
+  if (exec("CREATE TEMPORARY TABLE " + name +
                (root.key_nullable ? " (UNIQUE KEY (" : " (PRIMARY KEY (") +
                cols + "))" + select,
            error)) {
     exec("ROLLBACK");
     if (is_transient(error->code)) return true;
-    if (exec("CREATE TEMPORARY TABLE " + v.key_table + select, error)) {
+    if (exec("CREATE TEMPORARY TABLE " + name + select, error)) {
       exec("ROLLBACK");
       return true;
     }
   }
+  return false;
+}
+
+/* Make the temporary table K of a view: one row per root key that is
+   recomputed, with the column types of the row key of the root. */
+bool Daemon::ensure_key_table(size_t view, Sql_error *error) {
+  View_rt &v = rt[view];
+  if (v.tmp_ready) return false;
+  const Mview_def &def = views[view];
+
+  for (const std::string &table : v.tmp_tables)
+    exec("DROP TEMPORARY TABLE IF EXISTS " + table);
+  if (create_root_table(view, v.key_table, error)) return true;
   if (v.join_where) {
     v.warp_delta = all_tables_warp(def);
     for (size_t t = 0; t < def.tables.size(); t++) {
@@ -3780,6 +3849,123 @@ bool Daemon::insert_null_keys(const std::string &head, const std::string &lhs,
 }
 
 /**
+  A derived table with the rows that a table had before the batch: its rows and
+  the old images of the changed rows, without the new images.  (A row that
+  changed twice has a new image that is an old one, too: neither remains.)
+  The columns are those of the delta table.
+
+  Rows are the same if all these columns have the same bytes, so this needs no
+  key: of n equal rows and m new images of such a row, n - m remain.  It reads
+  the whole table.
+*/
+bool Daemon::old_source(const Mview_table &table, const std::string &delta,
+                        std::string *source, Sql_error *error) {
+  std::vector<Result_row> types;
+  if (exec_rows("SHOW COLUMNS FROM " + qname(table.db, table.table), error,
+                &types))
+    return true;
+  std::string columns, same;
+  for (const std::string &column : table.ref_columns) {
+    const std::string name = qi(column);
+    bool floating = false;
+    for (const Result_row &type : types)
+      if (type[0].second == column)
+        floating = type[1].second.compare(0, 5, "float") == 0 ||
+                   type[1].second.compare(0, 6, "double") == 0;
+    columns += name + ", ";
+    /* the text of a FLOAT has not all of its digits; a sort uses only the
+       start of a long string */
+    same += (same.empty() ? "" : ", ") +
+            (floating ? name : "SHA2(CAST(" + name + " AS BINARY), 256)");
+  }
+  *source = "(SELECT " + columns + "`mv$sign` FROM (SELECT " + columns +
+            "`mv$sign`, SUM(`mv$sign` > 0) OVER (PARTITION BY " +
+            (same.empty() ? "NULL" : same) +
+            ") AS `mv$gone`, ROW_NUMBER() OVER (PARTITION BY " +
+            (same.empty() ? "" : same + ", ") +
+            "`mv$sign` > 0) AS `mv$number` FROM (SELECT " + columns +
+            "0 AS `mv$sign` FROM " + qname(table.db, table.table) +
+            " UNION ALL SELECT " + columns + "`mv$sign` FROM " + delta +
+            ") AS `mv$all`) AS `mv$counted` WHERE `mv$sign` <= 0 AND "
+            "`mv$number` > `mv$gone`)";
+  return false;
+}
+
+/**
+  Find the row keys of the root rows that the changed rows of an instance are
+  or were joined to.
+
+  The instance is its delta table and must be matched.  Every other changed
+  instance that this depends on is tried as its base table (rows that did
+  not change) and as its delta table (rows that changed in the same batch);
+  the root and the other instances are their base tables.  An old row of the
+  join consists of old images of changed rows and of rows that are still
+  there, so one of the combinations has it.  A changed row of the root is not
+  looked for: its key is known.
+
+  @param changed   the changed instances
+  @param delta     the first delta table in the temporary tables of the view
+  @param roots     the table for the keys
+
+  Many other instances would be too many combinations.  Then the old contents
+  of the tables are computed (old_source()): a changed row matters to a root
+  row either in the join as it was or in the join as it is now.
+*/
+bool Daemon::find_roots(size_t view, size_t target,
+                        const std::vector<size_t> &changed, size_t delta,
+                        const std::string &roots, Sql_error *error) {
+  const Mview_def &def = views[view];
+  const View_rt &v = rt[view];
+  const Mview_table &table = def.tables[target];
+  const Mview_table &root = def.tables[def.root];
+  std::vector<size_t> others;
+  for (size_t t : changed)
+    if (t != target && t != def.root &&
+        (!def.has_links ||
+         std::find(table.depends.begin(), table.depends.end(), t) !=
+             table.depends.end()))
+      others.push_back(t);
+  const bool combine = others.size() <= MAX_FIND_TABLES;
+  std::string insert = "INSERT IGNORE INTO " + roots + " (", keys;
+  for (size_t k = 0; k < v.key_cols.size(); k++) {
+    insert += (k ? ", " : "") + v.key_cols[k];
+    keys += (k ? ", " : "") + qi(root.alias) + "." + qi(root.pk_columns[k]);
+  }
+  const bool link = def.has_links && table.null_extension_read;
+  /* a row of the delta table, not a NULL-extended row: the sign column is
+     never NULL, a column of the row key may be */
+  const std::string where =
+      " WHERE " +
+      (link && !table.link_where.empty() ? table.link_where + " AND " : "") +
+      qi(table.alias) + ".`mv$sign` ";
+  const unsigned joins = combine ? 1U << others.size() : 2;
+  for (unsigned mask = 0; mask < joins; mask++) {
+    std::vector<std::string> sources = base_sources(def);
+    sources[target] = v.tmp_tables[delta + target];
+    for (size_t o = 0; o < others.size(); o++) {
+      const std::string &images = v.tmp_tables[delta + others[o]];
+      if (combine) {
+        if (mask & (1U << o)) sources[others[o]] = images;
+      } else if (mask == 1 && old_source(def.tables[others[o]], images,
+                                         &sources[others[o]], error)) {
+        return true;
+      }
+    }
+    const std::string select =
+        "SELECT DISTINCT " + keys + " " +
+        substitute(link ? table.link_from : def.from_template, sources) + where +
+        (combine ? "IS NOT NULL" : mask == 0 ? "> 0" : "< 0");
+    /* An aggregate view may read the snapshot of its transaction, which
+       INSERT ... SELECT does not (InnoDB). */
+    if (def.is_aggregate
+            ? copy_rows(select, v.key_cols.size(), insert + ") VALUES ", error)
+            : exec(insert + ") " + select, error))
+      return true;
+  }
+  return false;
+}
+
+/**
   One attempt to apply the batch to a join view, in one transaction:
 
     K := root keys of the changed rows
@@ -3803,7 +3989,7 @@ bool Daemon::apply_view_once(size_t view,
   v.cascade_changed = false;
 
   for (const Mview_table &table : def.tables) {
-    if (table.null_extension_read && keys.count(key_set_id(table)) &&
+    if (!def.has_links && table.null_extension_read && keys.count(key_set_id(table)) &&
         keys.at(key_set_id(table)).size() > 0) {
       *need_refresh = "an ON condition reads the columns of " + table.alias +
                       ", a changed table, in rows without a match in it";
@@ -3896,60 +4082,27 @@ bool Daemon::apply_view_once(size_t view,
   if (v.join_where) {
     /* Old rows of the join that the WHERE filtered out are not in the
        view, but when they go away a NULL-extended row of their root row
-       may appear.  They are found through the join itself: every changed
-       instance in turn is its old images and must be matched; every other
-       changed instance is tried as its base table (rows that did not
-       change) and as its old images (rows that changed in the same
-       batch); the root and the unchanged instances are their base tables.
-       An old row of the join consists of old images of changed rows and
-       of rows that are still there, so one of the combinations has it. */
+       may appear.  They are found through the join itself, and so are the
+       root rows that a row matters to without being in a row of the join
+       (null_extension_read). */
     std::vector<size_t> changed;
     for (size_t t = 0; t < def.tables.size(); t++) {
       if (t == def.root) continue;
       if (clear_delta_table(view, def.tables[t], v.tmp_tables[1 + t], error))
         return true;
       size_t rows = 0;
-      if (fill_delta(view, t, v.tmp_tables[1 + t], true, -1, 0,
+      if (fill_delta(view, t, v.tmp_tables[1 + t], !v.null_links, -1, 0,
                      join_from_trx, &rows, need_refresh, error))
         return true;
       if (!need_refresh->empty()) return false;
       if (rows > 0) changed.push_back(t);
     }
-    if (changed.size() > 4) {
-      *need_refresh = "too many tables changed at once";
-      return false;
-    }
     for (size_t target : changed) {
-      const Mview_table &table = def.tables[target];
-      /* a row of the delta table, not a NULL-extended row: the sign
-         column is never NULL, a column of the row key may be */
-      const std::string matched =
-          qi(table.alias) + ".`mv$sign` IS NOT NULL";
-      std::vector<size_t> others;
-      for (size_t t : changed)
-        if (t != target) others.push_back(t);
-      for (unsigned mask = 0; mask < (1U << others.size()); mask++) {
-        std::vector<std::string> sources;
-        for (const Mview_table &source : def.tables)
-          sources.push_back(qname(source.db, source.table));
-        sources[target] = v.tmp_tables[1 + target];
-        for (size_t o = 0; o < others.size(); o++)
-          if (mask & (1U << o))
-            sources[others[o]] = v.tmp_tables[1 + others[o]];
-        std::string from = def.from_template;
-        for (size_t t = 0; t < sources.size(); t++) {
-          const std::string token = "`mv$source$" + std::to_string(t) + "`";
-          size_t at = 0;
-          while ((at = from.find(token, at)) != std::string::npos) {
-            from.replace(at, token.size(), sources[t]);
-            at += sources[t].size();
-          }
-        }
-        if (exec(insert_k + "SELECT DISTINCT " + root_pk_list + " " + from +
-                     " WHERE " + matched,
-                 error))
-          return true;
-      }
+      /* A row of a table that no outer join NULL-extends takes the rows of
+         the view it is in with it, no other row appears. */
+      if (def.has_links && !def.tables[target].null_supplying) continue;
+      if (find_roots(view, target, changed, 1, v.key_table, error))
+        return true;
     }
   }
 
@@ -4704,7 +4857,8 @@ bool Daemon::stage_table(const std::string &key,
       return false;
     for (size_t t = 0; t < v.tmp_tables.size(); t++) {
       const bool exists = t < n || (t < n + 3 && def.delta_capable) ||
-                          (t == n + 3 && !def.group_exprs.empty());
+                          (t == n + 3 && !def.group_exprs.empty()) ||
+                          (t == n + 4 && v.group_roots);
       if (!exists) continue;
       if (t < n ? clear_delta_table(view, def.tables[t], v.tmp_tables[t],
                                     &error)
@@ -5490,28 +5644,6 @@ std::string Daemon::depends_mark() const {
          (batch.changes.refresh_all ? ":all" : "");
 }
 
-/* from_template with the sources of the table instances filled in */
-static std::string substitute(const Mview_def &def,
-                              const std::vector<std::string> &sources) {
-  std::string out = def.from_template;
-  for (size_t t = 0; t < sources.size(); t++) {
-    const std::string token = "`mv$source$" + std::to_string(t) + "`";
-    size_t at = 0;
-    while ((at = out.find(token, at)) != std::string::npos) {
-      out.replace(at, token.size(), sources[t]);
-      at += sources[t].size();
-    }
-  }
-  return out;
-}
-
-static std::vector<std::string> base_sources(const Mview_def &def) {
-  std::vector<std::string> sources;
-  for (const Mview_table &table : def.tables)
-    sources.push_back(qname(table.db, table.table));
-  return sources;
-}
-
 static std::string group_alias(size_t k) {
   return "`mvg" + std::to_string(k) + "`";
 }
@@ -5644,6 +5776,7 @@ std::string Daemon::agg_term(size_t view, const std::string &from,
     gs  the group deltas, one row per group  (delta capable)
     nv  the new rows of the changed groups   (delta capable)
     rg  the groups that are computed again   (with GROUP BY)
+    rk  the root rows whose groups change    (View_rt::group_roots)
 */
 /* True if every base table of the view is a WARP table.  The delta tables
    of such a view are WARP tables too: the statements that join the changed
@@ -5718,7 +5851,7 @@ bool Daemon::ensure_agg_tables(size_t view, Sql_error *error) {
                     &nv = v.tmp_tables[n + 2], &rg = v.tmp_tables[n + 3];
   if (def.delta_capable) {
     if (exec("CREATE TEMPORARY TABLE " + gd + " ENGINE=InnoDB AS " +
-                 agg_term(view, substitute(def, base_sources(def)),
+                 agg_term(view, substitute(def.from_template, base_sources(def)),
                           "CAST(1 AS SIGNED)", true) +
                  " LIMIT 0",
              error) ||
@@ -5738,6 +5871,8 @@ bool Daemon::ensure_agg_tables(size_t view, Sql_error *error) {
              error))
       return true;
   }
+  if (v.group_roots && create_root_table(view, v.tmp_tables[n + 4], error))
+    return true;
   v.tmp_ready = true;
   return false;
 }
@@ -6155,7 +6290,7 @@ bool Daemon::parallel_terms(size_t view, size_t instance, int ordinal,
   sources[instance] = delta;
   const std::string weight = "(1 * " + qi(table.alias) + ".`mv$sign`)";
   const std::string select =
-      hex_select(agg_term(view, substitute(def, sources), weight, true),
+      hex_select(agg_term(view, substitute(def.from_template, sources), weight, true),
                  agg_term_columns(def));
   const std::string timeout = std::to_string(sv_lock_wait_timeout);
   /* A session in the snapshot has the settings of start_helpers() and may
@@ -6441,14 +6576,33 @@ bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
   const std::string &gd = v.tmp_tables[n], &gs = v.tmp_tables[n + 1],
                     &nv = v.tmp_tables[n + 2], &rg = v.tmp_tables[n + 3];
   const bool grouped = !def.group_exprs.empty();
-  if (changed.size() > 4) {
-    *outcome = Agg_outcome::NEED_REFRESH;
-    return false;
-  }
 
   /* terms_done: the terms are in gd (apply_delta_parallel) */
-  for (unsigned mask = 1; !terms_done && mask < (1U << changed.size());
-       mask++) {
+  const bool combine = changed.size() <= MAX_DELTA_TABLES;
+  std::vector<std::string> old_sources(combine ? 0 : changed.size());
+  for (size_t c = 1; c < old_sources.size(); c++)
+    if (old_source(def.tables[changed[c]], v.tmp_tables[changed[c]],
+                   &old_sources[c], error))
+      return true;
+  for (size_t c = 0; !terms_done && c < old_sources.size(); c++) {
+    /* Too many subsets: the changes of one instance after the other, those
+       before it have their new rows and those after it their old ones */
+    std::vector<std::string> sources = base_sources(def);
+    sources[changed[c]] = v.tmp_tables[changed[c]];
+    for (size_t o = c + 1; o < changed.size(); o++)
+      sources[changed[o]] = old_sources[o];
+    size_t columns = def.group_exprs.size() + 1;
+    for (const Mview_agg_state &state : def.states)
+      columns += has_lost_column(state) ? 2 : 1;
+    if (copy_rows(agg_term(view, substitute(def.from_template, sources),
+                           "(1 * " + qi(def.tables[changed[c]].alias) +
+                               ".`mv$sign`)",
+                           true),
+                  columns, "INSERT INTO " + gd + " VALUES ", error))
+      return true;
+  }
+  for (unsigned mask = 1;
+       combine && !terms_done && mask < (1U << changed.size()); mask++) {
     std::vector<std::string> sources = base_sources(def);
     std::string weight;
     unsigned bits = 0;
@@ -6460,7 +6614,7 @@ bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
     }
     weight = std::string("(") + (bits % 2 ? "1" : "-1") + weight + ")";
     const std::string term =
-        agg_term(view, substitute(def, sources), weight, bits == 1);
+        agg_term(view, substitute(def.from_template, sources), weight, bits == 1);
     if (bits < n) {
       /* base tables are read: by a plain SELECT (see copy_rows) */
       size_t columns = def.group_exprs.size() + 1;
@@ -6585,17 +6739,25 @@ bool Daemon::apply_delta(size_t view, const std::vector<size_t> &changed,
   Other aggregate views: find the groups that may have changed, delete
   them and compute them from the base tables.
 
-  The groups are those of the rows of the join in which, for one changed
-  instance T in turn, T is its delta table (old and new images), every
-  other changed instance is its base table or the old images of its delta
-  table, and every NULL-supplying instance is its base table or empty (for
-  the NULL-extended rows).  T is empty, too, if it is NULL-supplying: a row
-  whose last match went away is a new NULL-extended row, and the delta table
-  matches it.  The WHERE of the view is not applied: more groups than needed
-  do no harm.
+  A row of the join that comes or goes is made of rows that did not change,
+  of old and new images, and of NULLs for the tables without a match.  So
+  the groups are those of the joins in which every changed instance in turn
+  is its base table, its delta table, or empty if it is NULL-supplying.
+  If an ON condition accepts the missing rows of a table
+  (null_extension_read), a change can take away the match of an instance that
+  did not change: such instances are tried as empty, too.
+
+  These joins would find far too many groups: every row of the root is a row
+  without a match in an empty table.  They are restricted to the root rows
+  that a changed row matters to (find_roots()), and then instances that
+  cannot change the groups of a root row (group_neutral) stay as they are.
+  If the root has no row key, or the view was made by an older version, all
+  root rows are used.
+
+  The WHERE of the view is not applied: more groups than needed do no harm.
 */
 bool Daemon::apply_recompute(size_t view, const std::vector<size_t> &changed,
-                             Sql_error *error, Agg_outcome *outcome) {
+                             Sql_error *error) {
   const Mview_def &def = views[view];
   const View_rt &v = rt[view];
   const size_t n = def.tables.size();
@@ -6609,50 +6771,83 @@ bool Daemon::apply_recompute(size_t view, const std::vector<size_t> &changed,
     return cascade_capture(view, false, "`mvv`", all, error);
   }
 
-  /* the choices of every instance */
   std::vector<bool> is_changed(n, false);
   for (size_t c : changed) is_changed[c] = true;
+  bool null_read = false;
+  for (const Mview_table &table : def.tables)
+    if (!def.has_links || table.null_extension_read) null_read = true;
+
+  std::string in_roots;
+  if (v.group_roots) {
+    const std::string &rk = v.tmp_tables[n + 4];
+    const Mview_table &root = def.tables[def.root];
+    std::string columns, keys;
+    for (size_t k = 0; k < v.key_cols.size(); k++) {
+      columns += (k ? ", " : "") + v.key_cols[k];
+      keys += (k ? ", " : "") + qi(root.alias) + "." + qi(root.pk_columns[k]);
+    }
+    if (is_changed[def.root] &&
+        copy_rows("SELECT DISTINCT " + keys + " FROM " +
+                      v.tmp_tables[def.root] + " AS " + qi(root.alias),
+                  v.key_cols.size(),
+                  "INSERT IGNORE INTO " + rk + " (" + columns + ") VALUES ",
+                  error))
+      return true;
+    for (size_t target : changed) {
+      if (target == def.root) continue;
+      if (find_roots(view, target, changed, 0, rk, error)) return true;
+    }
+    in_roots = " WHERE (" + keys + ") IN (SELECT " + columns + " FROM " + rk +
+               ")";
+  }
+
+  /* the choices of every instance */
+  std::vector<std::vector<std::string>> options(n);
+  size_t combinations = 1;
+  /* without the root rows, the statements can read whole tables */
+  const size_t most = v.group_roots ? 1024 : 81;
+  for (size_t t = 0; t < n && combinations <= most; t++) {
+    const Mview_table &table = def.tables[t];
+    options[t].push_back(qname(table.db, table.table));
+    if (v.group_roots && table.group_neutral) continue;
+    if (is_changed[t]) options[t].push_back(v.tmp_tables[t]);
+    if (table.null_supplying && (is_changed[t] || null_read))
+      options[t].push_back("(SELECT * FROM " + options[t][0] +
+                           " WHERE FALSE)");
+    combinations *= options[t].size();
+  }
   std::vector<std::string> statements;
   std::string select = group_select(def);
   select.resize(select.size() - 2);
-  for (size_t target : changed) {
-    std::vector<std::vector<std::string>> options(n);
-    size_t combinations = 1;
+  std::vector<size_t> choice(n, 0);
+  if (combinations > most) {
+    /* the groups that the root rows were in and those that they are in; all
+       groups without the root rows */
+    std::vector<std::string> sources = base_sources(def);
+    statements.push_back("SELECT DISTINCT " + select + " " +
+                         substitute(def.from_template, sources) + in_roots);
+    for (size_t t : changed)
+      if (old_source(def.tables[t], v.tmp_tables[t], &sources[t], error))
+        return true;
+    /* rk has the new root rows and the old ones: an old one that is gone has
+       only an old image, which is in the old contents of its table */
+    statements.push_back("SELECT DISTINCT " + select + " " +
+                         substitute(def.from_template, sources) + in_roots);
+    combinations = 0;
+  }
+  for (size_t c = 0; c < combinations; c++) {
+    std::vector<std::string> sources(n);
+    bool has_change = v.group_roots;
     for (size_t t = 0; t < n; t++) {
-      const Mview_table &table = def.tables[t];
-      if (t == target) {
-        options[t].push_back(v.tmp_tables[t]);
-        if (table.null_supplying)
-          options[t].push_back("(SELECT * FROM " +
-                               qname(table.db, table.table) + " WHERE FALSE)");
-      } else {
-        options[t].push_back(qname(table.db, table.table));
-        if (is_changed[t])
-          options[t].push_back("(SELECT * FROM " + v.tmp_tables[t] +
-                               " WHERE `mv$sign` < 0)");
-        if (table.null_supplying)
-          options[t].push_back("(SELECT * FROM " +
-                               qname(table.db, table.table) + " WHERE FALSE)");
-      }
-      combinations *= options[t].size();
+      sources[t] = options[t][choice[t]];
+      if (is_changed[t] && choice[t] != 0) has_change = true;
     }
-    if (statements.size() + combinations > 64) {
-      *outcome = Agg_outcome::NEED_REFRESH;
-      return false;
-    }
-    std::vector<size_t> choice(n, 0);
-    for (size_t c = 0; c < combinations; c++) {
-      std::vector<std::string> sources(n);
-      for (size_t t = 0; t < n; t++) sources[t] = options[t][choice[t]];
-      std::string statement =
-          "SELECT DISTINCT " + select + " " + substitute(def, sources);
-      if (std::find(statements.begin(), statements.end(), statement) ==
-          statements.end())
-        statements.push_back(std::move(statement));
-      for (size_t t = 0; t < n; t++) {
-        if (++choice[t] < options[t].size()) break;
-        choice[t] = 0;
-      }
+    if (has_change)
+      statements.push_back("SELECT DISTINCT " + select + " " +
+                           substitute(def.from_template, sources) + in_roots);
+    for (size_t t = 0; t < n; t++) {
+      if (++choice[t] < options[t].size()) break;
+      choice[t] = 0;
     }
   }
   for (const std::string &statement : statements)
@@ -6742,7 +6937,8 @@ bool Daemon::apply_agg_once(size_t view, Sql_error *error,
   }
   for (size_t t = 0; t < v.tmp_tables.size(); t++) {
     const bool exists = t < n || (t < n + 3 && def.delta_capable) ||
-                        (t == n + 3 && !def.group_exprs.empty());
+                        (t == n + 3 && !def.group_exprs.empty()) ||
+                        (t == n + 4 && v.group_roots);
     if (!exists) continue;
     if (staged != nullptr && t <= n) continue; /* delta tables and gd */
     if (t < n ? clear_delta_table(view, def.tables[t], v.tmp_tables[t], error)
@@ -6803,11 +6999,9 @@ bool Daemon::apply_agg_once(size_t view, Sql_error *error,
     }
     if (def.delta_capable
             ? apply_delta(view, changed, error, outcome, parallel >= 0)
-            : apply_recompute(view, changed, error, outcome))
+            : apply_recompute(view, changed, error))
       return true;
     if (*outcome != Agg_outcome::DONE) {
-      if (*outcome == Agg_outcome::NEED_REFRESH)
-        *why = "too many tables changed at once";
       return false;
     }
   }

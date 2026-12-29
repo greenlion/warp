@@ -241,6 +241,18 @@ std::string mview_def_to_json(const Mview_def &def,
       w.Key("null_extension_read");
       w.Bool(true);
     }
+    if (def.has_links) {
+      w.Key("depends");
+      w.StartArray();
+      for (const unsigned i : t.depends) w.Uint(i);
+      w.EndArray();
+      if (!t.link_from.empty()) put(&w, "link_from", t.link_from);
+      if (!t.link_where.empty()) put(&w, "link_where", t.link_where);
+      if (t.group_neutral) {
+        w.Key("group_neutral");
+        w.Bool(true);
+      }
+    }
     w.EndObject();
   }
   w.EndArray();
@@ -406,6 +418,19 @@ bool mview_def_from_dd(const char *db, const dd::Abstract_table &table,
       return true;
     }
     (void)get(t, "null_extension_read", &mt.null_extension_read);
+    if (t.HasMember("depends") && t["depends"].IsArray()) {
+      for (const auto &i : t["depends"].GetArray()) {
+        if (!i.IsUint() || i.GetUint() >= tables->value.Size()) {
+          *reason = "the list of tables of the definition is broken";
+          return true;
+        }
+        mt.depends.push_back(i.GetUint());
+      }
+      def->has_links = true;
+    }
+    (void)get(t, "link_from", &mt.link_from);
+    (void)get(t, "link_where", &mt.link_where);
+    (void)get(t, "group_neutral", &mt.group_neutral);
     if (t.HasMember("key_kind")) {
       std::string kind;
       bool known = !get(t, "key_kind", &kind);

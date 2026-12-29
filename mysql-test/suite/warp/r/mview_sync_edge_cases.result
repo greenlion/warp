@@ -35,10 +35,10 @@ DELETE FROM c;
 o1: 2 rows, 0 missing, 0 extra
 o2: 3 rows, 0 missing, 0 extra
 o3: 2 rows, 0 missing, 0 extra
-# only the views whose rows cannot be found otherwise are refreshed
-SELECT VARIABLE_VALUE > 0 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
-VARIABLE_VALUE > 0
-1
+# without a complete refresh
+SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_full_refreshes';
+VARIABLE_VALUE
+0
 DROP MATERIALIZED VIEW o1, o2, o3;
 DROP TABLE a, c, d;
 # FLOAT values that need more than 6 digits
