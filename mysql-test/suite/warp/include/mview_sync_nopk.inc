@@ -49,8 +49,6 @@ eval CREATE MATERIALIZED VIEW v_left ENGINE=$view_engine AS $sel_left;
 eval CREATE MATERIALIZED VIEW v_where ENGINE=$view_engine AS $sel_where;
 eval CREATE MATERIALIZED VIEW v_uniq ENGINE=$view_engine AS $sel_uniq;
 eval CREATE MATERIALIZED VIEW v_mixed ENGINE=$view_engine AS $sel_mixed;
-eval CREATE MATERIALIZED VIEW v_nokey ENGINE=$view_engine AS $sel_nokey;
-eval CREATE MATERIALIZED VIEW v_rootnokey ENGINE=$view_engine AS $sel_rootnokey;
 eval CREATE MATERIALIZED VIEW v_agg ENGINE=$view_engine AS $sel_agg;
 --enable_query_log
 
@@ -115,13 +113,15 @@ UPDATE pkt SET v = 3 WHERE id = 3;
 DELETE FROM pkt WHERE id = 1;
 --source $mview_sync_nopk_check
 
---echo # No usable row key: the views are refreshed
+--echo # No usable row key: the view can only be refreshed completely
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+eval CREATE MATERIALIZED VIEW v_nokey ENGINE=$view_engine AS $sel_nokey;
+--error ER_MVIEW_UNSUPPORTED_DEFINITION
+eval CREATE MATERIALIZED VIEW v_rootnokey ENGINE=$view_engine AS $sel_rootnokey;
+eval CREATE MATERIALIZED VIEW v_nokey ENGINE=$view_engine REFRESH MANUAL AS $sel_nokey;
 UPDATE w SET g = 7 WHERE f = 11;
---source $mview_sync_nopk_check
-INSERT INTO w VALUES (12, 1.25), (12, 1.25);
---source $mview_sync_nopk_check
-DELETE FROM w WHERE f = 10;
---source $mview_sync_nopk_check
+REFRESH MATERIALIZED VIEW v_nokey;
+SELECT * FROM v_nokey WHERE g = 7;
 
 --echo # One transaction changes several tables
 BEGIN;
@@ -149,5 +149,5 @@ DELETE FROM c;
 --source $mview_sync_nopk_check
 
 DROP MATERIALIZED VIEW v_inner, v_left, v_where, v_uniq, v_mixed, v_nokey,
-  v_rootnokey, v_agg;
+  v_agg;
 DROP TABLE c, o, u, pkt, w;

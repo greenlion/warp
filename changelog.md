@@ -2,6 +2,11 @@
 
 ## After WARP 2.0 beta 8
 
+- **`REFRESH SYNCHRONOUS` is refused** for a view without aggregation if the
+  rows of a base table cannot be identified: a table without a `PRIMARY KEY`
+  whose columns are all `FLOAT`, `BLOB` or `TEXT`, or a key that contains a
+  `FLOAT`. Use `REFRESH MANUAL`. Existing views of this kind keep working, but
+  their dumps must be changed to `REFRESH MANUAL` before they are restored.
 - **Views kept wrong rows after an `UPDATE` that only changed a `JSON` value.**
 
 ## WARP 2.0 beta 8 (unreleased)
