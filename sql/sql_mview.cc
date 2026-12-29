@@ -1055,6 +1055,25 @@ void manual_only_collation(const Field *field, const char *what,
                      "... USING utf8mb4), ENGINE=InnoDB or REFRESH MANUAL)";
 }
 
+/** The rows of a table of a join view are found by their row key: without
+    one that can be compared, every change would refresh the view. */
+void manual_only_row_key(const Table_ref *tr,
+                         const std::vector<const Field *> &key,
+                         Mview_def *def) {
+  std::string what;
+  if (key.empty())
+    what = "has no PRIMARY KEY and no column that can identify its rows";
+  for (const Field *field : key)
+    if (field->real_type() == MYSQL_TYPE_FLOAT)
+      what = std::string("has the FLOAT column ") + field->field_name +
+             " in its key";
+  if (!what.empty())
+    def->manual_only = std::string("REFRESH SYNCHRONOUS of a view without "
+                                   "aggregation of the table ") +
+                       tr->table_name + ", which " + what +
+                       " (use REFRESH MANUAL)";
+}
+
 /** "type [CHARACTER SET cs COLLATE cl]" of a column that holds the values
     of a field. */
 std::string column_type(const Field *field, bool warp,
@@ -1312,6 +1331,7 @@ bool build_tables(THD *thd, Query_block *qb,
       mt.pk_columns.emplace_back(field->field_name);
       mt.pk_ordinals.push_back(0);  // see mview_fill_pk_ordinals()
     }
+    if (!aggregate) manual_only_row_key(tr, key_fields, def);
     def->tables.push_back(std::move(mt));
     leaves.push_back(tr);
     row_keys.push_back(std::move(key_fields));

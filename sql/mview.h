@@ -125,7 +125,8 @@ struct Mview_table {
   /// The row key of the instance (see Mview_key_kind): column names in
   /// the base table, in key order.  Empty for Mview_key_kind::NONE, and
   /// for COLUMNS when no column qualifies: then every change of the table
-  /// refreshes the view completely.
+  /// refreshes the view completely (such a view is REFRESH MANUAL only,
+  /// one of an older version may be SYNCHRONOUS).
   std::vector<std::string> pk_columns;
   Mview_key_kind key_kind{Mview_key_kind::PRIMARY};
   /// Some column of pk_columns is nullable in the current definition of
