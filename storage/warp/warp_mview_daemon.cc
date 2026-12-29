@@ -1539,6 +1539,14 @@ class Daemon {
   unsigned restarts{0};
   /* view -> depends_mark() of the batch during which it was refreshed */
   std::map<std::string, std::string> refreshed;
+  /* join view -> what it has of the batch since it was refreshed: a REFRESH
+     makes the registry load again, which forgets rt */
+  struct Join_refreshed {
+    uint64_t batch;
+    unsigned applied_trx;
+    std::map<std::string, size_t> consumed;
+  };
+  std::map<std::string, Join_refreshed> join_refreshed;
   /* the files of the binary log index, in order, without directories */
   std::vector<std::string> index_files;
   /* the transactions of the batch: position of their file in index_files */
@@ -2410,6 +2418,12 @@ bool Daemon::load_registry() {
     view.name = qname(def.db, def.name);
     view.signature = view_signature(def);
     seen.insert(view.name);
+    const auto has = join_refreshed.find(view.name);
+    if (has != join_refreshed.end() && has->second.batch == batch.id) {
+      view.jw_batch = has->second.batch;
+      view.jw_applied_trx = has->second.applied_trx;
+      view.consumed = has->second.consumed;
+    }
 
     if (def.refresh_mode != Mview_refresh_mode::SYNCHRONOUS) {
       /* not followed: adopted if it becomes SYNCHRONOUS */
@@ -4115,6 +4129,7 @@ Apply_result Daemon::refresh_view(size_t view, const char *reason) {
         /* it has the rows of the batch, whatever happens to the batch */
         join_where_done(view);
         note_consumed(view);
+        join_refreshed[v.name] = {v.jw_batch, v.jw_applied_trx, v.consumed};
       }
       /* its hidden views were filled too: they are looked at again when
          the registry is loaded, which the REFRESH has asked for */
@@ -4964,6 +4979,7 @@ void Daemon::read_batch_again() {
     view.tmp_ready = false;
   }
   refreshed.clear();
+  join_refreshed.clear();
   st_stage_rereads.fetch_add(1);
   std::string why;
   if (open_reader(saved_file.c_str(), saved_pos, &why))
@@ -7145,6 +7161,7 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
   st_last_applied_ts.store(st_last_read_ts.load());
   batch.clear();
   refreshed.clear();
+  join_refreshed.clear();
   logged_undecodable.clear();
   return Apply_result::OK;
 }

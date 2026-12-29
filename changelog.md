@@ -8,6 +8,7 @@
   `FLOAT`. Use `REFRESH MANUAL`. Existing views of this kind keep working, but
   their dumps must be changed to `REFRESH MANUAL` before they are restored.
 - **Views kept wrong rows after an `UPDATE` that only changed a `JSON` value.**
+- **A view could be refreshed again and again after one change.**
 
 ## WARP 2.0 beta 8 (unreleased)
 
