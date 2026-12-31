@@ -58,6 +58,9 @@
 #include "mysqld_error.h"
 #include "plugin/mview_rewrite/mview_rewrite.h"
 #include "sql/auth/sql_security_ctx.h"
+#include "sql/dd/cache/dictionary_client.h"
+#include "sql/dd/types/abstract_table.h"
+#include "sql/mdl.h"
 #include "sql/mview.h"
 #include "sql/mysqld.h"
 #include "sql/mysqld_thd_manager.h"
@@ -66,9 +69,11 @@
 #include "sql/sql_base.h"
 #include "sql/sql_class.h"
 #include "sql/tztime.h"  // Time_zone
+#include "sql/sql_connect.h"  // USER_CONN
 #include "sql/sql_locale.h"  // my_locale_en_US
 #include "sql/sql_error.h"
 #include "sql/sql_lex.h"
+#include "sql/sql_mview.h"
 #include "sql/system_variables.h"
 #include "sql/transaction.h"
 #include "sql/transaction_info.h"
@@ -615,9 +620,73 @@ const char *may_rewrite(THD *thd) {
     return "character_set_client is not the character set of "
            "collation_connection, or not ASCII based";
   Security_context *sctx = thd->security_context();
+  /* These statements are not executed, and nothing would release the locks of
+     lock_views() at their end. */
+  if (sctx->password_expired() || sctx->is_in_registration_sandbox_mode())
+    return "the password of the user has expired";
+  const USER_CONN *uc = thd->get_user_connect();
+  if (uc != nullptr && uc->user_resources.questions != 0 &&
+      uc->questions >= uc->user_resources.questions)
+    return "the user has reached MAX_QUERIES_PER_HOUR";
   if (sctx->has_global_grant(STRING_WITH_LEN("SKIP_QUERY_REWRITE")).first)
     return "the user has the SKIP_QUERY_REWRITE privilege";
   return scan_text(thd->query().str, thd->query().length);
+}
+
+/** Is the table the view that the registry has?  The caller has a metadata
+    lock on it. */
+bool is_same_view(THD *thd, const char *db, const char *name,
+                  uint64_t epoch) {
+  const dd::cache::Dictionary_client::Auto_releaser releaser(thd->dd_client());
+  const dd::Abstract_table *table = nullptr;
+  if (thd->dd_client()->acquire(db, name, &table) || table == nullptr ||
+      mview_kind_from_dd(*table) != MVIEW_VIEW_TABLE)
+    return false;
+  Mview_def def;
+  std::string reason;
+  return !mview_def_from_dd(db, *table, &def, nullptr, &reason) &&
+         def.epoch == epoch;
+}
+
+/**
+  Lock the views that the rewritten statement (thd->lex) reads until the
+  statement or the transaction ends, and check that they are still the ones
+  that the statement was matched to.  Without the locks a view could be
+  replaced by one with the same name and columns, but other rows, before the
+  statement opens it.  Never waits.
+  @retval false  a view has changed or is about to: no lock is kept
+*/
+bool lock_views(THD *thd, const Registry &registry) {
+  const MDL_savepoint savepoint = thd->mdl_context.mdl_savepoint();
+  bool same = true;
+  for (const Table_ref *tr = thd->lex->query_tables; same && tr != nullptr;
+       tr = tr->next_global) {
+    if (tr->is_derived() || tr->db == nullptr || tr->table_name == nullptr)
+      continue;
+    const auto is_it = [tr](const auto &view) {
+      return view.db == tr->db && view.name == tr->table_name;
+    };
+    uint64_t epoch;
+    const auto view = std::find_if(registry.views.begin(),
+                                   registry.views.end(), is_it);
+    if (view != registry.views.end()) {
+      epoch = view->epoch;
+    } else {
+      const auto text_view = std::find_if(
+          registry.text_views.begin(), registry.text_views.end(), is_it);
+      if (text_view == registry.text_views.end()) continue;
+      epoch = text_view->epoch;
+    }
+    MDL_request request;
+    MDL_REQUEST_INIT(&request, MDL_key::TABLE, tr->db, tr->table_name,
+                     MDL_SHARED_READ, MDL_TRANSACTION);
+    same = !thd->mdl_context.try_acquire_lock(&request) &&
+           request.ticket != nullptr &&
+           is_same_view(thd, tr->db, tr->table_name, epoch);
+  }
+  if (!same) thd->mdl_context.rollback_to_savepoint(savepoint);
+  if (thd->is_error()) thd->clear_error();
+  return same;
 }
 
 void push_note(THD *thd, const std::string &note) {
@@ -708,10 +777,14 @@ int notify(MYSQL_THD thd, mysql_event_class_t event_class,
   if (rewritten) {
     const std::string original(thd->query().str, thd->query().length);
     MYSQL_LEX_STRING text = {const_cast<char *>(sql.c_str()), sql.size()};
-    if (mysql_parser_parse(thd, text, false, swallow_condition, nullptr) !=
-        0) {
-      log_message(ERROR_LEVEL, "the rewritten statement does not parse: " +
-                                   sql + " (from: " + original + ")");
+    const bool parsed = mysql_parser_parse(thd, text, false,
+                                           swallow_condition, nullptr) == 0;
+    if (!parsed || !lock_views(thd, *registry)) {
+      if (!parsed)
+        log_message(ERROR_LEVEL, "the rewritten statement does not parse: " +
+                                     sql + " (from: " + original + ")");
+      else if (trace)
+        notes.push_back("not rewritten: the view has changed");
       MYSQL_LEX_STRING orig = {const_cast<char *>(original.c_str()),
                                original.size()};
       /* the statement as it was; its errors are the user's */
