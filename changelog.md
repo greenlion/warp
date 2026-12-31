@@ -14,6 +14,8 @@
   their dumps must be changed to `REFRESH MANUAL` before they are restored.
 - **Views kept wrong rows after an `UPDATE` that only changed a `JSON` value.**
 - **A view could be refreshed again and again after one change.**
+- **A query returned wrong rows or an error if its materialized view was replaced
+  or dropped just after the query was rewritten.**
 - Views from before this version have to be created again to get the first
   change, if they have such an `ON` condition or outer joins with aggregation.
 

@@ -1,0 +1,98 @@
+#
+# MVIEW_REWRITE: a materialized view is replaced or dropped after a
+# statement was rewritten to read it, and before the statement opens it.
+# The statement has locked the view: the DROP waits for it.
+#
+CREATE TABLE sales (id INT PRIMARY KEY, region VARCHAR(10) NOT NULL,
+amount DECIMAL(10,2) NOT NULL) ENGINE=InnoDB;
+INSERT INTO sales VALUES (1, 'north', 10.00), (2, 'north', 5.50),
+(3, 'south', 7.25), (4, 'south', 12000.00);
+CREATE TABLE names (region VARCHAR(10) PRIMARY KEY, name VARCHAR(10)) ENGINE=InnoDB;
+INSERT INTO names VALUES ('north', 'N'), ('south', 'S');
+SET SESSION mview_rewrite_use_manual_views = ON;
+# The view is replaced by one with other rows
+CREATE MATERIALIZED VIEW by_region REFRESH MANUAL AS SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM sales GROUP BY region;
+SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region;
+name	total
+N	15.50
+Note	1105	Query 'SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region' rewritten to 'SELECT name, t.total FROM names JOIN (SELECT `by_region`.`mv$g0` AS `region`, `by_region`.`mv$s1` AS `total` FROM `test`.`by_region` `by_region`) t ON t.region = names.region' by a query rewrite plugin
+S	12007.25
+Warnings:
+LOCK TABLES names WRITE;
+SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region;
+DROP MATERIALIZED VIEW by_region;
+UNLOCK TABLES;
+name	total
+N	15.50
+Note	1105	Query 'SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region' rewritten to 'SELECT name, t.total FROM names JOIN (SELECT `by_region`.`mv$g0` AS `region`, `by_region`.`mv$s1` AS `total` FROM `test`.`by_region` `by_region`) t ON t.region = names.region' by a query rewrite plugin
+S	12007.25
+Warnings:
+# the lock is released with the statement or the transaction
+CREATE MATERIALIZED VIEW by_region REFRESH MANUAL AS SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM sales WHERE amount < 10 GROUP BY region;
+# the new view is not used for the query
+SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region;
+name	total
+N	15.50
+S	12007.25
+DROP MATERIALIZED VIEW by_region;
+# The same in a transaction
+CREATE MATERIALIZED VIEW by_region REFRESH MANUAL AS SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM sales GROUP BY region;
+SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region;
+name	total
+N	15.50
+Note	1105	Query 'SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region' rewritten to 'SELECT name, t.total FROM names JOIN (SELECT `by_region`.`mv$g0` AS `region`, `by_region`.`mv$s1` AS `total` FROM `test`.`by_region` `by_region`) t ON t.region = names.region' by a query rewrite plugin
+S	12007.25
+Warnings:
+START TRANSACTION;
+LOCK TABLES names WRITE;
+SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region;
+DROP MATERIALIZED VIEW by_region;
+UNLOCK TABLES;
+name	total
+N	15.50
+Note	1105	Query 'SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region' rewritten to 'SELECT name, t.total FROM names JOIN (SELECT `by_region`.`mv$g0` AS `region`, `by_region`.`mv$s1` AS `total` FROM `test`.`by_region` `by_region`) t ON t.region = names.region' by a query rewrite plugin
+S	12007.25
+Warnings:
+COMMIT;
+# the lock is released with the statement or the transaction
+CREATE MATERIALIZED VIEW by_region REFRESH MANUAL AS SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM sales WHERE amount < 10 GROUP BY region;
+# the new view is not used for the query
+SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region;
+name	total
+N	15.50
+S	12007.25
+DROP MATERIALIZED VIEW by_region;
+# A DROP waits for the view: the statement does not wait behind it, it
+# reads the base table
+CREATE MATERIALIZED VIEW by_region REFRESH MANUAL AS SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM sales GROUP BY region;
+SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region;
+name	total
+N	15.50
+Note	1105	Query 'SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region' rewritten to 'SELECT name, t.total FROM names JOIN (SELECT `by_region`.`mv$g0` AS `region`, `by_region`.`mv$s1` AS `total` FROM `test`.`by_region` `by_region`) t ON t.region = names.region' by a query rewrite plugin
+S	12007.25
+Warnings:
+START TRANSACTION;
+SELECT COUNT(*) FROM by_region;
+COUNT(*)
+2
+DROP MATERIALIZED VIEW by_region;
+SET SESSION mview_rewrite_trace = ON;
+SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region;
+name	total
+N	15.50
+Note	1105	mview_rewrite: no materialized view has a table of the query
+Note	1105	mview_rewrite: subquery at character 38: view `test`.`by_region`: the table of the view cannot be read
+S	12007.25
+Warnings:
+SET SESSION mview_rewrite_trace = OFF;
+COMMIT;
+# A user who has used up MAX_QUERIES_PER_HOUR keeps no lock
+CREATE MATERIALIZED VIEW by_region REFRESH MANUAL AS SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM sales GROUP BY region;
+CREATE USER few@localhost WITH MAX_QUERIES_PER_HOUR 3;
+GRANT ALL ON test.* TO few@localhost;
+SET SESSION mview_rewrite_use_manual_views = ON;
+SET SESSION lock_wait_timeout = 5;
+DROP MATERIALIZED VIEW by_region;
+SET SESSION lock_wait_timeout = DEFAULT;
+DROP USER few@localhost;
+DROP TABLE sales, names;

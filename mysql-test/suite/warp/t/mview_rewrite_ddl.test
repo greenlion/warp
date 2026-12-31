@@ -1,0 +1,129 @@
+--echo #
+--echo # MVIEW_REWRITE: a materialized view is replaced or dropped after a
+--echo # statement was rewritten to read it, and before the statement opens it.
+--echo # The statement has locked the view: the DROP waits for it.
+--echo #
+--source include/count_sessions.inc
+
+CREATE TABLE sales (id INT PRIMARY KEY, region VARCHAR(10) NOT NULL,
+  amount DECIMAL(10,2) NOT NULL) ENGINE=InnoDB;
+INSERT INTO sales VALUES (1, 'north', 10.00), (2, 'north', 5.50),
+  (3, 'south', 7.25), (4, 'south', 12000.00);
+# The statement waits for the lock on this table, which it opens first
+CREATE TABLE names (region VARCHAR(10) PRIMARY KEY, name VARCHAR(10)) ENGINE=InnoDB;
+INSERT INTO names VALUES ('north', 'N'), ('south', 'S');
+
+--let $create = CREATE MATERIALIZED VIEW by_region REFRESH MANUAL AS SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM sales GROUP BY region
+--let $create_other = CREATE MATERIALIZED VIEW by_region REFRESH MANUAL AS SELECT region, SUM(amount) AS total, COUNT(*) AS n FROM sales WHERE amount < 10 GROUP BY region
+--let $query = SELECT name, t.total FROM names JOIN (SELECT region, SUM(amount) AS total FROM sales GROUP BY region) t ON t.region = names.region
+
+connect (reader, localhost, root,,);
+SET SESSION mview_rewrite_use_manual_views = ON;
+connect (locker, localhost, root,,);
+connection default;
+
+--let $case = 1
+while ($case <= 2)
+{
+  if ($case == 1)
+  {
+    --echo # The view is replaced by one with other rows
+  }
+  if ($case == 2)
+  {
+    --echo # The same in a transaction
+  }
+  --eval $create
+  connection reader;
+  --sorted_result
+  --eval $query
+  if ($case == 2)
+  {
+    START TRANSACTION;
+  }
+  connection locker;
+  LOCK TABLES names WRITE;
+  connection reader;
+  --send_eval $query
+  connection default;
+  let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.processlist
+    WHERE state = 'Waiting for table metadata lock' AND info LIKE '%names%';
+  --source include/wait_condition.inc
+  --send DROP MATERIALIZED VIEW by_region
+  connection locker;
+  let $wait_condition = SELECT COUNT(*) = 1 FROM performance_schema.metadata_locks
+    WHERE object_name = 'by_region' AND lock_status = 'PENDING';
+  --source include/wait_condition.inc
+  UNLOCK TABLES;
+  connection reader;
+  --sorted_result
+  --reap
+  if ($case == 2)
+  {
+    COMMIT;
+  }
+  --echo # the lock is released with the statement or the transaction
+  connection default;
+  --reap
+  --eval $create_other
+  connection reader;
+  --echo # the new view is not used for the query
+  --sorted_result
+  --eval $query
+  connection default;
+  DROP MATERIALIZED VIEW by_region;
+  --inc $case
+}
+
+--echo # A DROP waits for the view: the statement does not wait behind it, it
+--echo # reads the base table
+--eval $create
+connection reader;
+--sorted_result
+--eval $query
+connection locker;
+START TRANSACTION;
+SELECT COUNT(*) FROM by_region;
+connection default;
+--send DROP MATERIALIZED VIEW by_region
+connection reader;
+let $wait_condition = SELECT COUNT(*) = 1 FROM performance_schema.metadata_locks
+  WHERE object_name = 'by_region' AND lock_status = 'PENDING';
+--source include/wait_condition.inc
+SET SESSION mview_rewrite_trace = ON;
+--sorted_result
+--eval $query
+SET SESSION mview_rewrite_trace = OFF;
+connection locker;
+COMMIT;
+connection default;
+--reap
+
+--echo # A user who has used up MAX_QUERIES_PER_HOUR keeps no lock
+--eval $create
+CREATE USER few@localhost WITH MAX_QUERIES_PER_HOUR 3;
+GRANT ALL ON test.* TO few@localhost;
+connect (few, localhost, few,,);
+SET SESSION mview_rewrite_use_manual_views = ON;
+--disable_query_log
+--disable_result_log
+--let $n = 4
+while ($n)
+{
+  --error 0, ER_USER_LIMIT_REACHED
+  SELECT region, SUM(amount) FROM sales GROUP BY region;
+  --dec $n
+}
+--enable_result_log
+--enable_query_log
+connection default;
+SET SESSION lock_wait_timeout = 5;
+DROP MATERIALIZED VIEW by_region;
+SET SESSION lock_wait_timeout = DEFAULT;
+disconnect few;
+DROP USER few@localhost;
+
+disconnect reader;
+disconnect locker;
+DROP TABLE sales, names;
+--source include/wait_until_count_sessions.inc
