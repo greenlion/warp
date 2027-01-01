@@ -1,12 +1,12 @@
 --echo #
---echo # A common table expression that reads a table without a primary key, whose
+--echo # A common table expression that reads a table with equal rows, whose
 --echo # columns are NULL: a row that a batch changes more than once is one
 --echo # changed row for the views above
 --echo #
 --source include/have_log_bin.inc
 --source include/have_binlog_format_row.inc
 call mtr.add_suppression("WARP_MVIEW");
-CREATE TABLE t (g INT, v INT) ENGINE=InnoDB;
+CREATE TABLE t (g INT, v INT, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY) ENGINE=InnoDB;
 CREATE TABLE d (id INT PRIMARY KEY, g INT) ENGINE=InnoDB;
 INSERT INTO t VALUES (NULL, 1), (NULL, 1), (NULL, 2), (1, 1), (1, NULL), (NULL, NULL);
 INSERT INTO d VALUES (1, 1), (2, 1), (3, 2);

@@ -6,8 +6,8 @@ SET SESSION mview_rewrite_use_manual_views = ON;
 # equal strings and numbers that are not identical
 CREATE DATABASE bf;
 USE bf;
-create table a(s varchar(9));
-create table b(s varchar(9));
+create table a(s varchar(9) primary key);
+create table b(s varchar(9) primary key);
 insert into a values('abc');
 insert into b values('ABC');
 create materialized view v refresh manual as select b.s from a, b where a.s = b.s;
@@ -17,8 +17,8 @@ SELECT `v`.`mv$pk0_0` AS `s` FROM `bf`.`v` `v`
 select count(*) from a, b where a.s = b.s and binary a.s = 'abc';
 # rewritten
 SELECT count(0) AS `count(*)` FROM `bf`.`v` `v` WHERE ((cast(`v`.`mv$pk0_0` as char charset binary) = 'abc'))
-create table c(d decimal(6,2));
-create table e(d decimal(8,4));
+create table c(d decimal(6,2) primary key);
+create table e(d decimal(8,4) primary key);
 insert into c values(1.5);
 insert into e values(1.5);
 create materialized view v2 refresh manual as select e.d from c, e where c.d=e.d;
@@ -31,7 +31,7 @@ USE test;
 # x = x
 CREATE DATABASE bf;
 USE bf;
-create table w(id int, k int);
+create table w(id int, k int, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into w values(1,1),(2,NULL);
 create materialized view v refresh manual as select id, k from w where k = k;
 select id from w;
@@ -47,7 +47,7 @@ USE test;
 # groups of equal strings
 CREATE DATABASE bf;
 USE bf;
-create table t(s varchar(9));
+create table t(s varchar(9), rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into t values('abc'),('ABC'),('Abc');
 create materialized view v refresh manual as select s, count(*) from t group by s;
 select count(*) from t where binary s = 'abc';
@@ -62,9 +62,9 @@ USE test;
 # views without GROUP BY
 CREATE DATABASE bf;
 USE bf;
-create table w(v int);
+create table w(v int, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into w values(1),(2);
-create table e(v int);
+create table e(v int, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 create materialized view v refresh manual as select count(*), sum(v) from w;
 create materialized view ve refresh manual as select count(*) from e;
 select count(*), sum(v) from w where 1=0;
@@ -81,7 +81,7 @@ USE test;
 # constants in ORDER BY and GROUP BY
 CREATE DATABASE bf;
 USE bf;
-create table t(id int, b int);
+create table t(id int, b int, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into t values(1,5),(2,7),(3,6);
 create materialized view v refresh manual as select id, b from t where b > 0;
 select 2 as x, id from t where b > 0 order by x, id desc limit 1;
@@ -99,7 +99,7 @@ USE test;
 # HAVING
 CREATE DATABASE bf;
 USE bf;
-create table t(a int, b int);
+create table t(a int, b int, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into t values(1,5),(1,7),(2,6);
 create materialized view v refresh manual as select a, count(*) from t group by a;
 create materialized view j refresh manual as select a, b from t where b > 0;
@@ -116,7 +116,7 @@ USE test;
 # variance of DOUBLE
 CREATE DATABASE bf;
 USE bf;
-create table t(g int, f double);
+create table t(g int, f double, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into t values(1,1.3),(1,1.3),(1,1.3),(2,1e9),(2,1000000001),(2,1000000002);
 create materialized view v refresh manual as select g, count(f), sum(f), sum(f*f) from t group by g;
 select g, std(f), variance(f) from t group by g;
@@ -127,7 +127,7 @@ USE test;
 # variables of the session
 CREATE DATABASE bf;
 USE bf;
-create table t(a int, b int, d date);
+create table t(a int, b int, d date, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into t values(1,3,'2024-01-01');
 create materialized view v refresh manual as select a, b, a/b q, dayname(d) n, date_format(d,'%M') m from t where a > 0;
 set div_precision_increment=8;
@@ -142,7 +142,7 @@ USE test;
 # statements that are the text of the view
 CREATE DATABASE bf;
 USE bf;
-create table t(k int, v int);
+create table t(k int, v int, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into t values(1,10);
 create materialized view m refresh manual as with x as (select k, sum(v) s from t group by k) select x.k || 1 as p from x;
 Warnings:
@@ -152,8 +152,8 @@ with x as (select k, sum(v) s from t group by k) select x.k || 1 as p from x;
 # rewritten
 with x as (SELECT `mv$d#`.`mv$g0` AS `k`, `mv$d#`.`mv$s1` AS `s` FROM `bf`.`mv$d#` `mv$d#`) select x.k || 1 as p from x
 set sql_mode=default;
-create table t1(k int);
-create table T1(k int);
+create table t1(k int, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
+create table T1(k int, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into t1 values(1);
 insert into T1 values(2);
 create materialized view m2 refresh manual as with x as (select k from t1 group by k) select x.k from x;
@@ -169,7 +169,7 @@ USE test;
 # CHAR() ... USING
 CREATE DATABASE bf;
 USE bf;
-create table t(id int, a int);
+create table t(id int, a int, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 insert into t values(1,1);
 create materialized view v refresh manual as select id, a from t where a > 0;
 select char(a+200 using latin1) c from t where a > 0;
@@ -180,7 +180,7 @@ USE test;
 # the user has a privilege for one column of the view, or none for the
 # table: the same as without the rewrite
 CREATE DATABASE bp;
-CREATE TABLE bp.t (k INT, v INT);
+CREATE TABLE bp.t (k INT, v INT, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 INSERT INTO bp.t VALUES (1, 10);
 CREATE MATERIALIZED VIEW bp.j REFRESH MANUAL AS SELECT k, v FROM bp.t WHERE v > 0;
 CREATE MATERIALIZED VIEW bp.m REFRESH MANUAL AS WITH x AS (SELECT k, SUM(v) AS s FROM bp.t GROUP BY k) SELECT x.k, x.s FROM x;

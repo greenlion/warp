@@ -11,7 +11,7 @@ CREATE TABLE part (p_key INT NOT NULL PRIMARY KEY, p_brand VARCHAR(10) NOT NULL)
 CREATE TABLE sales (s_id INT NOT NULL, s_date INT NOT NULL, s_cust INT NOT NULL,
 s_part INT, s_price INT NOT NULL,
 CONSTRAINT s_d FOREIGN KEY (s_date) REFERENCES dates (d_key),
-CONSTRAINT s_c FOREIGN KEY (s_cust) REFERENCES customer (c_key));
+CONSTRAINT s_c FOREIGN KEY (s_cust) REFERENCES customer (c_key), rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 INSERT INTO dates VALUES (1, 1992), (2, 1992), (3, 1993), (4, 1994);
 INSERT INTO customer VALUES (1, 'PERU'), (2, 'CHINA'), (3, 'PERU'), (4, 'KENYA');
 INSERT INTO part VALUES (1, 'B1'), (2, 'B2'), (3, 'B1');

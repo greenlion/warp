@@ -10,7 +10,7 @@ call mtr.add_suppression("WARP_MVIEW");
 
 --let $q_check = suite/warp/include/mview_rewrite_check.inc
 CREATE TABLE t (id INT PRIMARY KEY, grp INT, v INT) ENGINE=InnoDB;
-CREATE TABLE w (a INT, b INT) ENGINE=WARP;
+CREATE TABLE w (a INT, b INT, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY) ENGINE=WARP;
 INSERT INTO t VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
 INSERT INTO w VALUES (1, 1), (2, 2), (3, NULL), (3, NULL);
 --let $sel_t = SELECT COUNT(*) AS cnt FROM t

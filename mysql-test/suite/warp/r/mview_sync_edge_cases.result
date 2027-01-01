@@ -81,15 +81,12 @@ DROP TABLE b;
 # views in WARP of tables with other character sets
 CREATE TABLE l (id INT PRIMARY KEY, s VARCHAR(10), k INT) CHARSET latin1 COLLATE latin1_swedish_ci;
 INSERT INTO l VALUES (1, 'a', 1), (2, 'b', 2);
-CREATE TABLE ln (s VARCHAR(10), k INT) CHARSET latin1 COLLATE latin1_swedish_ci;
 CREATE TABLE u (id INT PRIMARY KEY, s VARCHAR(10), k INT) CHARSET utf16;
 INSERT INTO u VALUES (1, 'ab', 1), (2, 'b', 1);
 CREATE MATERIALIZED VIEW x ENGINE=WARP REFRESH SYNCHRONOUS AS SELECT s, COUNT(*) AS n FROM l GROUP BY s;
 ERROR HY000: The definition of the materialized view is not supported: GROUP BY or DISTINCT of a string of the collation latin1_swedish_ci in a SYNCHRONOUS view of the WARP engine (use CONVERT(... USING utf8mb4), ENGINE=InnoDB or REFRESH MANUAL).
 CREATE MATERIALIZED VIEW x ENGINE=WARP REFRESH SYNCHRONOUS AS SELECT DISTINCT s FROM l;
 ERROR HY000: The definition of the materialized view is not supported: GROUP BY or DISTINCT of a string of the collation latin1_swedish_ci in a SYNCHRONOUS view of the WARP engine (use CONVERT(... USING utf8mb4), ENGINE=InnoDB or REFRESH MANUAL).
-CREATE MATERIALIZED VIEW x ENGINE=WARP REFRESH SYNCHRONOUS AS SELECT s, k FROM ln;
-ERROR HY000: The definition of the materialized view is not supported: a table without a PRIMARY KEY that has a column of the collation latin1_swedish_ci in a SYNCHRONOUS view of the WARP engine (use CONVERT(... USING utf8mb4), ENGINE=InnoDB or REFRESH MANUAL).
 # REFRESH MANUAL computes them from the table
 CREATE MATERIALIZED VIEW x ENGINE=WARP REFRESH MANUAL AS SELECT s, COUNT(*) AS n FROM l GROUP BY s;
 CREATE MATERIALIZED VIEW x2 ENGINE=WARP REFRESH MANUAL AS WITH y AS (SELECT s, COUNT(*) AS n FROM l GROUP BY s) SELECT y.n FROM y;
@@ -115,7 +112,7 @@ l2: 3 rows, 0 missing, 0 extra
 l3: 3 rows, 0 missing, 0 extra
 l4: 2 rows, 0 missing, 0 extra
 DROP MATERIALIZED VIEW l1, l2, l3, l4;
-DROP TABLE l, ln, u;
+DROP TABLE l, u;
 # sums of DOUBLE, of UNSIGNED, and JSON_ARRAYAGG
 CREATE TABLE s (id INT PRIMARY KEY, g INT, a DOUBLE, u BIGINT UNSIGNED);
 INSERT INTO s VALUES (1, 1, 1.5, 15), (2, 1, 2.5, 18446744073709551615), (3, 2, 7, 1);
@@ -241,7 +238,7 @@ v2: 1 rows, 0 missing, 0 extra
 DROP MATERIALIZED VIEW v1, v2;
 DROP TABLE t1, t2, t3;
 # a TIMESTAMP literal in the query of a view
-CREATE TABLE t (a INT, tm DATETIME);
+CREATE TABLE t (a INT, tm DATETIME, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY);
 CREATE MATERIALIZED VIEW v REFRESH MANUAL AS SELECT a, COUNT(*) FROM t WHERE tm < TIMESTAMP'2024-02-29 12:30:00' GROUP BY a;
 DROP MATERIALIZED VIEW v;
 DROP TABLE t;

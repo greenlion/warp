@@ -1003,19 +1003,15 @@ struct Tracked_table {
 
 /**
   The distinct old and new row keys (Mview_table::pk_columns) of the
-  changed rows of one table, as SQL literals: "1" or "(1,'a')".  Keys with
-  a NULL are kept apart: they are compared with <=>, not with IN.
+  changed rows of one table, as SQL literals: "1" or "(1,'a')".
 */
 struct Key_sets {
   std::unordered_set<std::string> old_keys;
   std::unordered_set<std::string> new_keys;
-  std::unordered_set<std::string> old_null_keys;
-  std::unordered_set<std::string> new_null_keys;
   bool bad{false};
   std::string why;
   size_t size() const {
-    return old_keys.size() + new_keys.size() + old_null_keys.size() +
-           new_null_keys.size();
+    return old_keys.size() + new_keys.size();
   }
 };
 
@@ -1254,9 +1250,6 @@ class Daemon {
   bool insert_keys(const std::string &head, const std::string &tail,
                    const std::unordered_set<std::string> &keys, bool as_values,
                    bool single_column, Sql_error *error);
-  bool insert_null_keys(const std::string &head, const std::string &lhs,
-                        const std::unordered_set<std::string> &keys,
-                        Sql_error *error);
   void make_key_sets(std::map<std::string, Key_sets> *keys, unsigned from_trx,
                      int consumer = -1);
   /* hidden views */
@@ -2201,8 +2194,8 @@ static bool definition_usable(const Mview_def &def, std::string *why) {
       return false;
     }
     for (const Mview_table &table : def.tables) {
-      /* an empty row key: every change of the table refreshes the view */
-      if (table.pk_columns.size() != table.key_columns.size()) {
+      if (table.pk_columns.empty() ||
+          table.pk_columns.size() != table.key_columns.size()) {
         *why = "the key columns of " + table.db + "." + table.table +
                " are inconsistent";
         return false;
@@ -3599,10 +3592,6 @@ void Daemon::make_key_sets(std::map<std::string, Key_sets> *keys,
       continue;
     }
     std::vector<unsigned> slots;
-    if (table.pk_ordinals.empty()) {
-      sets.bad = true;
-      sets.why = "it has no columns that can identify its rows";
-    }
     for (unsigned ordinal : table.pk_ordinals) {
       const int slot = entry.second.slot(ordinal);
       if (slot < 0) {
@@ -3632,7 +3621,6 @@ void Daemon::make_key_sets(std::map<std::string, Key_sets> *keys,
       }
       old_key.clear();
       new_key.clear();
-      bool old_null = false, new_null = false;
       const bool has_old = row.kind != Row_change::INSERT;
       const bool has_new = row.kind != Row_change::DELETE;
       if (!single) {
@@ -3655,12 +3643,8 @@ void Daemon::make_key_sets(std::map<std::string, Key_sets> *keys,
           if (!wanted) continue;
           const Cell *cell = image == 0 ? before : after;
           std::string &key = image == 0 ? old_key : new_key;
-          const bool null_value = cell != nullptr &&
-                                  cell->state == Cell_state::SQL_NULL &&
-                                  table.key_nullable;
-          if (!null_value &&
-              (cell == nullptr || cell->state != Cell_state::VALUE ||
-               !cell->exact)) {
+          if (cell == nullptr || cell->state != Cell_state::VALUE ||
+              !cell->exact) {
             sets.bad = true;
             if (cell == nullptr || cell->state == Cell_state::ABSENT)
               sets.why = "a row key column is not in the row image";
@@ -3672,12 +3656,8 @@ void Daemon::make_key_sets(std::map<std::string, Key_sets> *keys,
               sets.why = "a row key column has no exact literal (FLOAT)";
             break;
           }
-          if (null_value) (image == 0 ? old_null : new_null) = true;
           if (k) key.push_back(',');
-          if (null_value)
-            key.append("NULL");
-          else
-            cell->append_literal(&key);
+          cell->append_literal(&key);
         }
       }
       if (sets.bad) break;
@@ -3685,14 +3665,12 @@ void Daemon::make_key_sets(std::map<std::string, Key_sets> *keys,
         old_key.push_back(')');
         new_key.push_back(')');
       }
-      if (has_old) (old_null ? sets.old_null_keys : sets.old_keys).insert(old_key);
-      if (has_new) (new_null ? sets.new_null_keys : sets.new_keys).insert(new_key);
+      if (has_old) sets.old_keys.insert(old_key);
+      if (has_new) sets.new_keys.insert(new_key);
     }
     if (sets.bad) {
       sets.old_keys.clear();
       sets.new_keys.clear();
-      sets.old_null_keys.clear();
-      sets.new_null_keys.clear();
       if (logged_undecodable.insert(instance.first).second)
         wmv_log(WARNING_LEVEL,
                 "the row keys of the changed rows of %s cannot be used "
@@ -3745,12 +3723,9 @@ bool Daemon::create_root_table(size_t view, const std::string &name,
   select += " FROM " + qname(root.db, root.table) + " AS " + qi(root.alias) +
             " LIMIT 0";
   /* The primary key only removes duplicates; a key that cannot be
-     indexed (a prefix of a TEXT column) works without it.  A nullable root
-     key gets a UNIQUE key: a PRIMARY KEY would make its columns NOT NULL
-     and INSERT IGNORE would turn NULLs into zeros. */
+     indexed (a prefix of a TEXT column) works without it. */
   if (exec("CREATE TEMPORARY TABLE " + name +
-               (root.key_nullable ? " (UNIQUE KEY (" : " (PRIMARY KEY (") +
-               cols + "))" + select,
+               " (PRIMARY KEY (" + cols + "))" + select,
            error)) {
     exec("ROLLBACK");
     if (is_transient(error->code)) return true;
@@ -3823,28 +3798,6 @@ bool Daemon::insert_keys(const std::string &head, const std::string &tail,
     sql.append(tail);
     if (exec(sql, error)) return true;
   }
-  return false;
-}
-
-/**
-  Run head + "lhs <=> key OR ..." + ")" for keys with a NULL,
-  sv_in_list_chunk_size at a time.
-*/
-bool Daemon::insert_null_keys(const std::string &head, const std::string &lhs,
-                              const std::unordered_set<std::string> &keys,
-                              Sql_error *error) {
-  const size_t chunk = sv_in_list_chunk_size ? sv_in_list_chunk_size : 1;
-  std::string sql;
-  size_t n = 0;
-  for (const std::string &key : keys) {
-    sql += (n == 0 ? head : std::string(" OR ")) + lhs + " <=> " + key;
-    if (++n == chunk) {
-      if (exec(sql + ")", error)) return true;
-      sql.clear();
-      n = 0;
-    }
-  }
-  if (n > 0 && exec(sql + ")", error)) return true;
   return false;
 }
 
@@ -4035,11 +3988,7 @@ bool Daemon::apply_view_once(size_t view,
       /* the old and the new keys of the root are root keys */
       const std::string head = insert_k + "VALUES ";
       if (insert_keys(head, "", sets->second.old_keys, true, single, error) ||
-          insert_keys(head, "", sets->second.new_keys, true, single, error) ||
-          insert_keys(head, "", sets->second.old_null_keys, true, single,
-                      error) ||
-          insert_keys(head, "", sets->second.new_null_keys, true, single,
-                      error))
+          insert_keys(head, "", sets->second.new_keys, true, single, error))
         return true;
       continue;
     }
@@ -4062,9 +4011,7 @@ bool Daemon::apply_view_once(size_t view,
                                  detail_root_list + " FROM " + v.name +
                                  " AS `warp_mvd` WHERE ";
     if (insert_keys(old_head + detail_t_list + " IN (", ")",
-                    sets->second.old_keys, false, single, error) ||
-        insert_null_keys(old_head + "(", detail_t_list,
-                         sets->second.old_null_keys, error))
+                    sets->second.old_keys, false, single, error))
       return true;
     /* new keys: the root rows the row joins with now.  The condition on
        the table makes the outer joins towards it inner joins.  The WHERE
@@ -4073,9 +4020,7 @@ bool Daemon::apply_view_once(size_t view,
     const std::string new_head = insert_k + "SELECT DISTINCT " +
                                  root_pk_list + " " + def.from_sql + " WHERE ";
     if (insert_keys(new_head + alias_pk_list + " IN (", ")",
-                    sets->second.new_keys, false, single, error) ||
-        insert_null_keys(new_head + "(", alias_pk_list,
-                         sets->second.new_null_keys, error))
+                    sets->second.new_keys, false, single, error))
       return true;
   }
 
@@ -4116,12 +4061,12 @@ bool Daemon::apply_view_once(size_t view,
     for (size_t k = 0; k < root.pk_columns.size(); k++) {
       if (k) on += " AND ";
       on += "`warp_mvd`." + qi(root.key_columns[k]) +
-            (root.key_nullable ? " <=> `warp_mvk`." : " = `warp_mvk`.") +
+            " = `warp_mvk`." +
             v.key_cols[k];
     }
     /* The rows that are replaced, for the views that read this one.  A key
-       can be in the table more than once (UNIQUE allows that if a column is
-       NULL): a changed row counts once. */
+       can be in the table more than once if that has no index: a changed row
+       counts once. */
     const std::string cascade_from =
         "FROM " + v.name + " AS `warp_mvd` JOIN (SELECT DISTINCT * FROM " +
         v.key_table + ") AS `warp_mvk` ON " + on;
@@ -4141,18 +4086,9 @@ bool Daemon::apply_view_once(size_t view,
     std::string sql = "INSERT INTO " + v.name + " (" + def.detail_columns +
                       ") " + def.detail_select + " " + def.from_sql + " WHERE ";
     if (!def.where_sql.empty()) sql += "(" + def.where_sql + ") AND ";
-    if (root.key_nullable) {
-      std::string match;
-      for (size_t k = 0; k < root.pk_columns.size(); k++)
-        match += std::string(k ? " AND " : "") + qi(root.alias) + "." +
-                 qi(root.pk_columns[k]) + " <=> `warp_mvk`." + v.key_cols[k];
-      sql += "EXISTS (SELECT 1 FROM " + v.key_table + " AS `warp_mvk` WHERE " +
-             match + ")";
-    } else {
-      sql += (root_single ? root_pk_list : "(" + root_pk_list + ")") +
-             " IN (SELECT " + k_select + " FROM " + v.key_table +
-             " AS `warp_mvk`)";
-    }
+    sql += (root_single ? root_pk_list : "(" + root_pk_list + ")") +
+           " IN (SELECT " + k_select + " FROM " + v.key_table +
+           " AS `warp_mvk`)";
     if (!def.order_sql.empty()) sql += " ORDER BY " + def.order_sql;
     if (exec(sql, error)) return true;
     if (cascade_capture(view, false, "`warp_mvd`", cascade_from, error))
@@ -5247,9 +5183,6 @@ Apply_result Daemon::apply_snapshot_group() {
         if (sets->second.bad) bad_keys = true;
         key_count += sets->second.size();
       }
-      if (key_count > 0 &&
-          views[view].tables[views[view].root].pk_columns.empty())
-        bad_keys = true;
       /* the view is refreshed: the way with the lock does that */
       if (bad_keys) {
         failed = true;
@@ -7185,10 +7118,6 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
         key_count += sets->second.size();
       }
     }
-    /* no root keys to recompute: a root without row key columns */
-    if (!def.is_aggregate && key_count > 0 &&
-        def.tables[def.root].pk_columns.empty())
-      bad_keys = true;
     /* already refreshed for these requests while applying this batch */
     if (depends) {
       auto done = refreshed.find(v.name);
@@ -7249,8 +7178,6 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
         if (sets->second.bad) bad_keys = true;
         key_count += sets->second.size();
       }
-      if (key_count > 0 && def.tables[def.root].pk_columns.empty())
-        bad_keys = true;
       if (bad_keys) {
         result = refresh_view(i, "the row keys of changed rows cannot "
                                  "be used");
@@ -7284,8 +7211,6 @@ Apply_result Daemon::apply_batch(bool allow_defer) {
         if (sets->second.bad) bad_keys = true;
         key_count += sets->second.size();
       }
-      if (key_count > 0 && def.tables[def.root].pk_columns.empty())
-        bad_keys = true;
       if (bad_keys) {
         result = refresh_view(i, "the row keys of changed rows cannot be "
                                  "used");

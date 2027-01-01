@@ -1,10 +1,10 @@
 #
-# A common table expression that reads a table without a primary key, whose
+# A common table expression that reads a table with equal rows, whose
 # columns are NULL: a row that a batch changes more than once is one
 # changed row for the views above
 #
 call mtr.add_suppression("WARP_MVIEW");
-CREATE TABLE t (g INT, v INT) ENGINE=InnoDB;
+CREATE TABLE t (g INT, v INT, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY) ENGINE=InnoDB;
 CREATE TABLE d (id INT PRIMARY KEY, g INT) ENGINE=InnoDB;
 INSERT INTO t VALUES (NULL, 1), (NULL, 1), (NULL, 2), (1, 1), (1, NULL), (NULL, NULL);
 INSERT INTO d VALUES (1, 1), (2, 1), (3, 2);

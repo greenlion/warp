@@ -5,23 +5,17 @@
 call mtr.add_suppression("WARP_MVIEW");
 SET NAMES utf8mb4;
 # rows that cannot be found: only REFRESH MANUAL
-CREATE TABLE r1 (f FLOAT, b BLOB);
 CREATE TABLE r2 (f FLOAT PRIMARY KEY, v INT);
 CREATE TABLE r3 (id INT PRIMARY KEY, v INT);
-INSERT INTO r1 VALUES (1.5, 'one');
 INSERT INTO r2 VALUES (1.5, 1), (2.5, 1);
 INSERT INTO r3 VALUES (1, 1);
-CREATE MATERIALIZED VIEW r ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT f, b FROM r1;
-ERROR HY000: The definition of the materialized view is not supported: REFRESH SYNCHRONOUS of a view without aggregation of the table r1, which has no PRIMARY KEY and no column that can identify its rows (use REFRESH MANUAL).
 CREATE MATERIALIZED VIEW r ENGINE=InnoDB REFRESH SYNCHRONOUS AS SELECT f, v FROM r2;
-ERROR HY000: The definition of the materialized view is not supported: REFRESH SYNCHRONOUS of a view without aggregation of the table r2, which has the FLOAT column f in its key (use REFRESH MANUAL).
-CREATE MATERIALIZED VIEW r ENGINE=InnoDB AS SELECT r3.id, r1.b FROM r3 LEFT JOIN r1 ON r1.f = r3.id;
-ERROR HY000: The definition of the materialized view is not supported: REFRESH SYNCHRONOUS of a view without aggregation of the table r1, which has no PRIMARY KEY and no column that can identify its rows (use REFRESH MANUAL).
+ERROR HY000: The definition of the materialized view is not supported: REFRESH SYNCHRONOUS of a view without aggregation of the table r2, which has the FLOAT column f in its PRIMARY KEY (use REFRESH MANUAL).
 CREATE MATERIALIZED VIEW r ENGINE=InnoDB REFRESH SYNCHRONOUS AS WITH x AS (SELECT f, v FROM r2) SELECT r3.id, x.v FROM r3 JOIN x ON x.v = r3.v;
-ERROR HY000: The definition of the materialized view is not supported: REFRESH SYNCHRONOUS of a view without aggregation of the table r2, which has the FLOAT column f in its key (use REFRESH MANUAL).
+ERROR HY000: The definition of the materialized view is not supported: REFRESH SYNCHRONOUS of a view without aggregation of the table r2, which has the FLOAT column f in its PRIMARY KEY (use REFRESH MANUAL).
 CREATE MATERIALIZED VIEW r ENGINE=InnoDB REFRESH MANUAL AS SELECT f, v FROM r2;
 ALTER MATERIALIZED VIEW r REFRESH SYNCHRONOUS;
-ERROR HY000: The definition of the materialized view is not supported: REFRESH SYNCHRONOUS of a view without aggregation of the table r2, which has the FLOAT column f in its key (use REFRESH MANUAL).
+ERROR HY000: The definition of the materialized view is not supported: REFRESH SYNCHRONOUS of a view without aggregation of the table r2, which has the FLOAT column f in its PRIMARY KEY (use REFRESH MANUAL).
 ALTER MATERIALIZED VIEW r REFRESH MANUAL;
 INSERT INTO r2 VALUES (3.5, 1);
 REFRESH MATERIALIZED VIEW r;
@@ -173,4 +167,4 @@ o3: 0 rows, 0 missing, 0 extra
 refreshes
 0
 DROP MATERIALIZED VIEW r, n1, n2, n3, n4, s1, s2, s3, l1, g1, o1, o2, o3;
-DROP TABLE a, c, d, o, r1, r2, r3, v;
+DROP TABLE a, c, d, o, r2, r3, v;

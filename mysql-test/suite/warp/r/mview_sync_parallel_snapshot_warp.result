@@ -9,7 +9,7 @@
 call mtr.add_suppression("WARP_MVIEW");
 call mtr.add_suppression("WARP LOCKWAIT");
 CREATE TABLE pd (id INT NOT NULL, region VARCHAR(10), PRIMARY KEY (id)) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
-CREATE TABLE pf (id INT NOT NULL, d_id INT, amount INT) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE pf (id INT NOT NULL, d_id INT, amount INT, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY) ENGINE=WARP DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 INSERT INTO pd VALUES (0, 'north'), (1, 'south'), (2, 'east'), (3, NULL), (4, 'west'), (5, 'north'), (6, 'south'), (7, 'east');
 CREATE MATERIALIZED VIEW p_join ENGINE=WARP AS SELECT d.region, COUNT(*) AS n, SUM(f.amount) AS s FROM pf f JOIN pd d ON f.d_id = d.id GROUP BY d.region;
 p_join: 0 rows, 0 missing, 0 extra
