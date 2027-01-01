@@ -1,0 +1,188 @@
+#
+# The PRIMARY KEY of the tables of common table expressions with GROUP BY, in WARP
+#
+call mtr.add_suppression("WARP_MVIEW");
+CREATE TABLE b (id INT PRIMARY KEY, nn INT NOT NULL, nv VARCHAR(20) NOT NULL,
+i INT, s VARCHAR(20), ls VARCHAR(2000), t TEXT, f FLOAT, d DOUBLE, dc DECIMAL(20,6),
+bt BIT(10), e ENUM('a','b,c'), da DATE, dt DATETIME(3), ts TIMESTAMP(3) NULL,
+tm TIME(2), y YEAR, vb VARBINARY(20)) ENGINE=InnoDB
+DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE o (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO o VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+INSERT INTO b VALUES
+(1, 1, 'x', 1, 'a', REPEAT('l', 1500), 't', 0.1, 0.1, 1.5, b'1100000101', 'a', '2024-01-01', '2024-01-01 01:02:03.5', '2023-10-29 00:30:00.5', '-10:00:00.5', 2024, X'FF00'),
+(2, 1, 'x', 1, 'a', REPEAT('l', 1500), 't', 0.1, 0.1, 1.5, b'1100000101', 'a', '2024-01-01', '2024-01-01 01:02:03.5', '2023-10-29 00:30:00.5', '-10:00:00.5', 2024, X'FF00'),
+(3, 2, 'x', 2, 'a,b', CONCAT(REPEAT('l', 1500), 'm'), 't,', 0.10000001, 0.1 + 1e-16, 1.500001, b'1100000111', 'b,c', '2024-01-02', '2024-01-01 01:02:03.501', '2023-10-29 01:30:00.5', '10:00:00.5', 2023, X'FF01'),
+(4, 2, '', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+(5, 3, '-', 0, '', '', '', 0, 0, 0, 0, NULL, NULL, NULL, NULL, '00:00:00', 0, '');
+GROUP BY nn
+GROUP BY nn, nv
+GROUP BY nn, nv, i
+GROUP BY i
+GROUP BY s
+GROUP BY ls
+GROUP BY t
+GROUP BY f
+GROUP BY d
+GROUP BY dc
+GROUP BY bt
+GROUP BY e
+GROUP BY da
+GROUP BY dt
+GROUP BY ts
+GROUP BY tm
+GROUP BY y
+GROUP BY vb
+GROUP BY i, s, da
+# the keys of the hidden tables
+SELECT k, COUNT(*) FROM (SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS k FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME LIKE 'mv$d%' AND INDEX_NAME = 'PRIMARY' GROUP BY TABLE_NAME) x GROUP BY k ORDER BY k;
+k	COUNT(*)
+mv$g0	1
+mv$g0,mv$g1	1
+mv$key	18
+SELECT COUNT(*) AS tables_without_a_key FROM information_schema.TABLES t WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME NOT LIKE '%mv_state' AND TABLE_NAME LIKE 'mv$d%' AND NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS s WHERE s.TABLE_SCHEMA = t.TABLE_SCHEMA AND s.TABLE_NAME = t.TABLE_NAME AND INDEX_NAME = 'PRIMARY');
+tables_without_a_key
+0
+# step 0
+v0: 1 rows, 0 missing, 0 extra
+v1: 3 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+v4: 4 rows, 0 missing, 0 extra
+v5: 4 rows, 0 missing, 0 extra
+v6: 4 rows, 0 missing, 0 extra
+v7: 4 rows, 0 missing, 0 extra
+v8: 4 rows, 0 missing, 0 extra
+v9: 4 rows, 0 missing, 0 extra
+v10: 4 rows, 0 missing, 0 extra
+v11: 4 rows, 0 missing, 0 extra
+v12: 3 rows, 0 missing, 0 extra
+v13: 3 rows, 0 missing, 0 extra
+v14: 3 rows, 0 missing, 0 extra
+v15: 3 rows, 0 missing, 0 extra
+v16: 4 rows, 0 missing, 0 extra
+v17: 4 rows, 0 missing, 0 extra
+v18: 4 rows, 0 missing, 0 extra
+v19: 4 rows, 0 missing, 0 extra
+INSERT INTO b SELECT id + 10, nn, nv, i, s, ls, t, f, d, dc, bt, e, da, dt, ts, tm, y, vb FROM b;
+# step 1
+v0: 1 rows, 0 missing, 0 extra
+v1: 3 rows, 0 missing, 0 extra
+v2: 4 rows, 0 missing, 0 extra
+v3: 4 rows, 0 missing, 0 extra
+v4: 4 rows, 0 missing, 0 extra
+v5: 4 rows, 0 missing, 0 extra
+v6: 4 rows, 0 missing, 0 extra
+v7: 4 rows, 0 missing, 0 extra
+v8: 4 rows, 0 missing, 0 extra
+v9: 4 rows, 0 missing, 0 extra
+v10: 4 rows, 0 missing, 0 extra
+v11: 4 rows, 0 missing, 0 extra
+v12: 3 rows, 0 missing, 0 extra
+v13: 3 rows, 0 missing, 0 extra
+v14: 3 rows, 0 missing, 0 extra
+v15: 3 rows, 0 missing, 0 extra
+v16: 4 rows, 0 missing, 0 extra
+v17: 4 rows, 0 missing, 0 extra
+v18: 4 rows, 0 missing, 0 extra
+v19: 4 rows, 0 missing, 0 extra
+UPDATE o SET v = 5 - v;
+DELETE FROM b WHERE id IN (1, 4, 14);
+# step 2
+v0: 1 rows, 0 missing, 0 extra
+v1: 3 rows, 0 missing, 0 extra
+v2: 3 rows, 0 missing, 0 extra
+v3: 3 rows, 0 missing, 0 extra
+v4: 3 rows, 0 missing, 0 extra
+v5: 3 rows, 0 missing, 0 extra
+v6: 3 rows, 0 missing, 0 extra
+v7: 3 rows, 0 missing, 0 extra
+v8: 3 rows, 0 missing, 0 extra
+v9: 3 rows, 0 missing, 0 extra
+v10: 3 rows, 0 missing, 0 extra
+v11: 3 rows, 0 missing, 0 extra
+v12: 3 rows, 0 missing, 0 extra
+v13: 3 rows, 0 missing, 0 extra
+v14: 3 rows, 0 missing, 0 extra
+v15: 3 rows, 0 missing, 0 extra
+v16: 3 rows, 0 missing, 0 extra
+v17: 3 rows, 0 missing, 0 extra
+v18: 3 rows, 0 missing, 0 extra
+v19: 3 rows, 0 missing, 0 extra
+SET SESSION time_zone = '+05:00';
+UPDATE b SET i = NULL, s = NULL, ls = NULL, t = NULL, f = NULL, d = NULL, dc = NULL, bt = NULL, e = NULL, da = NULL, dt = NULL, ts = NULL, tm = NULL, y = NULL, vb = NULL WHERE id = 3;
+UPDATE b SET nn = nn + 1, nv = 'y' WHERE id > 10;
+SET SESSION time_zone = DEFAULT;
+# step 3
+v0: 1 rows, 0 missing, 0 extra
+v1: 4 rows, 0 missing, 0 extra
+v2: 6 rows, 0 missing, 0 extra
+v3: 6 rows, 0 missing, 0 extra
+v4: 4 rows, 0 missing, 0 extra
+v5: 4 rows, 0 missing, 0 extra
+v6: 4 rows, 0 missing, 0 extra
+v7: 4 rows, 0 missing, 0 extra
+v8: 4 rows, 0 missing, 0 extra
+v9: 4 rows, 0 missing, 0 extra
+v10: 4 rows, 0 missing, 0 extra
+v11: 4 rows, 0 missing, 0 extra
+v12: 3 rows, 0 missing, 0 extra
+v13: 3 rows, 0 missing, 0 extra
+v14: 3 rows, 0 missing, 0 extra
+v15: 3 rows, 0 missing, 0 extra
+v16: 4 rows, 0 missing, 0 extra
+v17: 4 rows, 0 missing, 0 extra
+v18: 4 rows, 0 missing, 0 extra
+v19: 4 rows, 0 missing, 0 extra
+BEGIN;
+INSERT INTO b (id, nn, nv) VALUES (20, 1, 'x'), (21, 9, 'x');
+UPDATE o SET v = 2 WHERE id = 4;
+DELETE FROM b WHERE id = 2;
+INSERT INTO b (id, nn, nv, i, f) VALUES (22, 1, 'x', 1, 0.1);
+COMMIT;
+# step 4
+v0: 1 rows, 0 missing, 0 extra
+v1: 7 rows, 0 missing, 0 extra
+v2: 9 rows, 0 missing, 0 extra
+v3: 9 rows, 0 missing, 0 extra
+v4: 5 rows, 0 missing, 0 extra
+v5: 6 rows, 0 missing, 0 extra
+v6: 6 rows, 0 missing, 0 extra
+v7: 6 rows, 0 missing, 0 extra
+v8: 5 rows, 0 missing, 0 extra
+v9: 6 rows, 0 missing, 0 extra
+v10: 6 rows, 0 missing, 0 extra
+v11: 6 rows, 0 missing, 0 extra
+v12: 4 rows, 0 missing, 0 extra
+v13: 4 rows, 0 missing, 0 extra
+v14: 4 rows, 0 missing, 0 extra
+v15: 4 rows, 0 missing, 0 extra
+v16: 6 rows, 0 missing, 0 extra
+v17: 6 rows, 0 missing, 0 extra
+v18: 6 rows, 0 missing, 0 extra
+v19: 7 rows, 0 missing, 0 extra
+DELETE FROM b;
+# step 5
+v0: 1 rows, 0 missing, 0 extra
+v1: 0 rows, 0 missing, 0 extra
+v2: 0 rows, 0 missing, 0 extra
+v3: 0 rows, 0 missing, 0 extra
+v4: 0 rows, 0 missing, 0 extra
+v5: 0 rows, 0 missing, 0 extra
+v6: 0 rows, 0 missing, 0 extra
+v7: 0 rows, 0 missing, 0 extra
+v8: 0 rows, 0 missing, 0 extra
+v9: 0 rows, 0 missing, 0 extra
+v10: 0 rows, 0 missing, 0 extra
+v11: 0 rows, 0 missing, 0 extra
+v12: 0 rows, 0 missing, 0 extra
+v13: 0 rows, 0 missing, 0 extra
+v14: 0 rows, 0 missing, 0 extra
+v15: 0 rows, 0 missing, 0 extra
+v16: 0 rows, 0 missing, 0 extra
+v17: 0 rows, 0 missing, 0 extra
+v18: 0 rows, 0 missing, 0 extra
+v19: 0 rows, 0 missing, 0 extra
+full_refreshes
+0
+DROP TABLE b, o;

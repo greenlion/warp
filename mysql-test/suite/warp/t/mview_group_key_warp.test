@@ -1,0 +1,9 @@
+--echo #
+--echo # The PRIMARY KEY of the tables of common table expressions with GROUP BY, in WARP
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP_MVIEW");
+--let $view_engine = WARP
+--let $base_engine = InnoDB
+--source suite/warp/include/mview_group_key.inc

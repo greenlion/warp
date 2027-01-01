@@ -8,8 +8,8 @@ eval CREATE TABLE d (id INT NOT NULL, y INT, PRIMARY KEY (id)) $topt;
 eval CREATE TABLE c (id INT NOT NULL, name VARCHAR(10), PRIMARY KEY (id)) $topt;
 # no integer column: one session
 eval CREATE TABLE s (k VARCHAR(10) NOT NULL, v VARCHAR(10), PRIMARY KEY (k)) $topt;
-# no PRIMARY KEY, a nullable integer column with NULLs
-eval CREATE TABLE n (x INT, amt INT) $topt;
+# a nullable integer column with NULLs
+eval CREATE TABLE n (x INT, amt INT, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY) $topt;
 INSERT INTO d WITH RECURSIVE r (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 50) SELECT i, 1990 + i % 9 FROM r;
 INSERT INTO c VALUES (1, 'ann'), (2, 'bob'), (3, 'cy');
 SET SESSION cte_max_recursion_depth = 100000;

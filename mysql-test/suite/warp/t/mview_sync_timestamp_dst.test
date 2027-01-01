@@ -13,8 +13,8 @@ SELECT @@global.time_zone;
 CREATE TABLE e (id INT PRIMARY KEY, ts TIMESTAMP(6) NULL, v INT) ENGINE=InnoDB;
 --echo # the TIMESTAMP is the key that the daemon finds the rows by
 CREATE TABLE k (ts TIMESTAMP NOT NULL PRIMARY KEY, v INT) ENGINE=InnoDB;
---echo # no key: every column is part of the row key
-CREATE TABLE nk (ts TIMESTAMP(3) NULL, v INT) ENGINE=InnoDB;
+--echo # the TIMESTAMP is not in the key
+CREATE TABLE nk (ts TIMESTAMP(3) NULL, v INT, rid INT AUTO_INCREMENT INVISIBLE PRIMARY KEY) ENGINE=InnoDB;
 
 SET SESSION time_zone = '+00:00';
 INSERT INTO e VALUES (1, '2023-10-29 00:30:00.000001', 1), (2, '2023-10-29 01:30:00.000001', 2), (3, NULL, 3);

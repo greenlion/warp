@@ -1,0 +1,44 @@
+--echo #
+--echo # Every table of a materialized view must have a PRIMARY KEY
+--echo #
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+call mtr.add_suppression("WARP_MVIEW");
+call mtr.add_suppression("Materialized view .* is skipped");
+CREATE TABLE p (id INT PRIMARY KEY, v INT);
+CREATE TABLE n (id INT, v INT);
+CREATE TABLE u (id INT NOT NULL UNIQUE, v INT);
+INSERT INTO p VALUES (1, 1), (2, 1);
+INSERT INTO n VALUES (1, 1);
+--error ER_MVIEW_UNSUPPORTED_TABLE
+CREATE MATERIALIZED VIEW m AS SELECT id, v FROM n;
+--error ER_MVIEW_UNSUPPORTED_TABLE
+CREATE MATERIALIZED VIEW m REFRESH MANUAL AS SELECT id, v FROM n;
+--error ER_MVIEW_UNSUPPORTED_TABLE
+CREATE MATERIALIZED VIEW m AS SELECT v, COUNT(*) FROM n GROUP BY v;
+--error ER_MVIEW_UNSUPPORTED_TABLE
+CREATE MATERIALIZED VIEW m AS SELECT id, v FROM u;
+--error ER_MVIEW_UNSUPPORTED_TABLE
+CREATE MATERIALIZED VIEW m AS SELECT p.id, n.v FROM p LEFT JOIN n ON n.id = p.id;
+--error ER_MVIEW_UNSUPPORTED_TABLE
+CREATE MATERIALIZED VIEW m AS WITH q AS (SELECT v, COUNT(*) AS c FROM n GROUP BY v) SELECT p.id, q.c FROM p JOIN q ON q.v = p.v;
+SELECT COUNT(*) AS tables_left FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME LIKE 'mv$%';
+
+--echo # The PRIMARY KEY is dropped: the view is stale, and a REFRESH after the
+--echo # key is there again makes it current
+--let $sel = SELECT id, v FROM p
+eval CREATE MATERIALIZED VIEW m ENGINE=InnoDB AS $sel;
+--let $mview = m
+--let $mview_select = $sel
+--source suite/warp/include/mview_sync_check.inc
+ALTER TABLE p DROP PRIMARY KEY;
+--let $wait_condition = SELECT VARIABLE_VALUE = 1 FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Warp_mview_stale_views'
+--source include/wait_condition.inc
+SHOW GLOBAL STATUS LIKE 'Warp_mview_stale_view_list';
+INSERT INTO p VALUES (3, 3);
+ALTER TABLE p ADD PRIMARY KEY (id);
+REFRESH MATERIALIZED VIEW m;
+INSERT INTO p VALUES (4, 4);
+--source suite/warp/include/mview_sync_check.inc
+DROP MATERIALIZED VIEW m;
+DROP TABLE p, n, u;

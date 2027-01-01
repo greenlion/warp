@@ -7,11 +7,16 @@
   `d.k = COALESCE(c.k, 0)`), tables used five or more times, seven or more outer
   joins in a view with aggregation, and `JSON` columns, also with partial
   updates.
+- **Every table of a materialized view must have a `PRIMARY KEY`.** A `UNIQUE`
+  key is not enough. Existing views of tables without one are no longer
+  maintained: add the key and create the view again.
+- The hidden tables of views with `GROUP BY` in a common table expression or
+  derived table have a `PRIMARY KEY` over the `GROUP BY` columns. Existing views
+  of this kind have to be created again.
 - **`REFRESH SYNCHRONOUS` is refused** for a view without aggregation if the
-  rows of a base table cannot be identified: a table without a `PRIMARY KEY`
-  whose columns are all `FLOAT`, `BLOB` or `TEXT`, or a key that contains a
-  `FLOAT`. Use `REFRESH MANUAL`. Existing views of this kind keep working, but
-  their dumps must be changed to `REFRESH MANUAL` before they are restored.
+  `PRIMARY KEY` of a base table contains a `FLOAT`. Use `REFRESH MANUAL`.
+  Existing views of this kind keep working, but their dumps must be changed to
+  `REFRESH MANUAL` before they are restored.
 - **Views kept wrong rows after an `UPDATE` that only changed a `JSON` value.**
 - **A view could be refreshed again and again after one change.**
 - **A query returned wrong rows or an error if its materialized view was replaced

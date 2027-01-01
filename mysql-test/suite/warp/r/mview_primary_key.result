@@ -1,0 +1,40 @@
+#
+# Every table of a materialized view must have a PRIMARY KEY
+#
+call mtr.add_suppression("WARP_MVIEW");
+call mtr.add_suppression("Materialized view .* is skipped");
+CREATE TABLE p (id INT PRIMARY KEY, v INT);
+CREATE TABLE n (id INT, v INT);
+CREATE TABLE u (id INT NOT NULL UNIQUE, v INT);
+INSERT INTO p VALUES (1, 1), (2, 1);
+INSERT INTO n VALUES (1, 1);
+CREATE MATERIALIZED VIEW m AS SELECT id, v FROM n;
+ERROR HY000: Table 'test.n' cannot be used in a materialized view: it has no PRIMARY KEY.
+CREATE MATERIALIZED VIEW m REFRESH MANUAL AS SELECT id, v FROM n;
+ERROR HY000: Table 'test.n' cannot be used in a materialized view: it has no PRIMARY KEY.
+CREATE MATERIALIZED VIEW m AS SELECT v, COUNT(*) FROM n GROUP BY v;
+ERROR HY000: Table 'test.n' cannot be used in a materialized view: it has no PRIMARY KEY.
+CREATE MATERIALIZED VIEW m AS SELECT id, v FROM u;
+ERROR HY000: Table 'test.u' cannot be used in a materialized view: it has no PRIMARY KEY.
+CREATE MATERIALIZED VIEW m AS SELECT p.id, n.v FROM p LEFT JOIN n ON n.id = p.id;
+ERROR HY000: Table 'test.n' cannot be used in a materialized view: it has no PRIMARY KEY.
+CREATE MATERIALIZED VIEW m AS WITH q AS (SELECT v, COUNT(*) AS c FROM n GROUP BY v) SELECT p.id, q.c FROM p JOIN q ON q.v = p.v;
+ERROR HY000: Table 'test.n' cannot be used in a materialized view: it has no PRIMARY KEY.
+SELECT COUNT(*) AS tables_left FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME LIKE 'mv$%';
+tables_left
+0
+# The PRIMARY KEY is dropped: the view is stale, and a REFRESH after the
+# key is there again makes it current
+CREATE MATERIALIZED VIEW m ENGINE=InnoDB AS SELECT id, v FROM p;
+m: 2 rows, 0 missing, 0 extra
+ALTER TABLE p DROP PRIMARY KEY;
+SHOW GLOBAL STATUS LIKE 'Warp_mview_stale_view_list';
+Variable_name	Value
+Warp_mview_stale_view_list	test.m
+INSERT INTO p VALUES (3, 3);
+ALTER TABLE p ADD PRIMARY KEY (id);
+REFRESH MATERIALIZED VIEW m;
+INSERT INTO p VALUES (4, 4);
+m: 4 rows, 0 missing, 0 extra
+DROP MATERIALIZED VIEW m;
+DROP TABLE p, n, u;

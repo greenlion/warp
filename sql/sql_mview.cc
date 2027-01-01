@@ -686,6 +686,13 @@ bool check_parsed_query(LEX *lex) {
   return false;
 }
 
+/** The server also calls a UNIQUE key of NOT NULL columns primary_key. */
+bool has_primary_key(const TABLE *table) {
+  const uint primary = table->s->primary_key;
+  return primary != MAX_KEY &&
+         strcmp(table->key_info[primary].name, primary_key_name) == 0;
+}
+
 /** The tables as they were opened: only permanent user base tables. */
 bool check_opened_tables(LEX *lex, const char *view_db,
                          const Mview_internal_context *context) {
@@ -715,106 +722,27 @@ bool check_opened_tables(LEX *lex, const char *view_db,
         my_strcasecmp(system_charset_info, tr->db, "mysql") == 0 ||
         my_strcasecmp(system_charset_info, tr->db, "sys") == 0)
       return unsupported_table(tr, "it is a system table");
-    /* A table without a PRIMARY KEY gets another row key, see
-       choose_row_key(). */
+    if (!has_primary_key(tr->table))
+      return unsupported_table(tr, "it has no PRIMARY KEY");
   }
   return false;
 }
 
 /**
-  Can the column be part of a row key made of columns: the maintenance
-  compares the values it decodes from row images to it exactly, and puts
-  them in IN-lists.
+  The row key of a table instance of the definition: its PRIMARY KEY.  None if
+  it has a FLOAT, for an aggregate view: that only notes the keys of rows of
+  its root, as text.
 */
-bool row_key_column(const Field *field) {
-  if (field->is_hidden_by_system() || field->is_gcol()) return false;
-  if (field->is_flag_set(BLOB_FLAG)) return false;  // TEXT, JSON, spatial...
-  switch (field->real_type()) {
-    case MYSQL_TYPE_FLOAT:  // no exact literal
-    case MYSQL_TYPE_JSON:
-    case MYSQL_TYPE_GEOMETRY:
-    case MYSQL_TYPE_VECTOR:
-    case MYSQL_TYPE_TYPED_ARRAY:
-    case MYSQL_TYPE_NULL:
-      return false;
-    default:
-      return true;
+std::vector<const Field *> row_key(const TABLE *table, bool aggregate) {
+  std::vector<const Field *> fields;
+  const KEY &key = table->key_info[table->s->primary_key];
+  for (uint part = 0; part < key.user_defined_key_parts; part++) {
+    /* The column: the field of a key part on a prefix is another one. */
+    const Field *field = table->field[key.key_part[part].fieldnr - 1];
+    if (aggregate && field->real_type() == MYSQL_TYPE_FLOAT) return {};
+    fields.push_back(field);
   }
-}
-
-/**
-  The row key of a base table instance (see Mview_key_kind): the PRIMARY
-  KEY; else the UNIQUE key of NOT NULL columns that the server uses in its
-  place; else, for a join view, every column that row_key_column() accepts;
-  else (aggregate views do not use it) none.
-*/
-void choose_row_key(const TABLE *table, bool aggregate, Mview_key_kind *kind,
-                    std::vector<const Field *> *fields) {
-  fields->clear();
-  const TABLE_SHARE *share = table->s;
-  if (share->primary_key != MAX_KEY) {
-    const KEY &key = table->key_info[share->primary_key];
-    bool usable = true;
-    for (uint part = 0; part < key.user_defined_key_parts; part++) {
-      /* The column: the field of a key part on a prefix is another one. */
-      const Field *field = table->field[key.key_part[part].fieldnr - 1];
-      if (field->is_hidden_by_system()) usable = false;  // functional
-      fields->push_back(field);
-    }
-    /* an aggregate view only notes the keys of rows of its root, as text */
-    if (aggregate)
-      for (const Field *field : *fields)
-        if (field->real_type() == MYSQL_TYPE_FLOAT) usable = false;
-    if (usable && !fields->empty()) {
-      *kind = strcmp(key.name, "PRIMARY") == 0 ? Mview_key_kind::PRIMARY
-                                               : Mview_key_kind::UNIQUE;
-      return;
-    }
-    fields->clear();
-  }
-  if (aggregate) {
-    *kind = Mview_key_kind::NONE;
-    return;
-  }
-  *kind = Mview_key_kind::COLUMNS;
-  for (uint f = 0; f < share->fields; f++)
-    if (row_key_column(table->field[f])) fields->push_back(table->field[f]);
-}
-
-/**
-  The row key of a table instance of the definition.  A hidden view that
-  is an aggregate view has one row per group: its group columns are its
-  row key (they are INVISIBLE columns of its table, which has no PRIMARY
-  KEY).  Every other table: choose_row_key().
-*/
-void instance_row_key(THD *thd, const Table_ref *tr, bool aggregate,
-                      Mview_key_kind *kind,
-                      std::vector<const Field *> *fields) {
-  const TABLE *table = tr->table;
-  if (!aggregate && table->s->mview_kind == MVIEW_VIEW_TABLE) {
-    Mview_def hidden;
-    std::vector<std::string> columns;
-    bool exists = false, is_mview = false;
-    if (!load_definition(thd, tr->db, tr->table_name, &exists, &is_mview,
-                         &hidden, &columns) &&
-        is_mview && hidden.is_aggregate &&
-        !hidden.view_group_columns.empty()) {
-      fields->clear();
-      bool usable = true;
-      for (const std::string &name : hidden.view_group_columns) {
-        const Field *found = nullptr;
-        for (uint f = 0; f < table->s->fields; f++)
-          if (name == table->field[f]->field_name) found = table->field[f];
-        if (found == nullptr || !row_key_column(found)) usable = false;
-        fields->push_back(found);
-      }
-      if (usable) {
-        *kind = Mview_key_kind::COLUMNS;
-        return;
-      }
-    }
-  }
-  choose_row_key(table, aggregate, kind, fields);
+  return fields;
 }
 
 /**
@@ -1059,23 +987,18 @@ void manual_only_collation(const Field *field, const char *what,
                      "... USING utf8mb4), ENGINE=InnoDB or REFRESH MANUAL)";
 }
 
-/** The rows of a table of a join view are found by their row key: without
-    one that can be compared, every change would refresh the view. */
+/** The rows of a table of a join view are found by their row key, and a FLOAT
+    has no exact literal. */
 void manual_only_row_key(const Table_ref *tr,
                          const std::vector<const Field *> &key,
                          Mview_def *def) {
-  std::string what;
-  if (key.empty())
-    what = "has no PRIMARY KEY and no column that can identify its rows";
   for (const Field *field : key)
     if (field->real_type() == MYSQL_TYPE_FLOAT)
-      what = std::string("has the FLOAT column ") + field->field_name +
-             " in its key";
-  if (!what.empty())
-    def->manual_only = std::string("REFRESH SYNCHRONOUS of a view without "
-                                   "aggregation of the table ") +
-                       tr->table_name + ", which " + what +
-                       " (use REFRESH MANUAL)";
+      def->manual_only =
+          std::string("REFRESH SYNCHRONOUS of a view without aggregation of "
+                      "the table ") +
+          tr->table_name + ", which has the FLOAT column " +
+          field->field_name + " in its PRIMARY KEY (use REFRESH MANUAL)";
 }
 
 /** "type [CHARACTER SET cs COLLATE cl]" of a column that holds the values
@@ -1100,9 +1023,10 @@ std::string column_type(const Field *field, bool warp,
 }
 
 /**
-  "`name` type NULL [INVISIBLE]".  Every column is nullable: a column of an
-  outer joined table is NULL in a NULL-extended row, and nothing is gained
-  from NOT NULL in a table nobody inserts into.
+  "`name` type NULL [INVISIBLE]".  Every column is nullable, except those of
+  the PRIMARY KEY of a hidden view (group_primary_key()): a column of an outer
+  joined table is NULL in a NULL-extended row, and nothing is gained from NOT
+  NULL in a table nobody inserts into.
 */
 std::string column_definition(const std::string &name, const std::string &type,
                               bool invisible) {
@@ -1188,6 +1112,39 @@ bool indexable(const std::vector<const Field *> &fields, bool warp) {
     length += field->pack_length() + 3;
   }
   return length <= 3000;
+}
+
+/**
+  Is the expression a NOT NULL column that is never NULL-extended?
+  @param tables  the instances of the view
+*/
+bool never_null(Item *item, const std::vector<Mview_table> &tables) {
+  item = item->real_item();
+  if (item->type() != Item::FIELD_ITEM) return false;
+  const Field *field = down_cast<Item_field *>(item)->field;
+  if (field == nullptr || field->is_nullable()) return false;
+  for (const Mview_table &mt : tables)
+    if (my_strcasecmp(table_alias_charset, mt.alias.c_str(),
+                      field->table->alias) == 0)
+      return !mt.null_supplying;
+  return false;
+}
+
+/** The value of a group column as text without a comma that no other value
+    has.  A TIMESTAMP is written as its date and time in UTC: every statement
+    that fills or maintains a view runs in that time zone. */
+std::string digest_part(const Field *field, const std::string &column) {
+  switch (field->real_type()) {
+    case MYSQL_TYPE_FLOAT:  // a FLOAT is printed with too few digits
+      return "cast(" + column + " + 0e0 as char)";
+    case MYSQL_TYPE_BIT:
+      return "cast(" + column + " + 0 as char)";
+    default:
+      break;
+  }
+  if (field->result_type() == STRING_RESULT && !is_temporal_type(field->type()))
+    return "hex(" + column + ")";
+  return "cast(" + column + " as char)";
 }
 
 /* ------------------------------------------------------------------ */
@@ -1522,8 +1479,7 @@ bool build_tables(THD *thd, Query_block *qb,
       def->root = def->tables.size();
       root_found = true;
     }
-    std::vector<const Field *> key_fields;
-    instance_row_key(thd, tr, aggregate, &mt.key_kind, &key_fields);
+    std::vector<const Field *> key_fields = row_key(tr->table, aggregate);
     for (const Field *field : key_fields) {
       mt.pk_columns.emplace_back(field->field_name);
       mt.pk_ordinals.push_back(0);  // see mview_fill_pk_ordinals()
@@ -1683,25 +1639,18 @@ bool build_join_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
     pos++;
   }
 
-  /* The key columns: the row key of every table instance (see
-     choose_row_key()), in a column of the user that is exactly the column
+  /* The key columns: the row key of every table instance, in a column of the user that is exactly the column
      of the instance, else in an INVISIBLE column. */
   size_t instance = 0;
   for (Table_ref *tr = qb->leaf_tables; tr != nullptr;
        tr = tr->next_leaf, instance++) {
     Mview_table &mt = def->tables[instance];
     const TABLE *table = tr->table;
-    Mview_key_kind kind;
-    std::vector<const Field *> key_fields;
-    instance_row_key(thd, tr, false, &kind, &key_fields);
-    assert(kind == mt.key_kind && key_fields.size() == mt.pk_columns.size());
+    const std::vector<const Field *> key_fields = row_key(table, false);
+    assert(key_fields.size() == mt.pk_columns.size());
     std::vector<std::string> index_columns;
     for (size_t part = 0; part < key_fields.size(); part++) {
       const Field *field = key_fields[part];
-      if (warp && kind == Mview_key_kind::COLUMNS &&
-          warp_collation_differs(field))
-        manual_only_collation(
-            field, "a table without a PRIMARY KEY that has a column", def);
       const std::string type = column_type(field, warp);
       std::string key_column;
       for (const Plain_column &plain : plain_columns) {
@@ -1725,9 +1674,9 @@ bool build_join_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
       mt.key_columns.push_back(key_column);
       index_columns.push_back(quote(key_column));
     }
-    /* A wide key of all the columns of a table: its first columns that
-       can be indexed narrow the rows down just as well. */
-    size_t indexed = std::min<size_t>(key_fields.size(), 16);
+    /* The first columns of the key that can be indexed narrow the rows down
+       just as well. */
+    size_t indexed = key_fields.size();
     while (indexed > 0 &&
            !indexable(std::vector<const Field *>(key_fields.begin(),
                                                  key_fields.begin() + indexed),
@@ -2007,6 +1956,49 @@ class Aggregate_builder {
   std::vector<std::string> m_state_definitions;
 };
 
+/**
+  The PRIMARY KEY of the table of a hidden view with one row per group: a view
+  that reads the table finds its rows by it.  It is the group columns if they
+  are NOT NULL and the engine can index them, else an INVISIBLE column with a
+  digest of their values.  The statements that fill and maintain the view do
+  not name that column, they only insert and delete rows.
+  @param first  the definition of the first group column
+  @retval true  the group columns are the key
+*/
+bool group_primary_key(const std::vector<const Field *> &fields, bool not_null,
+                       bool warp, size_t first, const Mview_def &def,
+                       Mview_build *build) {
+  size_t length = 0;
+  for (const Field *field : fields) {
+    length += field->pack_length() + 3;
+    if (field->result_type() == REAL_RESULT) not_null = false;
+  }
+  /* every engine has keys of this length */
+  if (not_null && length <= 750 && indexable(fields, warp)) {
+    std::string columns;
+    for (size_t i = 0; i < fields.size(); i++) {
+      const std::string &name = def.view_group_columns[i];
+      columns += (i == 0 ? "" : ", ") + quote(name);
+      std::string &definition = build->column_definitions[first + i];
+      definition.replace(definition.rfind(" NULL"), 5, " NOT NULL");
+    }
+    build->index_definitions.push_back("PRIMARY KEY (" + columns + ")");
+    return true;
+  }
+  std::string values;
+  for (size_t i = 0; i < fields.size(); i++)
+    values += ", ifnull(" +
+              digest_part(fields[i], quote(def.view_group_columns[i])) +
+              ", '-')";
+  build->column_definitions.push_back(
+      quote(std::string(MVIEW_INTERNAL_PREFIX) + "key") +
+      " varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin GENERATED "
+      "ALWAYS AS (" +
+      (values.empty() ? "''" : "sha2(concat_ws(','" + values + "), 256)") +
+      ") STORED NOT NULL INVISIBLE PRIMARY KEY");
+  return false;
+}
+
 /** The layout and the metadata of an aggregate view. */
 bool build_aggregate_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
                           const std::vector<Item *> &group_items,
@@ -2031,6 +2023,8 @@ bool build_aggregate_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
   /* The group columns and their index. */
   std::vector<const Field *> group_fields;
   std::string index_columns;
+  const size_t first = build->column_definitions.size();
+  bool not_null = !group_items.empty();
   for (size_t i = 0; i < group_items.size(); i++) {
     const std::string name =
         std::string(MVIEW_INTERNAL_PREFIX) + "g" + std::to_string(i);
@@ -2047,11 +2041,15 @@ bool build_aggregate_view(THD *thd, Table_ref *view, Query_block *qb, bool warp,
                                       internal_collation(thd, group_items[i],
                                                          field)),
                           true));
+    not_null = not_null && never_null(group_items[i], def->tables);
     group_fields.push_back(field);
     if (i != 0) index_columns += ", ";
     index_columns += quote(name);
   }
-  if (indexable(group_fields, warp))
+  const bool is_key =
+      !def->owner.empty() &&
+      group_primary_key(group_fields, not_null, warp, first, *def, build);
+  if (!is_key && indexable(group_fields, warp))
     build->index_definitions.push_back(
         "KEY " + quote(std::string(MVIEW_INTERNAL_PREFIX) + "ix_group") +
         " (" + index_columns + ")");
